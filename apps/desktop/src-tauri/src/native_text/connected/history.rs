@@ -26,6 +26,12 @@ const PAGES_PER_SLICE: u8 = 4;
 // its first page proves. Look at a few of those slices before the full walk.
 const NEWEST_PAGES: u8 = 3;
 const _: () = assert!(NEWEST_PAGES < PAGES_PER_SLICE);
+// A held page takes one of the `MAX_RETAINED_PEER_PAGES` places, and a contact
+// chooses the end it claims. Free the place after this many pages and continue
+// at the same position later. The first page, a detour and a whole ascending
+// slice must fit, so that every turn with a place moves the walk forward.
+const OWN_HOLD_PAGES: u32 = 2 * PAGES_PER_SLICE as u32;
+const _: () = assert!((1 + NEWEST_PAGES + PAGES_PER_SLICE) as u32 <= OWN_HOLD_PAGES);
 const OWN_PAGE_SPAN: u64 = catcoms_sync::owner_v2::V2_MEMBER_HISTORY_PAGE_SPAN as u64;
 const RETRY_MS: u64 = 5_000;
 const RESCAN_MS: u64 = 30_000;
@@ -36,7 +42,7 @@ const INVENTORY_ADMISSION_MS: u64 = 15_000;
 const REPLAY_MS: u64 = 15_000;
 const MAX_ARCHIVE_SWEEP_PAGES: usize =
     catcoms_app::store::NativeTextJoinedArchivedActions::MAX_INVENTORY_PAGES;
-const MAX_ARCHIVE_CONTINUATION_FAILURES: u8 = 3;
+const MAX_CONTINUATION_FAILURES: u8 = 3;
 const INITIAL_PAGE_RETRY_LIMIT: u8 = 3;
 /// A holder that is catching up itself may put off its archive catalogue for
 /// `RESCAN_MS` (`defer_catalogue`), and it refuses archive pages until then.
@@ -309,13 +315,23 @@ impl HistoryLossHints {
             .is_some()
     }
 
+    /// An ordinary turn can reach a contact before its hint is nominated.
+    /// Either way the sweep keeps one pending hint, so one loss never causes
+    /// two detours.
+    fn accept(&mut self, sweep: &mut PeerSweep) {
+        if !sweep.archive && sweep.takes_loss_hint() && self.take(sweep.peer) {
+            sweep.loss_pending = true;
+        }
+    }
+
     /// Make room in a full queue and answer the noted losses. The resting
     /// own-outbox sweep of a named publisher, or of every contact after an
     /// unnamed loss, then starts within the ordinary retry delay. This changes
     /// only when sweeps run, not which contacts may be asked.
     ///
     /// `in_flight` names the own-outbox sweeps that a task holds, which are
-    /// missing from `peers`.
+    /// missing from `peers`. Each gets a named hint, which `accept` gives to
+    /// the same sweep after its return.
     ///
     /// A publisher that is not a contact yet normally keeps its hint for a
     /// while, since its approval may be on the way. In a full queue it would
@@ -333,23 +349,25 @@ impl HistoryLossHints {
         let soon = now.saturating_add(RETRY_MS);
         if self.unnamed.take_due(now) {
             for sweep in peers.iter_mut().filter(|sweep| !sweep.archive) {
-                if sweep.page.is_none() {
+                if sweep.walk == OwnWalk::Opening {
                     sweep.due = sweep.due.min(soon);
-                } else {
-                    self.observe(sweep.peer, now);
+                }
+                // A walk stops at the end it opened with, which may be older
+                // than the lost message. Let it look at the newest messages on
+                // the way. `may_detour` limits how often it can do that.
+                if sweep.walk != OwnWalk::Opening || sweep.resume > 0 {
+                    sweep.loss_pending = true;
                 }
             }
-            // A running sweep may already be past the lost message. A named
-            // hint waits for that sweep to end.
             for peer in in_flight {
                 self.observe(peer, now);
             }
         }
         for sweep in peers.iter_mut() {
             let hinted = !sweep.archive
-                && sweep.page.is_none()
+                && sweep.walk == OwnWalk::Opening
                 && candidates.contains(&sweep.peer)
-                && self.pending.iter().any(|(peer, _)| *peer == sweep.peer);
+                && (sweep.loss_pending || self.pending.iter().any(|(peer, _)| *peer == sweep.peer));
             // One contact can sign endless losses. Beyond this limit its hint
             // only gives its next ordinary sweep a better place in the queue.
             if hinted && soon < sweep.due && now >= sweep.next_early {
@@ -769,14 +787,19 @@ struct PeerSweep {
     /// Where that walk stops: the end proven when this sweep opened. Later
     /// refreshes never move it, so new messages cannot keep a walk running.
     end: u64,
-    /// The end of the last sweep that finished with nothing deferred. It only
-    /// decides whether a new sweep looks at the newest slices first.
+    /// The end of the last sweep that offered every ordinal. It only decides
+    /// whether a new sweep looks at the newest slices first. An entry that
+    /// could not be saved shortens the rest instead. Looking at the newest
+    /// slices again would not help it.
     completed_end: u64,
     /// Ascending pages opened since the last detour.
     ascending: u8,
     /// One loss hint waiting for a refreshed end. It outlives lost requests
     /// and rescans, because the message it stands for is still missing.
     loss_pending: bool,
+    /// That hint has its refreshed end and waits for a newest slice to open.
+    /// It is separate because a later loss may be newer than that end.
+    loss_asked: bool,
     due: u64,
 }
 const _: () = assert!(size_of::<PeerSweep>() <= NATIVE_HISTORY_SWEEP_METADATA_BYTES);
@@ -803,6 +826,7 @@ impl PeerSweep {
             completed_end: 0,
             ascending: 0,
             loss_pending: false,
+            loss_asked: false,
             due: 0,
         }
     }
@@ -822,9 +846,19 @@ impl PeerSweep {
     }
 
     fn rescan_after(&mut self, delay: u64) {
+        self.release_page(delay);
+        self.deferred = false;
+        self.resume = 0;
+        self.end = 0;
+        self.ascending = 0;
+    }
+
+    /// Give this sweep's page place to another contact, but keep the position
+    /// of an own-outbox walk. Its next turn opens a first page again. The
+    /// position only orders requests, and the next sweep starts at zero.
+    fn release_page(&mut self, delay: u64) {
         self.page = None;
         self.next_entry = 0;
-        self.deferred = false;
         self.pages = 0;
         self.total_pages = 0;
         self.continuation_failures = 0;
@@ -833,17 +867,14 @@ impl PeerSweep {
         self.exact_deadline = None;
         self.ancestry = None;
         self.walk = OwnWalk::Opening;
-        self.resume = 0;
-        self.end = 0;
-        self.ascending = 0;
+        // No newest slice opened for this hint, so it still has to be asked.
+        self.loss_pending |= std::mem::take(&mut self.loss_asked);
         self.due = SystemClock.monotonic_ms().saturating_add(delay);
     }
 
     /// Every ordinal was offered. An entry left behind shortens the wait.
     fn finish_sweep(&mut self) {
-        if !self.deferred {
-            self.completed_end = self.end;
-        }
+        self.completed_end = self.end;
         self.rescan_after(if self.deferred { RETRY_MS } else { RESCAN_MS });
     }
 
@@ -878,10 +909,12 @@ impl PeerSweep {
                 left,
                 fetched: true,
             } if left > 0 => {
-                // At or below `resume` the ascending walk opens the same
-                // entries next, so a detour there would only repeat them.
-                let older = start.saturating_sub(OWN_PAGE_SPAN);
-                if older > self.resume {
+                // Everything below `resume` was already offered. Before the
+                // end of the walk, a window at `resume` is also its next page,
+                // so a detour there would only repeat it. After the end no
+                // other request would reach what was added since.
+                let older = start.saturating_sub(OWN_PAGE_SPAN).max(self.resume);
+                if older < start && (older > self.resume || self.resume >= self.end) {
                     return InventoryStep::Window(
                         older,
                         OwnWalk::Newest {
@@ -904,36 +937,56 @@ impl PeerSweep {
         }
     }
 
+    /// Look at the newest slices below a freshly proven end.
+    fn start_detour(&mut self, end: u64) {
+        self.ascending = 0;
+        self.walk = OwnWalk::Newest {
+            start: end,
+            left: NEWEST_PAGES,
+            fetched: true,
+        };
+        // An end that the walk already reached has nothing newer to ask for.
+        self.loss_asked = std::mem::take(&mut self.loss_pending) && end > self.resume;
+    }
+
     /// Place a verified own-outbox slice in the walk. Returns the first entry
     /// to handle, or `None` if the provider's end moved backwards.
     fn open_own_slice(&mut self, step: InventoryStep, slice: OwnSlice) -> Option<usize> {
-        // Such a page only proves the end. The walk offers its entries later.
+        // Such a page only proves the end. The walk offers its entries later,
+        // or offered them before its page was released.
         const SKIP_ENTRIES: usize = OWN_PAGE_SPAN as usize;
         if step != InventoryStep::First && slice.end < self.end {
             return None;
         }
-        let newest = OwnWalk::Newest {
-            start: slice.end,
-            left: NEWEST_PAGES,
-            fetched: true,
-        };
         match step {
             InventoryStep::First => {
-                self.end = slice.end;
-                let nothing_new = slice.end == self.completed_end && !self.loss_pending;
-                self.loss_pending = false;
-                if slice.end > OWN_PAGE_SPAN && !nothing_new {
-                    self.walk = newest;
+                let continued = self.resume > 0 && slice.end >= self.end;
+                let detour = if continued {
+                    self.loss_pending && self.may_detour()
+                } else {
+                    self.resume = 0;
+                    self.ascending = 0;
+                    self.end = slice.end;
+                    slice.end > OWN_PAGE_SPAN
+                        && (self.loss_pending || slice.end != self.completed_end)
+                };
+                if detour {
+                    self.start_detour(slice.end);
                     return Some(SKIP_ENTRIES);
                 }
+                if continued {
+                    self.walk = OwnWalk::Ascending;
+                    return Some(SKIP_ENTRIES);
+                }
+                // Either nothing was lost, or this page is the whole outbox.
+                self.loss_pending = false;
             }
             InventoryStep::Refresh => {
-                self.loss_pending = false;
-                self.ascending = 0;
-                self.walk = newest;
+                self.start_detour(slice.end);
                 return Some(SKIP_ENTRIES);
             }
             InventoryStep::Window(_, OwnWalk::Newest { start, left, .. }) => {
+                self.loss_asked = false;
                 // An empty slice says nothing about the older ones.
                 self.walk = OwnWalk::Newest {
                     start,
@@ -942,7 +995,13 @@ impl PeerSweep {
                 };
                 return Some(0);
             }
-            InventoryStep::Window(..) => {}
+            InventoryStep::Window(..) => {
+                // The detour ended without a newest slice. This one answers
+                // the hint only if it reaches the refreshed end itself.
+                if std::mem::take(&mut self.loss_asked) && slice.next < slice.end {
+                    self.loss_pending = true;
+                }
+            }
             InventoryStep::Continue | InventoryStep::Finished => return None,
         }
         self.walk = OwnWalk::Ascending;
@@ -1037,11 +1096,14 @@ impl PeerSweep {
         }
         self.ancestry = None;
         self.next_entry += 1;
-        // The ascending walk offers a newest entry again. Leaving it behind in
-        // the detour is not a reason to restart the whole sweep early.
-        if !covered && !self.note_newest_fetch() {
-            self.deferred = true;
+        if covered {
+            return;
         }
+        // The ascending walk offers a newest entry again. Leaving it behind in
+        // the detour is not a reason to restart the whole sweep early, unless
+        // that walk has already ended.
+        let offered_again = self.note_newest_fetch() && self.resume < self.end;
+        self.deferred |= !offered_again;
     }
 
     fn missing_original(&mut self, action: ActionId, proof: NativeTextJoinedArchiveDependency) {
@@ -1563,15 +1625,10 @@ pub(super) async fn recover<R: tauri::Runtime>(
         peer_due = now.saturating_add(TURN.as_millis() as u64);
         let mut sweep = peers.remove(index).expect("selected due history peer");
         if kind == HistoryTurn::Discovery {
-            if !sweep.archive {
-                // An ordinary turn can reach this contact before its hint is
-                // nominated. Either way the sweep keeps one pending hint.
-                let queued = sweep.takes_loss_hint()
-                    && source
-                        .history_loss
-                        .lock()
-                        .is_ok_and(|mut hints| hints.take(sweep.peer));
-                sweep.loss_pending |= nominated_loss || queued;
+            // Only an own-outbox sweep can be nominated.
+            sweep.loss_pending |= nominated_loss;
+            if let Ok(mut hints) = source.history_loss.lock() {
+                hints.accept(&mut sweep);
             }
             if LossInventoryRetry::consume_if_selected(&mut loss_retry, &sweep, now) {
                 // A normal turn for this same own outbox also spends the
@@ -2184,6 +2241,14 @@ async fn advance_inventory<F: Future<Output = InventoryReply>>(
         sweep.finish_sweep();
         return None;
     }
+    // A running detour is short and bounded, so let it end first.
+    if !sweep.archive
+        && sweep.total_pages >= OWN_HOLD_PAGES
+        && (step == InventoryStep::Refresh || step.waits_for_slice())
+    {
+        sweep.release_page(RETRY_MS);
+        return None;
+    }
     if sweep.pages >= PAGES_PER_SLICE && step.waits_for_slice() {
         // Bound continuous scans even for a member advertising an inflated
         // end. Preserve the actual cursor for the next slice.
@@ -2206,12 +2271,19 @@ async fn advance_inventory<F: Future<Output = InventoryReply>>(
         } => {
             // Retain the exact earlier cursor on refused or lost replies. Slow
             // peers still yield their turn after each bounded network wait.
-            if step == InventoryStep::Continue {
+            if step.waits_for_slice() {
                 sweep.continuation_failures += 1;
-                if sweep.continuation_failures == MAX_ARCHIVE_CONTINUATION_FAILURES {
-                    // The holder may have expired the original sweep. After a
-                    // few exact retries start again with a fresh first request.
-                    sweep.rescan_after(RETRY_MS);
+                if sweep.continuation_failures == MAX_CONTINUATION_FAILURES {
+                    if sweep.archive {
+                        // The holder may have expired the original sweep. After
+                        // a few exact retries start again with a fresh first
+                        // request.
+                        sweep.rescan_after(RETRY_MS);
+                    } else {
+                        // An own outbox keeps its order, so the position stays
+                        // good. Only the page place has to go to others.
+                        sweep.release_page(RETRY_MS);
+                    }
                     return None;
                 }
             }
@@ -3101,11 +3173,10 @@ async fn resume_entry(
         #[cfg(test)]
         let checked_at = SystemClock.monotonic_ms();
         let result = match &selected {
-            Ok(Some(_)) => {
+            Ok(Some(saved)) => {
                 #[cfg(test)]
                 local.record_archive_selection(action, checked_at);
-                local.settle_archive_change(action, target);
-                local.clear_archive_full();
+                local.settle_saved_archive_change(action, target, saved.new_record);
                 #[cfg(test)]
                 if let Some(observer) = &selection_readback {
                     observer.record(action, target, checked_at);
@@ -4127,18 +4198,46 @@ mod tests {
         asked
     }
 
-    fn own_reply(step: InventoryStep, end: u64, empty: bool) -> InventoryReply {
-        let start = match step {
-            InventoryStep::Window(start, _) => start,
-            _ => 0,
-        };
-        InventoryReply::Opened {
-            page: None,
-            own: Some(OwnSlice {
-                next: end.min(start + OWN_PAGE_SPAN),
-                end,
-                empty,
-            }),
+    /// A contact's own outbox, as the page decoder lets a sweep see it.
+    struct OwnOutbox {
+        end: u64,
+        /// The end that the sweep's held page proved.
+        held: u64,
+    }
+
+    impl OwnOutbox {
+        fn new(end: u64) -> Self {
+            Self { end, held: end }
+        }
+
+        fn answer(&mut self, step: InventoryStep, empty: bool) -> InventoryReply {
+            let start = match step {
+                // A window carries the held end. The decoder refuses a page
+                // with any other end, so a shrunken outbox cannot answer.
+                InventoryStep::Window(start, _) if start < self.held && self.held <= self.end => {
+                    start
+                }
+                InventoryStep::Window(..) => return InventoryReply::Refused,
+                _ => {
+                    self.held = self.end;
+                    0
+                }
+            };
+            InventoryReply::Opened {
+                page: None,
+                own: Some(OwnSlice {
+                    next: self.held.min(start.saturating_add(OWN_PAGE_SPAN)),
+                    end: self.held,
+                    empty,
+                }),
+            }
+        }
+    }
+
+    fn lost_reply() -> InventoryReply {
+        InventoryReply::Lost {
+            answered: false,
+            timed_out: true,
         }
     }
 
@@ -4146,36 +4245,62 @@ mod tests {
         matches!(step, InventoryStep::Window(_, OwnWalk::Newest { .. }))
     }
 
-    /// Run one own-outbox sweep to its end. Returns the start of every window
-    /// it asked for. A `missing` row has to fetch what a newest slice offers.
+    fn starts(steps: &[InventoryStep]) -> Vec<u64> {
+        steps
+            .iter()
+            .filter_map(|step| match step {
+                InventoryStep::Window(start, _) => Some(*start),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Run one own-outbox sweep to its end and return every request it made.
+    /// `handle` stands in for the exact work after each reply.
+    async fn walk_own_outbox(
+        sweep: &mut PeerSweep,
+        mut answer: impl FnMut(InventoryStep) -> InventoryReply,
+        mut handle: impl FnMut(&mut PeerSweep, InventoryStep),
+    ) -> Vec<InventoryStep> {
+        let mut steps = Vec::new();
+        for _ in 0..64 {
+            match inventory_turn(sweep, None, &mut answer).await {
+                Some(step) => {
+                    steps.push(step);
+                    handle(sweep, step);
+                }
+                // A released page keeps the position. A finished sweep does not.
+                None if sweep.walk == OwnWalk::Opening && sweep.resume == 0 => return steps,
+                None => {}
+            }
+        }
+        panic!("the sweep did not finish");
+    }
+
+    /// Returns the start of every window that one sweep asked for. A `missing`
+    /// row has to fetch what a newest slice offers.
     async fn sweep_own_outbox(
         sweep: &mut PeerSweep,
         end: u64,
         missing: bool,
         empty_newest: bool,
     ) -> Vec<u64> {
-        let mut starts = Vec::new();
-        for turn in 0..64 {
-            let step = inventory_turn(sweep, None, |step| {
-                own_reply(step, end, empty_newest && is_newest(step))
-            })
-            .await;
-            match step {
-                Some(InventoryStep::First) => assert_eq!(turn, 0),
-                Some(InventoryStep::Window(start, _)) => {
-                    starts.push(start);
-                    if missing && step.is_some_and(is_newest) {
-                        // The row cannot place this entry yet. The full walk
-                        // offers it again after its older parents.
-                        sweep.finish_original(false);
-                    }
+        let mut outbox = OwnOutbox::new(end);
+        let steps = walk_own_outbox(
+            sweep,
+            |step| outbox.answer(step, empty_newest && is_newest(step)),
+            |sweep, step| {
+                if missing && is_newest(step) {
+                    // The row cannot place this entry yet. The full walk
+                    // offers it again after its older parents.
+                    sweep.finish_original(false);
                 }
-                None if sweep.walk == OwnWalk::Opening => return starts,
-                None => {}
-                other => panic!("unexpected step {other:?}"),
-            }
-        }
-        panic!("the sweep did not finish");
+            },
+        )
+        .await;
+        assert_eq!(steps.first(), Some(&InventoryStep::First));
+        assert!(!steps.contains(&InventoryStep::Refresh));
+        starts(&steps)
     }
 
     #[tokio::test]
@@ -4185,8 +4310,10 @@ mod tests {
             sweep_own_outbox(&mut sweep, 40, true, false).await,
             [32, 24, 16, 0, 8, 16, 24, 32]
         );
-        // Entries deferred in the detour did not defer the whole sweep.
+        // Entries deferred in the detour did not defer the whole sweep, so it
+        // takes the long rest.
         assert_eq!(sweep.completed_end, 40);
+        assert!(sweep.due > SystemClock.monotonic_ms() + RETRY_MS);
 
         // An unchanged outbox costs no more than one plain ascending walk.
         assert_eq!(
@@ -4227,30 +4354,25 @@ mod tests {
     #[tokio::test]
     async fn constant_loss_hints_cannot_stop_or_extend_the_full_walk() {
         let mut sweep = PeerSweep::new(PeerId::from_u64(1), false);
-        let (mut latest, mut held) = (160, 160);
+        let mut outbox = OwnOutbox::new(160);
         let mut covered = std::collections::BTreeSet::new();
         let (mut requests, mut refreshes, mut since_refresh) = (0, 0, PAGES_PER_SLICE);
         for _ in 0..200 {
             if sweep.takes_loss_hint() {
                 sweep.loss_pending = true;
             }
-            let step = inventory_turn(&mut sweep, None, |step| {
-                if step == InventoryStep::Refresh {
-                    held = latest;
-                }
-                own_reply(step, held, false)
-            })
-            .await;
+            let step = inventory_turn(&mut sweep, None, |step| outbox.answer(step, false)).await;
             if sweep.completed_end != 0 {
                 break;
             }
-            latest += 8;
+            outbox.end += 8;
             let Some(step) = step else {
                 continue;
             };
             requests += 1;
             match step {
-                InventoryStep::Refresh => {
+                // The first page after a released place proves a new end too.
+                InventoryStep::First | InventoryStep::Refresh => {
                     assert!(since_refresh >= PAGES_PER_SLICE || sweep.resume >= sweep.end);
                     refreshes += 1;
                     since_refresh = 0;
@@ -4260,7 +4382,7 @@ mod tests {
                 }
                 InventoryStep::Window(start, _) => {
                     since_refresh += 1;
-                    covered.extend(start..held.min(start + OWN_PAGE_SPAN));
+                    covered.extend(start..outbox.held.min(start + OWN_PAGE_SPAN));
                 }
                 _ => {}
             }
@@ -4268,55 +4390,49 @@ mod tests {
         // The walk stopped at the end proven first, with nothing left out.
         assert_eq!(sweep.completed_end, 160);
         assert!(covered.into_iter().eq(0..160));
-        assert_eq!(refreshes, 5);
-        assert!(
-            requests <= 1 + 3 + 20 + refreshes * 4,
-            "{requests} requests"
-        );
+        // The opening page and one look after each full ascending slice.
+        assert_eq!(refreshes, 6);
+        assert!(requests <= 20 + refreshes * 4, "{requests} requests");
     }
 
     #[tokio::test]
     async fn a_silent_newest_slice_or_refresh_gives_way_to_the_full_walk() {
-        let lost = || InventoryReply::Lost {
-            answered: false,
-            timed_out: true,
-        };
         let mut sweep = PeerSweep::new(PeerId::from_u64(1), false);
-        let mut starts = Vec::new();
-        while sweep.completed_end == 0 && starts.len() < 32 {
-            let step = inventory_turn(&mut sweep, None, |step| {
+        let mut outbox = OwnOutbox::new(40);
+        let steps = walk_own_outbox(
+            &mut sweep,
+            |step| {
                 if is_newest(step) {
-                    lost()
+                    lost_reply()
                 } else {
-                    own_reply(step, 40, false)
+                    outbox.answer(step, false)
                 }
-            })
-            .await;
-            if let Some(InventoryStep::Window(start, _)) = step {
-                starts.push(start);
-            }
-        }
-        assert_eq!(starts, [32, 32, 32, 0, 8, 16, 24, 32]);
+            },
+            |_, _| {},
+        )
+        .await;
+        assert_eq!(starts(&steps), [32, 32, 32, 0, 8, 16, 24, 32]);
 
         // A provider that never answers a refresh keeps the hint pending for
         // the next sweep, and its older messages still arrive.
         let mut sweep = PeerSweep::new(PeerId::from_u64(1), false);
         sweep.completed_end = 48;
-        let first = inventory_turn(&mut sweep, None, |step| own_reply(step, 48, false)).await;
+        let mut outbox = OwnOutbox::new(48);
+        let first = inventory_turn(&mut sweep, None, |step| outbox.answer(step, false)).await;
         assert_eq!(first, Some(InventoryStep::First));
         sweep.loss_pending = true;
-        let mut steps = Vec::new();
-        while sweep.walk != OwnWalk::Opening && steps.len() < 32 {
-            let step = inventory_turn(&mut sweep, None, |step| {
+        let steps = walk_own_outbox(
+            &mut sweep,
+            |step| {
                 if step == InventoryStep::Refresh {
-                    lost()
+                    lost_reply()
                 } else {
-                    own_reply(step, 48, false)
+                    outbox.answer(step, false)
                 }
-            })
-            .await;
-            steps.extend(step);
-        }
+            },
+            |_, _| {},
+        )
+        .await;
         let window = |start| InventoryStep::Window(start, OwnWalk::Ascending);
         assert_eq!(
             steps,
@@ -4342,7 +4458,8 @@ mod tests {
         let mut sweep = PeerSweep::new(PeerId::from_u64(1), false);
         let _ = inventory_turn(&mut sweep, None, |_| lost()).await;
         assert_eq!(sweep.initial_page_failures, 1);
-        let _ = inventory_turn(&mut sweep, None, |step| own_reply(step, 40, false)).await;
+        let mut outbox = OwnOutbox::new(40);
+        let _ = inventory_turn(&mut sweep, None, |step| outbox.answer(step, false)).await;
         assert_eq!(sweep.initial_page_failures, 0);
         for expected in [true, true, true, false, false] {
             let step = inventory_turn(&mut sweep, None, |_| lost()).await.unwrap();
@@ -4355,22 +4472,353 @@ mod tests {
     async fn a_provider_end_that_moves_backwards_restarts_the_sweep() {
         let mut sweep = PeerSweep::new(PeerId::from_u64(1), false);
         sweep.completed_end = 40;
-        let _ = inventory_turn(&mut sweep, None, |step| own_reply(step, 40, false)).await;
+        let mut outbox = OwnOutbox::new(40);
+        let _ = inventory_turn(&mut sweep, None, |step| outbox.answer(step, false)).await;
         assert_eq!((sweep.walk, sweep.resume), (OwnWalk::Ascending, 8));
-        let step = inventory_turn(&mut sweep, None, |step| own_reply(step, 39, false)).await;
+        // A window keeps the held end, so its request gets a refusal.
+        outbox.end = 39;
+        let step = inventory_turn(&mut sweep, None, |step| outbox.answer(step, false)).await;
         assert_eq!(step, Some(InventoryStep::Window(8, OwnWalk::Ascending)));
         assert_eq!((sweep.walk, sweep.resume), (OwnWalk::Opening, 0));
         // The remembered end only orders requests, so it may stay.
         assert_eq!(sweep.completed_end, 40);
 
-        // The same holds for a refresh, and its hint stays pending.
-        let _ = inventory_turn(&mut sweep, None, |step| own_reply(step, 40, false)).await;
+        // A refresh can open a page with the smaller end. Its hint stays
+        // pending.
+        outbox.end = 40;
+        let _ = inventory_turn(&mut sweep, None, |step| outbox.answer(step, false)).await;
         sweep.ascending = PAGES_PER_SLICE;
         sweep.loss_pending = true;
-        let step = inventory_turn(&mut sweep, None, |step| own_reply(step, 39, false)).await;
+        outbox.end = 39;
+        let step = inventory_turn(&mut sweep, None, |step| outbox.answer(step, false)).await;
         assert_eq!(step, Some(InventoryStep::Refresh));
-        assert_eq!(sweep.walk, OwnWalk::Opening);
+        assert_eq!((sweep.walk, sweep.resume), (OwnWalk::Opening, 0));
         assert!(sweep.loss_pending);
+
+        // So can the first page after a released place. The walk starts over.
+        sweep.loss_pending = false;
+        (sweep.resume, sweep.end, sweep.ascending) = (32, 40, PAGES_PER_SLICE);
+        outbox.end = 7;
+        let _ = inventory_turn(&mut sweep, None, |step| outbox.answer(step, false)).await;
+        assert_eq!((sweep.resume, sweep.end), (7, 7));
+    }
+
+    /// Run the walk until it has offered every ordinal below `resume`.
+    async fn walk_to(sweep: &mut PeerSweep, outbox: &mut OwnOutbox, resume: u64) {
+        for _ in 0..32 {
+            if sweep.resume == resume {
+                return;
+            }
+            let _ = inventory_turn(sweep, None, |step| outbox.answer(step, false)).await;
+        }
+        panic!("the walk did not reach {resume}");
+    }
+
+    /// The ordinary case: a few messages are sent, and lost, just after the
+    /// walk reached its end.
+    #[tokio::test]
+    async fn a_hint_at_the_end_of_the_walk_asks_for_what_was_added_since() {
+        let cases: [(u64, u64, &[u64]); 6] = [
+            (5, 5, &[]),
+            (5, 6, &[5]),
+            (40, 41, &[40]),
+            (40, 48, &[40]),
+            (40, 49, &[41, 40]),
+            (40, 100, &[92, 84, 76]),
+        ];
+        for (end, added, expected) in cases {
+            let mut sweep = PeerSweep::new(PeerId::from_u64(1), false);
+            sweep.completed_end = end;
+            let mut outbox = OwnOutbox::new(end);
+            walk_to(&mut sweep, &mut outbox, end).await;
+
+            outbox.end = added;
+            sweep.loss_pending = true;
+            let steps = walk_own_outbox(
+                &mut sweep,
+                |step| outbox.answer(step, false),
+                |sweep, _| {
+                    sweep.note_newest_fetch();
+                },
+            )
+            .await;
+            assert_eq!(steps[0], InventoryStep::Refresh);
+            assert!(steps[1..].iter().all(|step| is_newest(*step)));
+            assert_eq!(starts(&steps), expected, "from {end} to {added}");
+            assert!(!sweep.loss_pending, "from {end} to {added}");
+        }
+    }
+
+    /// Once the walk has ended, nothing in this sweep offers a newest entry
+    /// again, so one that could not be saved must not wait for the long rest.
+    #[tokio::test]
+    async fn a_newest_entry_left_behind_after_the_walk_shortens_the_rest() {
+        let mut sweep = PeerSweep::new(PeerId::from_u64(1), false);
+        sweep.completed_end = 5;
+        let mut outbox = OwnOutbox::new(5);
+        walk_to(&mut sweep, &mut outbox, 5).await;
+
+        outbox.end = 6;
+        sweep.loss_pending = true;
+        let steps = walk_own_outbox(
+            &mut sweep,
+            |step| outbox.answer(step, false),
+            |sweep, step| {
+                if is_newest(step) {
+                    sweep.finish_original(false);
+                }
+            },
+        )
+        .await;
+        assert_eq!(starts(&steps), [5]);
+        assert!(sweep.due <= SystemClock.monotonic_ms() + RETRY_MS);
+    }
+
+    #[tokio::test]
+    async fn a_detour_in_the_middle_never_repeats_the_next_ascending_page() {
+        let cases: [(u64, &[u64]); 2] = [(40, &[32]), (41, &[33, 32])];
+        for (added, expected) in cases {
+            let mut sweep = PeerSweep::new(PeerId::from_u64(1), false);
+            sweep.completed_end = 36;
+            let mut outbox = OwnOutbox::new(36);
+            walk_to(&mut sweep, &mut outbox, 32).await;
+
+            outbox.end = added;
+            sweep.loss_pending = true;
+            let steps = walk_own_outbox(
+                &mut sweep,
+                |step| outbox.answer(step, false),
+                |sweep, _| {
+                    sweep.note_newest_fetch();
+                },
+            )
+            .await;
+            assert_eq!(steps[0], InventoryStep::Refresh);
+            assert_eq!(starts(&steps), expected);
+            assert_eq!(
+                steps.last(),
+                Some(&InventoryStep::Window(32, OwnWalk::Ascending))
+            );
+            // The requested pages reach the refreshed end, so the hint is
+            // settled even where no newest window had to open.
+            assert!(!sweep.loss_pending);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_hint_outlives_newest_windows_that_never_arrive() {
+        let peer = PeerId::from_u64(1);
+        for (end, hinted_at) in [(40, 40), (80, 32)] {
+            let mut sweep = PeerSweep::new(peer, false);
+            sweep.completed_end = end;
+            let mut outbox = OwnOutbox::new(end);
+            walk_to(&mut sweep, &mut outbox, hinted_at).await;
+
+            outbox.end = end + 1;
+            sweep.loss_pending = true;
+            let steps = walk_own_outbox(
+                &mut sweep,
+                |step| {
+                    if is_newest(step) {
+                        lost_reply()
+                    } else {
+                        outbox.answer(step, false)
+                    }
+                },
+                |_, _| {},
+            )
+            .await;
+            assert_eq!(steps[0], InventoryStep::Refresh);
+            assert!(steps[1..4].iter().all(|step| is_newest(*step)));
+            assert!(sweep.loss_pending, "hinted at {hinted_at} of {end}");
+
+            // The rest is cut short once, and the next sweep asks again even
+            // if it would otherwise see nothing new.
+            let mut peers = VecDeque::from([sweep]);
+            HistoryLossHints::default().relieve(&mut peers, 0, &[peer], None);
+            assert_eq!(peers[0].due, RETRY_MS);
+            peers[0].completed_end = end + 1;
+            let steps =
+                walk_own_outbox(&mut peers[0], |step| outbox.answer(step, false), |_, _| {}).await;
+            assert_eq!(starts(&steps)[0], end + 1 - OWN_PAGE_SPAN);
+            assert!(!peers[0].loss_pending);
+        }
+    }
+
+    /// The end that a long walk opened with can be minutes old.
+    #[tokio::test]
+    async fn an_unnamed_loss_turns_a_running_walk_to_the_newest_messages_once() {
+        let peer = PeerId::from_u64(1);
+        for in_flight in [false, true] {
+            let mut sweep = PeerSweep::new(peer, false);
+            sweep.completed_end = 80;
+            let mut outbox = OwnOutbox::new(80);
+            walk_to(&mut sweep, &mut outbox, 24).await;
+            let mut hints = HistoryLossHints::default();
+            hints.observe_unnamed();
+            if in_flight {
+                // A task holds the sweep while the loss is noted.
+                hints.relieve(&mut VecDeque::new(), 0, &[peer], Some(peer));
+                walk_to(&mut sweep, &mut outbox, 32).await;
+            } else {
+                walk_to(&mut sweep, &mut outbox, 32).await;
+                let mut peers = VecDeque::from([sweep]);
+                hints.relieve(&mut peers, 0, &[peer], None);
+                sweep = peers.pop_front().unwrap();
+            }
+            assert_eq!(sweep.ascending, PAGES_PER_SLICE);
+            hints.accept(&mut sweep);
+            assert_eq!(sweep.next_step(), InventoryStep::Refresh);
+
+            outbox.end = 81;
+            let steps =
+                walk_own_outbox(&mut sweep, |step| outbox.answer(step, false), |_, _| {}).await;
+            assert_eq!(starts(&steps)[0], 81 - OWN_PAGE_SPAN);
+            let detours = steps.iter().filter(|step| is_newest(**step)).count();
+            assert_eq!(detours, 1);
+            assert!(hints.pending.is_empty());
+            assert!(!sweep.loss_pending);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_claimed_endless_outbox_gives_its_place_back_and_keeps_its_position() {
+        let peer = PeerId::from_u64(1);
+        let mut sweep = PeerSweep::new(peer, false);
+        let mut outbox = OwnOutbox::new(u64::MAX);
+        let (mut held, mut releases, mut position) = (0, 0, 0);
+        for _ in 0..200 {
+            let step = inventory_turn(&mut sweep, None, |step| outbox.answer(step, false)).await;
+            if let Some(step) = step {
+                assert_eq!(step == InventoryStep::First, held == 0);
+                held += 1;
+                assert!(held <= OWN_HOLD_PAGES);
+            } else if sweep.walk == OwnWalk::Opening {
+                // Each place bought at least one whole ascending slice.
+                let slice = u64::from(PAGES_PER_SLICE) * OWN_PAGE_SPAN;
+                assert!(sweep.resume >= position + slice);
+                (held, position) = (0, sweep.resume);
+                releases += 1;
+            }
+        }
+        assert!(releases >= 15, "released {releases} times");
+
+        // A loss between two places is not forgotten either.
+        while sweep.walk != OwnWalk::Opening {
+            let _ = inventory_turn(&mut sweep, None, |step| outbox.answer(step, false)).await;
+        }
+        let position = sweep.resume;
+        let mut peers = VecDeque::from([sweep]);
+        let mut hints = HistoryLossHints::default();
+        hints.observe_unnamed();
+        hints.relieve(&mut peers, 0, &[peer], None);
+        let sweep = &mut peers[0];
+        for expected in [
+            InventoryStep::First,
+            InventoryStep::Window(
+                u64::MAX - OWN_PAGE_SPAN,
+                OwnWalk::Newest {
+                    start: u64::MAX - OWN_PAGE_SPAN,
+                    left: NEWEST_PAGES - 1,
+                    fetched: false,
+                },
+            ),
+            InventoryStep::Window(position, OwnWalk::Ascending),
+        ] {
+            let step = inventory_turn(sweep, None, |step| outbox.answer(step, false)).await;
+            assert_eq!(step, Some(expected));
+        }
+    }
+
+    #[tokio::test]
+    async fn lost_ascending_windows_give_the_place_back_after_three_tries() {
+        let mut sweep = PeerSweep::new(PeerId::from_u64(1), false);
+        sweep.completed_end = 40;
+        let mut outbox = OwnOutbox::new(40);
+        walk_to(&mut sweep, &mut outbox, 8).await;
+        for walk in [OwnWalk::Ascending, OwnWalk::Ascending, OwnWalk::Opening] {
+            let step = inventory_turn(&mut sweep, None, |_| lost_reply()).await;
+            assert_eq!(step, Some(InventoryStep::Window(8, OwnWalk::Ascending)));
+            assert_eq!((sweep.walk, sweep.resume), (walk, 8));
+        }
+        // The next place continues there without handling the first entries
+        // again.
+        let step = inventory_turn(&mut sweep, None, |step| outbox.answer(step, false)).await;
+        assert_eq!(step, Some(InventoryStep::First));
+        assert_eq!(sweep.next_entry as u64, OWN_PAGE_SPAN);
+        assert_eq!(
+            sweep.next_step(),
+            InventoryStep::Window(8, OwnWalk::Ascending)
+        );
+    }
+
+    #[tokio::test]
+    async fn greedy_contacts_cannot_keep_another_from_its_first_page() {
+        for refuse_walk in [false, true] {
+            let mut peers: VecDeque<_> = (0..=MAX_RETAINED_PEER_PAGES as u64)
+                .map(|seed| PeerSweep::new(PeerId::from_u64(seed + 1), false))
+                .collect();
+            let waiting = peers[MAX_RETAINED_PEER_PAGES].peer;
+            let (mut turns, mut exact_turns) = (0, 0);
+            loop {
+                // These replies carry no page, so the walk shows who has one.
+                let held = peers
+                    .iter()
+                    .filter(|sweep| sweep.walk != OwnWalk::Opening)
+                    .count();
+                let can_open_page = held < MAX_RETAINED_PEER_PAGES;
+                let (index, _) = select_due_turn(
+                    peers.iter().map(|sweep| {
+                        (sweep.walk != OwnWalk::Opening || can_open_page)
+                            .then_some(HistoryTurn::Discovery)
+                    }),
+                    &mut exact_turns,
+                )
+                .expect("a contact with a place can always take a turn");
+                let mut sweep = peers.remove(index).unwrap();
+                if sweep.peer == waiting {
+                    break;
+                }
+                let _ = inventory_turn(&mut sweep, None, |step| {
+                    if refuse_walk && matches!(step, InventoryStep::Window(_, OwnWalk::Ascending)) {
+                        lost_reply()
+                    } else {
+                        OwnOutbox::new(u64::MAX).answer(step, false)
+                    }
+                })
+                .await;
+                peers.push_back(sweep);
+                turns += 1;
+                // At most eight pages and two pauses for each greedy contact.
+                assert!(turns <= MAX_RETAINED_PEER_PAGES * (OWN_HOLD_PAGES as usize + 2));
+            }
+            // The greedy contacts really had every place first.
+            assert!(turns > MAX_RETAINED_PEER_PAGES);
+        }
+    }
+
+    /// An original can be refused for good, for example when its parent never
+    /// existed. Each rescan tries it again, but that needs no newest slices.
+    #[tokio::test]
+    async fn one_entry_that_never_saves_does_not_repeat_the_newest_slices() {
+        let mut sweep = PeerSweep::new(PeerId::from_u64(1), false);
+        let sweeps: [&[u64]; 3] = [&[32, 0, 8, 16, 24, 32], &[8, 16, 24, 32], &[8, 16, 24, 32]];
+        for expected in sweeps {
+            let mut outbox = OwnOutbox::new(40);
+            let steps = walk_own_outbox(
+                &mut sweep,
+                |step| outbox.answer(step, false),
+                |sweep, step| {
+                    if step == InventoryStep::Window(16, OwnWalk::Ascending) {
+                        sweep.finish_original(false);
+                    }
+                },
+            )
+            .await;
+            assert_eq!(starts(&steps), expected);
+            // It still shortens the rest before the next try.
+            assert!(sweep.due <= SystemClock.monotonic_ms() + RETRY_MS);
+        }
     }
 
     #[test]

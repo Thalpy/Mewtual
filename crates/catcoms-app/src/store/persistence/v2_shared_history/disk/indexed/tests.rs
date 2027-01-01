@@ -322,6 +322,7 @@ fn indexed_archive_partial_wal_stays_held_but_original_warm_owner_finishes_exact
     assert!(disk.recover(&KEY, &session, pay()).is_err());
     assert_eq!(std::fs::read(root.child(WAL)).unwrap(), torn);
     assert_eq!(pending.commit(&disk, &KEY).unwrap(), expected);
+    assert!(pending.new_record(), "its own interrupted write counts");
     assert_eq!(
         disk.read(&KEY, expected.action, &session, pay())
             .unwrap()
@@ -425,10 +426,11 @@ fn indexed_archive_target_audit_preserves_the_exact_edit_delete_chain_and_quota(
     let actions = [first, edit, delete];
     for action in &actions {
         let (expected, bytes) = bundle(action, OwnerFactId::from_bytes([14; 32]), &mut rng);
-        disk.prepare_save(&KEY, expected, &bytes, &mut rng, &session, pay())
-            .unwrap()
-            .commit(&disk, &KEY)
+        let mut added = disk
+            .prepare_save(&KEY, expected, &bytes, &mut rng, &session, pay())
             .unwrap();
+        added.commit(&disk, &KEY).unwrap();
+        assert!(added.new_record());
     }
     let target = actions[0].id();
     let page = disk
@@ -476,6 +478,14 @@ fn indexed_archive_target_audit_preserves_the_exact_edit_delete_chain_and_quota(
         disk.prepare_save(&KEY, over, &bytes, &mut NeverRng, &session, pay()),
         Err(AppError::ChatV2ArchiveFull)
     ));
+    // A saved retry still succeeds here, but it must not look like free space.
+    let (retry, saved) = bundle(&actions[0], OwnerFactId::from_bytes([14; 32]), &mut rng);
+    let mut repeated = disk
+        .prepare_save(&KEY, retry, &saved, &mut NeverRng, &session, pay())
+        .unwrap();
+    assert_eq!(repeated.commit(&disk, &KEY).unwrap().action, target);
+    assert!(!repeated.new_record());
+    drop(repeated);
     assert_eq!(std::fs::read(root.child(INDEXED_HEAD_NAME)).unwrap(), head);
     assert!(!root.child(WAL).exists());
     // The byte limit reports the same refusal while record slots remain.

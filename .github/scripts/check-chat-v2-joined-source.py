@@ -12,7 +12,7 @@ import re
 import sys
 
 REPO = Path(__file__).resolve().parents[2]
-REGISTRY_NORMAL_COUNT = 467
+REGISTRY_NORMAL_COUNT = 468
 COHORTS = (
     ("core-read-accessors", "catcoms-replication", "v2_general::tests::read_accessors", 3),
     ("joined-facts", "catcoms-sync", "owner_v2::joined_source::tests", 4),
@@ -98,8 +98,8 @@ REGISTRY_PARTITIONS = (
     ("sources-joined", SOURCES + "join::", (), 11),
     ("sources-network", SOURCES + "network::", (), 27),
     # Windows completed 22 of 24 before the batch deadline. Isolate the
-    # five founder cases, including the multi-vault survivor TCP fixture.
-    ("sources-mounted-founders", INVITES + "mounted_founder_", (), 5),
+    # six founder cases, including the multi-vault survivor TCP fixture.
+    ("sources-mounted-founders", INVITES + "mounted_founder_", (), 6),
     ("sources-mounted-invites", INVITES + "mounted_", (INVITES + "mounted_founder_",), 19),
     ("sources-native-invites", INVITES + "native_runtime_invite_", (), 18),
     ("sources-other-invites", INVITES, (INVITES + "mounted_", INVITES + "native_runtime_invite_"), 5),

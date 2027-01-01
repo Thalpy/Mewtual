@@ -15,7 +15,8 @@ Only use trusted operator settings.
 For the `received-archive-index` reply to `get_message_page`, optional
 `atCapacity: true` means the checked archive reached its record or byte cap, or
 that the last attempt to save a new record was refused because it would pass a
-cap. The second case clears after any successful save.
+cap. The second case clears only after a new record has been written. A record
+that was already saved still saves successfully, and proves nothing about room.
 Only an available archive can report it. Omitting the field preserves the
 ordinary reply shape and makes no promise that the next append will fit.
 An unsettled live projection can trigger an index-only check, at most once
@@ -35,9 +36,15 @@ These notices are ephemeral. The exact save receipt still controls success.
 
 `found_server` refuses `isDm: true` in Chat V2 with "Direct messages are not
 available in Chat V2 yet." It does so before it checks the request ID and before
-anything is saved. If a setup step fails, the error asks the person to keep
-Mewtual open and retry with the same request, because closing it before setup
-finishes can leave the vault unable to open.
+anything is saved. Other setup errors ask for a retry with the same request. An
+error after the Pending row was saved, and before the server is active, adds "Keep
+Mewtual open until setup finishes. Closing it first can leave this vault unable to
+open." So does a failed save of that row, because the row may be saved already.
+This includes the busy and interrupted errors. Errors before that save and after
+activation do not add it, because closing is harmless then. A retry repeats all
+steps and does not remember the earlier attempt. Its error follows the step that
+failed, so it can lack the advice while the row is still Pending, or give it when
+the server is already active.
 
 `unlock` can return "Your vault secret is correct, but creating a server in this
 vault was interrupted before it finished. This version cannot open the vault
@@ -378,9 +385,17 @@ Expired cursors release their slots and recovery checks that holder again.
 
 After the first served archive page, the founder also requests the holder's
 own-outbox pages in the existing member-history grammar. The holder applies the
-same contact approval. IDs from those pages use the exact own-original request,
-and the reply must carry the holder's own Admission. There is no new wire or
-saved format.
+same contact approval to these pages. IDs from them use the exact own-original
+request, and the reply must carry the holder's own Admission. There is no new
+wire or saved format.
+
+The exact own-original request does not check contact approval at the holder. The
+holder checks that the request opens with a key that only current members of the
+group and channel can derive, that it names the two peers of the live connection
+it arrived on, and that the ID is in the holder's own outbox for that channel
+under its current Admission. A holder that withdraws contact approval after
+serving a page therefore still answers for IDs the requester already knows. An
+exact archive request does check the approval.
 
 The opt-in indexed backing drafts the same wire pages directly from its exact
 selected root, retaining only current and previous offers per peer. A sweep

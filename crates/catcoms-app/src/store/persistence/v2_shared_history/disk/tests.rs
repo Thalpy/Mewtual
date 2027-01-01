@@ -84,13 +84,12 @@ fn shared_history_disk_selects_exact_originals_and_finishes_only_its_authenticat
     let first = original(&scope, 18);
     let (expected, bytes) = encode(&scope, &first, admission, &mut rng);
     let disk = owner();
-    assert_eq!(
-        disk.prepare_save(&KEY, expected, &bytes, &mut rng, &session, pay())
-            .unwrap()
-            .commit(&disk, &KEY)
-            .unwrap(),
-        expected
-    );
+    let mut added = disk
+        .prepare_save(&KEY, expected, &bytes, &mut rng, &session, pay())
+        .unwrap();
+    assert_eq!(added.commit(&disk, &KEY).unwrap(), expected);
+    assert!(added.new_record());
+    drop(added);
     let (retry, resealed) = encode(&scope, &first, admission, &mut rng);
     assert_ne!(retry, expected);
     let mut repeated = disk
@@ -279,6 +278,7 @@ fn shared_history_disk_selects_exact_originals_and_finishes_only_its_authenticat
     std::fs::remove_file(&wal_name).unwrap();
     std::fs::rename(&parked, &wal_name).unwrap();
     assert_eq!(prepared.commit(&disk, &KEY).unwrap(), selected);
+    assert!(prepared.new_record(), "its own interrupted write counts");
     assert!(!wal_name.exists());
     drop(prepared);
     drop(disk);
@@ -413,13 +413,13 @@ fn shared_history_disk_selects_exact_originals_and_finishes_only_its_authenticat
         .read(&KEY, selected.action, &session, pay())
         .unwrap()
         .is_some());
-    assert_eq!(
-        disk.prepare_save(&KEY, retry, &resealed, &mut rng, &session, pay())
-            .unwrap()
-            .commit(&disk, &KEY)
-            .unwrap(),
-        expected
-    );
+    // A saved retry still succeeds here, but it must not look like free space.
+    let mut repeated = disk
+        .prepare_save(&KEY, retry, &resealed, &mut rng, &session, pay())
+        .unwrap();
+    assert_eq!(repeated.commit(&disk, &KEY).unwrap(), expected);
+    assert!(!repeated.new_record());
+    drop(repeated);
     drop(disk);
 
     // A separate byte limit refuses the same append even with record slots left.

@@ -6,7 +6,6 @@ use crate::store::{
     NativeTextFounderArchiveContinuation, NativeTextFounderArchiveInventory,
     NativeTextFounderArchiveInventoryReply, NativeTextFounderArchivePage,
     NativeTextFounderArchivePeer, NativeTextFounderDependencyExchange,
-    NativeTextFounderOwnOutboxPosition,
 };
 
 impl<R: CryptoRngCore> NativeTextMemberPreparation<catcoms_net::MeshService, R> {
@@ -31,12 +30,10 @@ impl<R: CryptoRngCore> NativeTextMemberPreparation<catcoms_net::MeshService, R> 
         self,
         receiver: &NativeTextFounderMemberReceiver<R>,
         holder: &NativeTextFounderArchivePeer,
-        resume: Option<NativeTextFounderOwnOutboxPosition>,
     ) -> Result<NativeTextFounderArchiveInventory, V2MemberSaveRefusal> {
-        match self.run_archive_recovery(
-            receiver,
-            FounderArchiveOperation::StartOwnOutbox(holder, resume),
-        )? {
+        match self
+            .run_archive_recovery(receiver, FounderArchiveOperation::StartOwnOutbox(holder))?
+        {
             FounderReceiveOutcome::ArchiveInventoryRequest(request) => Ok(request),
             _ => Err(V2MemberSaveRefusal::Failed),
         }

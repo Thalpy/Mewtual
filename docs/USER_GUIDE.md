@@ -136,7 +136,11 @@ for this view. The thumbs-up button prepares a reply for you to send. Other memb
 won't see your pins or a shared reaction count. Check **Settings → Pending messages**
 for outstanding V2 requests. Retry only when the conversation is available.
 After an interrupted group creation, choose **Resume creating** on the start screen
-to continue with the saved group name. Unlocking alone won't create a group.
+to continue with the saved group name. Keep Mewtual open until the group appears,
+because resuming works only while the app stays open. If it closes or crashes after
+setup has begun to save the group, this version cannot open the vault again. It tells
+you that your vault secret is correct and that creating a server was interrupted. The
+vault stays locked and its files are kept. Unlocking alone won't create a group.
 
 The full layout described below also covers the older chat mode. Its DMs, additional
 groups, voice calls and shared pins are unavailable in this preview.

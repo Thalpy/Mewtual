@@ -621,8 +621,10 @@ impl PreparedSharedHistorySave {
         }
         let path = disk.directory.child(WAL);
         if self.attempt.is_none() {
-            disk.indexed_recover_locked(key)?;
+            let recovered = disk.indexed_recover_locked(key)?;
             if let Some(selected) = self.prior_selection(disk, key)? {
+                // Finishing an interrupted write of this record adds it.
+                self.already_saved = recovered != Some(selected);
                 return Ok(selected);
             }
             let original = self.indexed.as_mut().ok_or_else(refused)?;

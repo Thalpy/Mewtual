@@ -587,13 +587,18 @@ fn note_founder_archive_change(
         );
         return;
     }
+    #[cfg(test)]
     if receipt.archived == Some(true) {
-        local.clear_archive_full();
-        #[cfg(test)]
         local.record_archive_selection(receipt.action, SystemClock.monotonic_ms());
     }
     if receipt.archived != Some(false) {
-        local.settle_archive_change(receipt.action, receipt.projection_target);
+        // Any member can send an old post again, so one that was already saved
+        // must not end a full-archive pause.
+        local.settle_saved_archive_change(
+            receipt.action,
+            receipt.projection_target,
+            receipt.archive_new_record,
+        );
     }
 }
 
@@ -1464,9 +1469,8 @@ fn apply_original(
                 .ok()
                 .map(JoinedApply::Ordinary)
         }
-        Ok(Some(_)) => {
-            local.settle_archive_change(action, target);
-            local.clear_archive_full();
+        Ok(Some(saved)) => {
+            local.settle_saved_archive_change(action, target, saved.new_record);
             status.ok().map(JoinedApply::Ordinary)
         }
         Err(refusal) => {
@@ -1764,6 +1768,7 @@ mod live_alert_tests {
                     action: target,
                     projection_target: target,
                     archived,
+                    archive_new_record: archived == Some(true),
                     archive_full: false,
                     archive_busy: false,
                 },
@@ -1797,6 +1802,7 @@ mod live_alert_tests {
             action: target,
             projection_target: target,
             archived: Some(!archive_full),
+            archive_new_record: !archive_full,
             archive_full,
             archive_busy: false,
         };
@@ -1812,9 +1818,52 @@ mod live_alert_tests {
         assert!(local
             .archive_full_wait(SystemClock.monotonic_ms())
             .is_some());
-        // Any later save proves that there is room again.
+        // A new record proves that there is room again.
         note_founder_archive_change(&local, &receipt(false));
         assert!(!local.archive_full());
+    }
+
+    /// The archive accepts a post that it already holds, whether or not it has
+    /// room. Ending the pause for that let any member restart the fetches, and
+    /// the next refusal then owed another notice.
+    #[test]
+    fn a_post_that_was_already_saved_does_not_end_a_full_archive_pause() {
+        let refused = ActionId::from_bytes([1; 32]);
+        let old = ActionId::from_bytes([2; 32]);
+        let founder = |local: &server_table::NativeMemberWork, new_record| {
+            let receipt = NativeTextFounderReceived {
+                action: old,
+                projection_target: old,
+                archived: Some(true),
+                archive_new_record: new_record,
+                archive_full: false,
+                archive_busy: false,
+            };
+            note_founder_archive_change(local, &receipt);
+        };
+        let joined = |local: &server_table::NativeMemberWork, new_record| {
+            local.settle_saved_archive_change(old, old, new_record);
+        };
+        let saves: [&dyn Fn(&server_table::NativeMemberWork, bool); 2] = [&founder, &joined];
+        for save in saves {
+            let local = server_table::NativeMemberWork::new();
+            local.refuse_full_archive_change(refused, refused, 1_000);
+            assert!(local.take_archive_full_notice());
+            let wait = local.archive_full_wait(2_000);
+            assert!(wait.is_some());
+
+            assert_eq!(local.reserve_archive_change(old, old), Some(true));
+            save(&local, false);
+            // The retry settles its own debt and changes nothing else.
+            assert!(local.pending_archive_changes().iter().all(Option::is_none));
+            assert!(local.archive_full());
+            assert_eq!(local.archive_full_wait(2_000), wait);
+            local.refuse_full_archive_change(refused, refused, 2_000);
+            assert!(!local.take_archive_full_notice());
+
+            save(&local, true);
+            assert!(!local.archive_full());
+        }
     }
 
     #[test]
@@ -2036,6 +2085,7 @@ mod contention_tests {
                 action,
                 projection_target: action,
                 archived: Some(archived),
+                archive_new_record: archived,
                 archive_full: false,
                 archive_busy,
             })

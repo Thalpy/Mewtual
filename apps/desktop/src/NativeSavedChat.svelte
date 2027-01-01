@@ -688,8 +688,9 @@
       <li class="message-window-edge"><button onclick={resume}>Retry loading messages</button></li>
     {/if}
   </ul>
-  {#if archive?.atCapacity}<small role="status">Received history is full on this device. New messages, edits and deletions may be missing.</small>
-  {:else if archive?.unsettled}
+  <!-- Separate conditions: a full history must not hide the refresh button. -->
+  {#if archive?.atCapacity}<small class="history-full" role="status"><span aria-hidden="true">⚠</span><span>Received history is full on this device. New messages, edits and deletions may be missing.</span></small>{/if}
+  {#if archive?.unsettled}
     <small role="status">Received changes are waiting to be saved. Some messages may be missing.</small>
     {#if readArchive}<button class="ghost small" disabled={busy || archive.loading} onclick={() => { resume(); readArchive?.(false); }}>Refresh received messages</button>{/if}
   {/if}
@@ -729,5 +730,6 @@
   .loading-older,.loading-older:hover{background:none;border-color:transparent;color:var(--muted)}
   .clock-mark{color:var(--muted);font-size:.72rem;line-height:1;cursor:help}
   .page-end{min-height:1px}
+  .history-full{display:flex;gap:.45rem;align-items:baseline;padding:.35rem .6rem;border-left:2px solid var(--warn);background:var(--warn-dim);color:var(--warn)}
   .native-reply{display:flex;gap:.75rem;align-items:center;justify-content:space-between}.native-reply span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 </style>

@@ -6,6 +6,7 @@ use tauri::test::MockRuntime;
 use tokio::sync::{oneshot, Notify};
 
 mod chat_bubbles;
+mod founding_advice;
 mod linked_rejoin_predecessor;
 mod publication_contention;
 mod send_contention;

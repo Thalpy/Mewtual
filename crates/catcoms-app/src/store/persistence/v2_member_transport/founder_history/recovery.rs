@@ -16,7 +16,6 @@ catcoms_rt::redacted_debug! {
     NativeTextFounderArchiveInventoryReply;
     NativeTextFounderArchivePage;
     NativeTextFounderArchiveContinuation;
-    NativeTextFounderOwnOutboxPosition;
 }
 
 /// The two lists one approved holder can offer. Its own posts are not in its
@@ -41,11 +40,6 @@ impl PreparedInventory {
         }
     }
 }
-
-/// A place in one holder's own outbox. It names no message and grants
-/// nothing. The holder checks its contact approval again on every page.
-#[derive(Clone, Copy)]
-pub struct NativeTextFounderOwnOutboxPosition(V2MemberHistoryCursor);
 
 /// A bounded observation of the original attached Discovery provider.
 /// Holding it does not keep the provider or founder runtime installed.
@@ -238,8 +232,9 @@ pub struct NativeTextFounderArchivePage {
     // At most eight IDs. Both Sync decoders enforce their page size.
     actions: Vec<ActionId>,
     next: Option<InventoryCursor>,
-    // These IDs came from the holder's own outbox, not from its archive.
-    own_outbox: bool,
+    // Present when these IDs came from the holder's own outbox, not from its
+    // archive. It keeps the end of that outbox as the page authenticated it.
+    own_outbox: Option<V2MemberHistoryPage>,
     scope: ArchiveInventoryScope,
     _fee: Arc<DependencyPayment>,
 }
@@ -253,6 +248,27 @@ impl NativeTextFounderArchivePage {
     pub fn into_continuation(self) -> Option<NativeTextFounderArchiveContinuation> {
         Some(NativeTextFounderArchiveContinuation {
             cursor: self.next?,
+            scope: self.scope,
+            _fee: self._fee,
+        })
+    }
+
+    /// First position read, first position after this page, and the outbox end
+    /// the holder gave with it. Present only for the holder's own outbox.
+    pub fn own_outbox_span(&self) -> Option<(u64, u64, u64)> {
+        self.own_outbox.as_ref().map(V2MemberHistoryPage::span)
+    }
+
+    /// Read another part of the same outbox next, such as its newest posts.
+    /// The start only orders requests. It cannot pass the end that this page
+    /// authenticated, and the holder checks its approval again.
+    pub fn into_own_outbox_window(
+        self,
+        start: u64,
+    ) -> Option<NativeTextFounderArchiveContinuation> {
+        let cursor = self.own_outbox.as_ref()?.window(start)?;
+        Some(NativeTextFounderArchiveContinuation {
+            cursor: InventoryCursor::OwnOutbox(cursor),
             scope: self.scope,
             _fee: self._fee,
         })
@@ -280,24 +296,11 @@ pub struct NativeTextFounderArchiveContinuation {
     _fee: Arc<DependencyPayment>,
 }
 
-impl NativeTextFounderArchiveContinuation {
-    /// Present only for the holder's own outbox. An archive cursor belongs to
-    /// one provider sweep and must not be kept past it.
-    pub fn own_outbox_position(&self) -> Option<NativeTextFounderOwnOutboxPosition> {
-        match self.cursor {
-            InventoryCursor::OwnOutbox(cursor) => Some(NativeTextFounderOwnOutboxPosition(cursor)),
-            InventoryCursor::Archive(_) => None,
-        }
-    }
-}
-
 pub(in crate::store) enum FounderArchiveOperation<'a> {
     StartInventory(&'a NativeTextFounderArchivePeer),
-    /// Start at the saved position, or at the holder's first own post.
-    StartOwnOutbox(
-        &'a NativeTextFounderArchivePeer,
-        Option<NativeTextFounderOwnOutboxPosition>,
-    ),
+    /// The first page also proves where the holder's outbox ends, so the
+    /// caller can go on from any position with a window of that page.
+    StartOwnOutbox(&'a NativeTextFounderArchivePeer),
     ContinueInventory(&'a NativeTextFounderArchiveContinuation),
     OpenInventory(&'a NativeTextFounderArchiveInventoryReply),
     PrepareOriginal(&'a NativeTextFounderArchivePage, ActionId, bool),
@@ -310,7 +313,7 @@ impl FounderArchiveOperation<'_> {
             // The shared dependency lane admits full wire replies before
             // Sync verifies the narrower page grammar.
             Self::StartInventory(_)
-            | Self::StartOwnOutbox(..)
+            | Self::StartOwnOutbox(_)
             | Self::ContinueInventory(_)
             | Self::PrepareOriginal(..)
             | Self::CheckCopy(_) => FOUNDER_DEPENDENCY_REPLY_FEE,
@@ -340,20 +343,20 @@ impl FounderArchiveOperation<'_> {
                 rng,
             )
             .map(FounderReceiveOutcome::ArchiveInventoryRequest),
-            Self::StartOwnOutbox(holder, resume) => {
-                let cursor =
-                    resume.map_or_else(V2MemberHistoryCursor::first, |position| position.0);
-                prepare_archive_inventory(
-                    access,
-                    verifier,
-                    lane,
-                    (holder, InventoryCursor::OwnOutbox(cursor), None),
-                    session,
-                    fee,
-                    rng,
-                )
-                .map(FounderReceiveOutcome::ArchiveInventoryRequest)
-            }
+            Self::StartOwnOutbox(holder) => prepare_archive_inventory(
+                access,
+                verifier,
+                lane,
+                (
+                    holder,
+                    InventoryCursor::OwnOutbox(V2MemberHistoryCursor::first()),
+                    None,
+                ),
+                session,
+                fee,
+                rng,
+            )
+            .map(FounderReceiveOutcome::ArchiveInventoryRequest),
             Self::ContinueInventory(previous) => {
                 previous.scope.require_current(session)?;
                 prepare_archive_inventory(
@@ -394,7 +397,7 @@ impl FounderArchiveOperation<'_> {
                 let holder = page.original_holder(action, session)?;
                 // The author's own outbox cannot confirm that a second member
                 // keeps a copy.
-                if check_copy && page.own_outbox {
+                if check_copy && page.own_outbox.is_some() {
                     return Err(Refusal::Stale);
                 }
                 // A local copy can satisfy catch-up; only the holder's exact
@@ -484,7 +487,7 @@ fn open_archive_inventory(
             let next = page
                 .continuation()
                 .map(|cursor| InventoryCursor::Archive(Some(cursor)));
-            (page.actions().to_vec(), next, false)
+            (page.actions().to_vec(), next, None)
         }
         PreparedInventory::OwnOutbox(request) => {
             let page = access
@@ -494,7 +497,7 @@ fn open_archive_inventory(
             // this one and still continue.
             let actions: Vec<ActionId> = page.entries().iter().map(|entry| entry.action).collect();
             let next = page.continuation().map(InventoryCursor::OwnOutbox);
-            (actions, next, true)
+            (actions, next, Some(page))
         }
     };
     reply.scope.require_current(session)?;
@@ -534,7 +537,7 @@ fn prepare_archive_original(
     };
     // Each list has its own exact request. The holder answers an archive
     // request from received posts only, so its own post would be a miss.
-    let request = if page.own_outbox {
+    let request = if page.own_outbox.is_some() {
         access.prepare_holder_original(verifier, holder.remote(), action, rng)
     } else {
         access.prepare_archive_original(verifier, holder.remote(), action, rng)

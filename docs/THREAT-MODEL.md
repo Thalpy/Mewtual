@@ -65,8 +65,9 @@ its initial pass. Dial and consent checks remain in force. Gossip loss hints
 reorder checks for independently eligible history peers and can add a bounded
 look at their newest entries. Their publisher is a gossip signing key, which
 anyone able to publish on the topic can invent. Filling the hint queues with
-such keys cannot hide a member's loss: it only brings the ordinary sweeps of
-current contacts forward, at most once every 30 seconds. A stalled
+such keys cannot hide a member's loss. It brings the ordinary sweeps of current
+contacts forward, and a sweep that is already running looks at the newest posts
+too, at most once every 30 seconds. A stalled
 dependency can occupy one exchange and two queued paid originals per joined
 receiver. Overflow can delay display until an authorized holder is reachable.
 At the received archive limit, unconfirmed changes can still prevent
@@ -423,11 +424,24 @@ the holder's total outbox length across channels and can include posts it has no
 sent yet. Approved joined members can already see this. Every current member can
 derive the reply key, so the founder accepts an own original only with the
 holder's own Admission, besides the author signature, open Admission and ancestry
-checks. The holder chooses the claimed end of its outbox. The founder reads at
-most 256 pages before that holder's archive has its next turn, and other holders
-can take turns in between. An own-outbox page earns no copy receipt. A member that
-never approved the founder's contact, including one that only joined by invite,
-still refuses both lists, so its missed posts are not recovered this way.
+checks. An own-outbox page earns no copy receipt. A member that never approved the
+founder's contact, including one that only joined by invite, still refuses both
+lists, so its missed posts are not recovered this way.
+
+The approval covers the lists, not the exact request for one of the holder's own
+originals. For that request the holder checks that it opens with a key that only
+current members of the group and channel can derive, that it names the two peers
+of the live connection it arrived on, and that the ID is in the holder's own
+outbox for that channel under its current Admission. A current member that knows
+an ID, for example from a page served before the approval was withdrawn, can
+therefore still fetch that post. Posts that the holder signed under another
+Admission, and records in its archive, are not served this way.
+
+The holder chooses the claimed end of its outbox. An own-outbox slice therefore
+ends after a fixed small number of pages on both the founder and a joined member.
+The sweep gives its place to other holders, keeps its position and continues after
+a short rest, so a long outbox or an invented end cannot keep a place. The founder
+also gives that holder's archive its next turn after 256 own-outbox pages.
 
 Native member gossip keeps up to eight frames in its original inbox.
 Each frame pays for its retained bytes and a record through the shared
@@ -456,7 +470,9 @@ end that page proved.
 A contact can fill the received archive with valid signed messages. Nothing is
 evicted and no limit is raised. The row reports the full archive and stops
 fetching originals for five minutes at a time, so a full archive does not cause
-continuous fetches.
+continuous fetches. Only a save that wrote a new record ends this pause early or
+clears the notice. Sending an already saved message again does neither, because
+that save succeeds without needing any space.
 The same original route, proof, payment and retry bounds still apply.
 A timed-out nominated request leaves at most one temporary ordering
 opportunity for the same own outbox, after an ordinary discovery turn

@@ -3,12 +3,14 @@
 //! independent of live ancestry. One local checked turn borrows the
 //! original receiver and then yields to live frames.
 //! A holder's own posts are not in its received archive. Once it has served
-//! an archive page, the same holder is asked for its own outbox as well.
+//! an archive page, the same holder is asked for its own outbox as well. That
+//! list is read in short slices, newest posts first, so that one long outbox
+//! delays neither its newest post nor the other holders.
 use super::*;
 use catcoms_app::store::{
     NativeTextFounderArchiveContinuation, NativeTextFounderArchiveInventoryReply,
     NativeTextFounderArchivePage, NativeTextFounderArchivePeer,
-    NativeTextFounderDependencyResponse, NativeTextFounderOwnOutboxPosition,
+    NativeTextFounderDependencyResponse,
 };
 use std::collections::VecDeque;
 use tokio::task::JoinSet;
@@ -31,13 +33,29 @@ const REFRESH_LEAD_MS: u64 =
 const MAX_PAGES: usize = catcoms_app::store::NativeTextJoinedArchivedActions::MAX_INVENTORY_PAGES;
 // A save or a restart can keep the holder's outbox busy for a moment.
 const OWN_RETRIES: u8 = 3;
+// An own outbox can be very long, or claim to be. After this many pages it
+// gives its open sweep to the next holder and continues after a short rest.
+const OWN_SLICE_PAGES: usize = 8;
+const OWN_PAGE_SPAN: u64 = catcoms_sync::owner_v2::V2_MEMBER_HISTORY_PAGE_SPAN as u64;
+// The newest posts are the likeliest to be missing, so look at the last few
+// pages of an own outbox before the walk through all of it.
+const NEWEST_PAGES: u64 = 3;
+// Every slice opens with one page that proves the current end. It must also
+// have room for the walk, or constant new posts could hold the walk still.
+const _: () = assert!(1 + (NEWEST_PAGES as usize) < OWN_SLICE_PAGES);
+// One turn may pass several entries that are already saved. This stops it
+// early on a slow disk, so the receiver's other work is not kept waiting.
+const PASS_MS: u64 = 500;
 
-struct Peer {
-    holder: NativeTextFounderArchivePeer,
-    continuation: Option<NativeTextFounderArchiveContinuation>,
+// The type parameters let the schedule tests use a plain holder and cursor.
+struct Peer<H = NativeTextFounderArchivePeer, C = NativeTextFounderArchiveContinuation> {
+    holder: H,
+    continuation: Option<C>,
     cursor_due: u64,
+    // Pages opened in this sweep. Short retries and the rests between the
+    // slices of an own outbox keep the count, so none of them buys more pages.
     pages: usize,
-    lists: Lists<NativeTextFounderOwnOutboxPosition>,
+    lists: Lists,
     due: u64,
     quiet_delay: u64,
 }
@@ -53,20 +71,48 @@ const _: () = assert!(
         == catcoms_sync::owner_v2::V2_ARCHIVE_HISTORY_PAGE_SIZE
 );
 
-/// Which of one holder's two lists its sweep reads, and where the next part of
-/// its own outbox continues. A position is opaque to this schedule.
-struct Lists<P> {
+/// What an own-outbox request is for. It changes only when a page is finished
+/// or the sweep restarts, so a repeated request keeps its purpose.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OwnStep {
+    /// The first page of a slice, which proves where the outbox ends now.
+    Opening,
+    /// One of the newest pages. They are read in outbox order, so a post still
+    /// comes before its own edit or delete.
+    Newest,
+    /// The walk through the whole outbox. Only this covers every entry.
+    Walking,
+}
+
+/// What follows a finished own-outbox page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OwnNext {
+    /// Another page of this slice, starting at this position.
+    Window(u64),
+    /// The slice is used up. The walk goes on after a short rest.
+    Rest,
+    Finished,
+}
+
+/// Which of one holder's two lists its sweep reads, and where the walk through
+/// its own outbox continues.
+struct Lists {
     // This sweep reads the holder's own outbox instead of its archive.
     own_outbox: bool,
-    // The own outbox has had its first turn on this connection.
+    // The own outbox has had its first turn on this connection. A turn that a
+    // full archive took away is owed again.
     own_tried: bool,
     // A page of the own outbox ran out of local time before its last entry.
     own_cut: bool,
-    // Own-outbox attempts that failed since one last ended normally.
+    // Own-outbox attempts that failed since one last ended normally, or since
+    // the walk last moved on.
     own_failures: u8,
-    // Where the next own-outbox request continues. The holder keeps nothing
-    // for it, so it stays usable for as long as this connection does.
-    own_resume: Option<P>,
+    own_step: OwnStep,
+    // The walk has offered every position below this one. The holder keeps
+    // nothing for it, so it stays usable for as long as this connection does.
+    own_resume: u64,
+    // This sweep has already looked at the newest posts up to this position.
+    own_newest: u64,
     // One start for the archive's pages and one for the own outbox's.
     first_entry: [usize; 2],
 }
@@ -82,16 +128,24 @@ fn own_outbox_follows(own_outbox: bool, served_pages: usize, failures: u8) -> bo
     }
 }
 
-impl<P> Lists<P> {
+impl Lists {
     fn new() -> Self {
         Self {
             own_outbox: false,
             own_tried: false,
             own_cut: false,
             own_failures: 0,
-            own_resume: None,
+            own_step: OwnStep::Opening,
+            own_resume: 0,
+            own_newest: 0,
             first_entry: [0; 2],
         }
+    }
+
+    /// Whether the next page only proves the end of the outbox. The walk has
+    /// already offered the entries at its beginning.
+    fn opens_known_entries(&self) -> bool {
+        self.own_outbox && self.own_step == OwnStep::Opening && self.own_resume > 0
     }
 
     fn first_entry(&self) -> usize {
@@ -111,40 +165,113 @@ impl<P> Lists<P> {
         *first = (*first + 1) % catcoms_sync::owner_v2::V2_ARCHIVE_HISTORY_PAGE_SIZE;
     }
 
-    /// Record a page whose entries all had their turn. `position` is where
-    /// the own outbox continues. Returns whether this sweep ends here.
-    fn finish_page(&mut self, pages: usize, more: bool, position: Option<P>) -> bool {
-        // The page limit holds whatever end the holder claims.
-        let finished = !more || pages == MAX_PAGES;
+    /// Record an archive page whose entries all had their turn. Returns
+    /// whether this sweep ends here.
+    fn finish_archive_page(&mut self, pages: usize, more: bool, paused: bool) -> bool {
+        let finished = !more || pages >= MAX_PAGES;
         if finished {
             self.rotate_first_entry();
         }
-        if self.own_outbox {
-            // A sweep stopped by the page limit resumes here. Its last posts
-            // are the newest, and starting over would never reach them.
-            self.own_resume = position;
-            return finished;
-        }
         // One served archive page proves the holder's approval. Its own posts
-        // must not wait behind a long archive on a short connection.
-        finished || !self.own_tried
+        // must not wait behind a long archive on a short connection. During a
+        // full-archive pause they could not be saved, so the archive goes on.
+        finished || (!self.own_tried && !paused)
+    }
+
+    /// Record an own-outbox page whose entries all had their turn, and choose
+    /// what follows. The span is the page's first position, the position after
+    /// it, and the end that the holder proved with it. The holder chooses that
+    /// end, so the page limits hold whatever it claims.
+    fn finish_own_page(
+        &mut self,
+        pages: usize,
+        (_, next, end): (u64, u64, u64),
+        unsaved: bool,
+    ) -> OwnNext {
+        if unsaved {
+            // A full archive kept an entry from being fetched. Keep the
+            // position, so the same page is read again after the pause.
+            self.own_tried = false;
+            return OwnNext::Finished;
+        }
+        match self.own_step {
+            OwnStep::Opening => {
+                if self.own_resume == 0 {
+                    self.own_resume = next;
+                } else if end < self.own_resume {
+                    // This is no longer the outbox that the walk began in.
+                    (self.own_resume, self.own_newest) = (0, 0);
+                }
+                let newest = end
+                    .saturating_sub(NEWEST_PAGES * OWN_PAGE_SPAN)
+                    .max(self.own_newest);
+                if newest > self.own_resume && newest < end {
+                    self.own_newest = newest;
+                    self.own_step = OwnStep::Newest;
+                } else {
+                    // The walk itself reaches the newest posts next.
+                    self.own_step = OwnStep::Walking;
+                }
+            }
+            OwnStep::Newest => {
+                self.own_newest = next;
+                if next >= end {
+                    self.own_step = OwnStep::Walking;
+                }
+            }
+            OwnStep::Walking => {
+                self.own_resume = next;
+                self.own_failures = 0;
+            }
+        }
+        let start = match self.own_step {
+            OwnStep::Newest => self.own_newest,
+            OwnStep::Opening | OwnStep::Walking => self.own_resume,
+        };
+        let complete = start >= end;
+        if complete || pages >= MAX_PAGES {
+            self.rotate_first_entry();
+            if complete {
+                // Start over next time, so an entry that failed gets a turn.
+                self.own_resume = 0;
+            }
+            return OwnNext::Finished;
+        }
+        if pages.is_multiple_of(OWN_SLICE_PAGES) {
+            OwnNext::Rest
+        } else {
+            OwnNext::Window(start)
+        }
+    }
+
+    /// A full archive has no room for anything an own outbox offers. Owe the
+    /// holder that turn and keep the position of its walk.
+    fn set_own_aside(&mut self) {
+        self.own_outbox = false;
+        self.own_tried = false;
     }
 
     /// Choose the list for this holder's next sweep. Returns whether that is
     /// its own outbox.
-    fn end_sweep(&mut self, served_pages: usize, failed: bool) -> bool {
+    fn end_sweep(&mut self, served_pages: usize, failed: bool, paused: bool) -> bool {
         if self.own_outbox {
             self.own_failures = if failed {
                 self.own_failures.saturating_add(1)
             } else {
                 0
             };
-            if self.own_failures > OWN_RETRIES && served_pages == 0 {
+            if self.own_failures > OWN_RETRIES {
                 // Do not repeat a position that this holder keeps refusing.
-                self.own_resume = None;
+                self.own_resume = 0;
             }
+        } else {
+            // Each own-outbox sweep looks at the newest pages again.
+            self.own_newest = 0;
         }
         self.own_outbox = own_outbox_follows(self.own_outbox, served_pages, self.own_failures);
+        if self.own_outbox && paused {
+            self.set_own_aside();
+        }
         self.own_tried |= self.own_outbox;
         self.own_outbox
     }
@@ -201,26 +328,126 @@ impl LostDuringSweep {
     }
 }
 
-impl Peer {
-    fn restart(&mut self) {
-        self.continuation = None;
-        self.cursor_due = 0;
-        self.pages = 0;
-        self.due = SystemClock.monotonic_ms().saturating_add(RETRY_MS);
+impl<H, C> Peer<H, C> {
+    fn new(holder: H) -> Self {
+        Self {
+            holder,
+            continuation: None,
+            cursor_due: 0,
+            pages: 0,
+            lists: Lists::new(),
+            due: 0,
+            quiet_delay: 0,
+        }
     }
 
-    fn wait_after_sweep(&mut self, lost_live: bool, unnamed_loss: bool) {
-        self.restart();
+    /// Whether a sweep of this holder is under way. Between the slices of its
+    /// own outbox a holder keeps no continuation, but its sweep goes on.
+    fn is_sweeping(&self) -> bool {
+        self.continuation.is_some() || (self.lists.own_outbox && self.pages > 0)
+    }
+
+    /// Give up the open sweep and ask again after a short rest. An own outbox
+    /// goes on from its saved position and so keeps its page count.
+    fn restart(&mut self, now: u64) {
+        self.continuation = None;
+        self.cursor_due = 0;
+        self.lists.own_step = OwnStep::Opening;
+        if !self.lists.own_outbox {
+            self.pages = 0;
+        }
+        self.due = now.saturating_add(RETRY_MS);
+    }
+
+    /// Act on a finished own-outbox page. Returns whether its sweep ended.
+    fn follow_own(
+        &mut self,
+        next: OwnNext,
+        (now, cursor_due): (u64, u64),
+        window: impl FnOnce(u64) -> Option<C>,
+    ) -> bool {
+        match next {
+            OwnNext::Window(start) => {
+                self.continuation = window(start);
+                self.cursor_due = cursor_due;
+                self.continuation.is_none()
+            }
+            OwnNext::Rest => {
+                self.restart(now);
+                false
+            }
+            OwnNext::Finished => true,
+        }
+    }
+
+    /// Choose this holder's next sweep after one ended. `take_losses` settles
+    /// its named and unnamed loss hints, and runs only before a rest.
+    fn end_sweep(
+        &mut self,
+        now: u64,
+        (failed, paused): (bool, bool),
+        take_losses: impl FnOnce() -> (bool, bool),
+    ) {
+        let was_own = self.lists.own_outbox;
+        if self.lists.end_sweep(self.pages, failed, paused) {
+            // Keep any loss hint. The own outbox cannot cover a lost message
+            // that this holder only forwarded.
+            if !was_own {
+                self.pages = 0;
+            }
+            self.restart(now);
+            return;
+        }
+        self.restart(now);
+        let (lost_live, unnamed_loss) = take_losses();
         let (wait, quiet_delay) = rest_after_sweep(self.quiet_delay, lost_live, unnamed_loss);
         self.quiet_delay = quiet_delay;
-        self.due = SystemClock.monotonic_ms().saturating_add(wait);
+        self.due = now.saturating_add(wait);
     }
+}
+
+/// Choose the holder that gets the next page request. A full archive could
+/// save nothing from an own outbox, so those sweeps give up their places for
+/// as long as it lasts. Archive pages go on, because they confirm copies.
+fn choose_holder<H, C>(peers: &mut VecDeque<Peer<H, C>>, now: u64, paused: bool) -> Option<usize> {
+    for peer in peers.iter_mut() {
+        let set_aside = paused && peer.lists.own_outbox;
+        if set_aside {
+            peer.lists.set_own_aside();
+        }
+        if set_aside || (peer.continuation.is_some() && now >= peer.cursor_due) {
+            peer.restart(now);
+        }
+    }
+    next_inventory(
+        now,
+        peers.iter().map(|peer| {
+            (
+                peer.continuation.as_ref().map(|_| peer.cursor_due),
+                peer.due <= now,
+            )
+        }),
+    )
+}
+
+/// Whether this turn may check one more entry of its page. Each check takes
+/// the row again, so a live message waits for at most one of them.
+fn may_pass_more(started: u64, now: u64, live_waiting: bool) -> bool {
+    !live_waiting && now.saturating_sub(started) < PASS_MS
+}
+
+fn archive_paused(local: &server_table::NativeMemberWork) -> bool {
+    local
+        .archive_full_wait(SystemClock.monotonic_ms())
+        .is_some()
 }
 
 struct Page {
     peer: Peer,
     checked: NativeTextFounderArchivePage,
     next: usize,
+    // A full archive kept an own-outbox entry of this page from being saved.
+    unsaved: bool,
     retry_until: u64,
     finish_by: u64,
     cursor_due: u64,
@@ -235,9 +462,7 @@ impl Page {
 
     /// Move past the entries that a full archive could not save.
     fn skip_unsaveable(&mut self, channel: u128, local: &server_table::NativeMemberWork) {
-        let paused = local
-            .archive_full_wait(SystemClock.monotonic_ms())
-            .is_some();
+        let paused = archive_paused(local);
         let own_outbox = self.peer.lists.own_outbox;
         let holder = self.peer.holder.admission();
         while self.action().is_some_and(|action| {
@@ -245,6 +470,7 @@ impl Page {
                 local.copies.wanted(channel, action, holder)
             })
         }) {
+            self.unsaved |= own_outbox;
             self.next += 1;
         }
     }
@@ -342,7 +568,7 @@ impl Recovery {
             || self.reply.as_ref().is_some_and(|r| is_holder(&r.peer))
             || self.active.as_ref().is_some_and(|p| is_holder(&p.peer));
         for peer in self.peers.iter_mut().filter(|peer| is_holder(peer)) {
-            if peer.continuation.is_some() {
+            if peer.is_sweeping() {
                 sweeping = true;
             } else {
                 (peer.due, peer.quiet_delay) =
@@ -376,23 +602,14 @@ impl Recovery {
     /// Queue a holder whose sweep ended, for its own outbox or for its next
     /// archive sweep. A long quiet delay is safe only when no live frame from
     /// it was lost since the archive sweep began.
-    fn end_sweep(&mut self, mut peer: Peer, failed: bool) {
-        let was_own = peer.lists.own_outbox;
-        let served_pages = peer.pages;
-        if peer.lists.end_sweep(served_pages, failed) {
-            // Keep any loss hint. The own outbox cannot cover a lost message
-            // that this holder only forwarded.
-            peer.restart();
-            if was_own {
-                // Short retries share one page limit, so a holder cannot buy
-                // more pages by failing between them.
-                peer.pages = served_pages;
-            }
-        } else {
-            let lost_live = self.lost_during_sweep.take(peer.holder.peer());
-            let unnamed_loss = self.unnamed_during_sweep.take(peer.holder.peer());
-            peer.wait_after_sweep(lost_live, unnamed_loss);
-        }
+    fn end_sweep(&mut self, mut peer: Peer, failed: bool, paused: bool) {
+        let holder = peer.holder.peer();
+        peer.end_sweep(SystemClock.monotonic_ms(), (failed, paused), || {
+            (
+                self.lost_during_sweep.take(holder),
+                self.unnamed_during_sweep.take(holder),
+            )
+        });
         self.peers.push_back(peer);
     }
 
@@ -428,7 +645,9 @@ impl Recovery {
             self.requesting = None;
             match joined {
                 Ok((peer, Some(wire))) => self.reply = Some(Reply { peer, wire }),
-                Ok((peer, None)) => self.end_sweep(peer, true),
+                Ok((peer, None)) => {
+                    self.end_sweep(peer, true, archive_paused(source.member_work()));
+                }
                 Err(_) => {}
             }
         }
@@ -447,6 +666,9 @@ impl Recovery {
             if self.walk.is_none() {
                 if let Some(page) = &mut self.active {
                     page.retry_until = local_deadline();
+                    // This original, or a parent it needs, met the limit.
+                    page.unsaved |=
+                        page.peer.lists.own_outbox && archive_paused(source.member_work());
                 }
             }
             return advanced;
@@ -454,25 +676,80 @@ impl Recovery {
         if let Some(mut page) = self.active.take() {
             if page.peer.holder.is_current_cached() {
                 page.skip_unsaveable(source.channel(), source.member_work());
-                if let Some(action) = page.action() {
-                    return self
-                        .fetch_original(state, source, receiver, (page, action))
-                        .await;
+                if page.action().is_some() {
+                    return self.offer_entries(state, source, receiver, page).await;
                 }
-                page.peer.continuation = page.checked.into_continuation();
-                page.peer.cursor_due = page.cursor_due;
-                let next = page.peer.continuation.as_ref();
-                let more = next.is_some();
-                let position = next.and_then(|next| next.own_outbox_position());
-                let pages = page.peer.pages;
-                if page.peer.lists.finish_page(pages, more, position) {
-                    self.end_sweep(page.peer, false);
-                } else {
-                    self.peers.push_back(page.peer);
-                }
+                self.finish_page(page, archive_paused(source.member_work()));
             }
         }
         self.start_inventory(state, source, receiver).await
+    }
+
+    fn finish_page(&mut self, page: Page, paused: bool) {
+        let Page {
+            mut peer,
+            checked,
+            unsaved,
+            cursor_due,
+            ..
+        } = page;
+        let pages = peer.pages;
+        let ended = if let Some(span) = checked.own_outbox_span() {
+            let next = peer.lists.finish_own_page(pages, span, unsaved);
+            let times = (SystemClock.monotonic_ms(), cursor_due);
+            peer.follow_own(next, times, |start| checked.into_own_outbox_window(start))
+        } else {
+            peer.continuation = checked.into_continuation();
+            peer.cursor_due = cursor_due;
+            let more = peer.continuation.is_some();
+            peer.lists.finish_archive_page(pages, more, paused)
+        };
+        if ended {
+            self.end_sweep(peer, false, paused);
+        } else {
+            self.peers.push_back(peer);
+        }
+    }
+
+    /// Give the page's entries their turn until one needs the network. An
+    /// entry that is already saved costs one local check, so a page of them
+    /// takes one turn instead of eight.
+    async fn offer_entries(
+        &mut self,
+        state: &AppState,
+        source: &Source,
+        mut receiver: FounderReceiver,
+        mut page: Page,
+    ) -> Option<FounderReceiver> {
+        let started = SystemClock.monotonic_ms();
+        while let Some(action) = page.action() {
+            let (returned, passed) = self
+                .fetch_original(state, source, receiver, (page, action))
+                .await?;
+            receiver = returned;
+            // Anything but a passed entry is already back in its place.
+            let Some(next) = passed else {
+                return Some(receiver);
+            };
+            page = next;
+            if self.pending_live.is_none() {
+                tokio::select! {
+                    biased;
+                    event = receiver.next() => {
+                        let Some(event) = event else { return None };
+                        self.pending_live = Some(event);
+                    }
+                    _ = std::future::ready(()) => {},
+                }
+            }
+            let now = SystemClock.monotonic_ms();
+            if !may_pass_more(started, now, self.pending_live.is_some()) {
+                break;
+            }
+            page.skip_unsaveable(source.channel(), source.member_work());
+        }
+        self.active = Some(page);
+        Some(receiver)
     }
 
     async fn open_reply(
@@ -487,7 +764,7 @@ impl Recovery {
         }
         if !reply.wire.is_current_cached() {
             let mut peer = reply.peer;
-            peer.restart();
+            peer.restart(SystemClock.monotonic_ms());
             self.peers.push_back(peer);
             return Some(receiver);
         }
@@ -513,10 +790,16 @@ impl Recovery {
                 );
                 reply.peer.pages += 1;
                 let opened = SystemClock.monotonic_ms();
+                let next = if reply.peer.lists.opens_known_entries() {
+                    checked.actions().len()
+                } else {
+                    0
+                };
                 self.active = Some(Page {
                     peer: reply.peer,
                     checked,
-                    next: 0,
+                    next,
+                    unsaved: false,
                     retry_until: local_deadline(),
                     finish_by: opened.saturating_add(PAGE_MS),
                     cursor_due: opened.saturating_add(CURSOR_USE_MS),
@@ -528,19 +811,22 @@ impl Recovery {
             Err(_failure) => {
                 #[cfg(test)]
                 eprintln!("founder archive could not open inventory: {_failure:?}");
-                self.end_sweep(reply.peer, true);
+                self.end_sweep(reply.peer, true, archive_paused(source.member_work()));
             }
         }
         Some(receiver)
     }
 
+    /// Request one entry, or find that it needs no request. Only the second
+    /// case returns the page, moved on to its next entry. Otherwise the page
+    /// is stored again and this turn is over.
     async fn fetch_original(
         &mut self,
         state: &AppState,
         source: &Source,
         receiver: FounderReceiver,
         (page, action): (Page, ActionId),
-    ) -> Option<FounderReceiver> {
+    ) -> Option<(FounderReceiver, Option<Page>)> {
         let channel = source.channel();
         let (receiver, mut page, received) = self
             .on_row(
@@ -552,9 +838,7 @@ impl Recovery {
                 move |prepared, receiver, data, local| {
                     // Read this under the permit. A live message may have
                     // met the limit since this entry was chosen.
-                    let paused = local
-                        .archive_full_wait(SystemClock.monotonic_ms())
-                        .is_some();
+                    let paused = archive_paused(local);
                     // Only an archive offer can confirm that this holder keeps
                     // a second copy of someone else's post.
                     let probe = if data.peer.lists.own_outbox {
@@ -577,26 +861,22 @@ impl Recovery {
                         // ordinary archive recovery if the holder disconnects after answering.
                         // A full archive could not save one, so drop it unsent.
                         let request = request.filter(|_| covered || !paused);
-                        Ok((request, covered.then_some(probe)))
+                        Ok((request, covered.then_some(probe), false))
                     } else if paused {
-                        Ok((None, None))
+                        Ok((None, None, true))
                     } else {
                         prepared
                             .prepare_founder_archive_original(receiver, &data.checked, action)
-                            .map(|request| (request, None))
+                            .map(|request| (request, None, false))
                     }
                 },
             )
             .await?;
         match received {
-            Ok((Some(exchange), copy)) => {
+            Ok((Some(exchange), copy, _)) => {
                 // Something new was found, so look again soon. A copy check
                 // during a full-archive pause finds nothing new to save.
-                if source
-                    .member_work()
-                    .archive_full_wait(SystemClock.monotonic_ms())
-                    .is_none()
-                {
+                if !archive_paused(source.member_work()) {
                     page.peer.quiet_delay = 0;
                 }
                 #[cfg(test)]
@@ -615,9 +895,16 @@ impl Recovery {
                     page.peer.pages -= 1;
                     self.peers.push_back(page.peer);
                 }
-                return Some(receiver);
+                return Some((receiver, None));
             }
-            Ok((None, _)) => {}
+            Ok((None, _, no_room)) => {
+                page.unsaved |= no_room && page.peer.lists.own_outbox;
+                page.next += 1;
+                page.retry_until = local_deadline();
+                return Some((receiver, Some(page)));
+            }
+            // The cause may be a slot that is taken for a moment, so the next
+            // entry waits for the next turn.
             Err(_failure) => {
                 #[cfg(test)]
                 eprintln!("founder archive could not prepare {action:?}: {_failure:?}");
@@ -626,7 +913,7 @@ impl Recovery {
         page.next += 1;
         page.retry_until = local_deadline();
         self.active = Some(page);
-        Some(receiver)
+        Some((receiver, None))
     }
 
     async fn advance_walk<R: tauri::Runtime>(
@@ -698,11 +985,7 @@ impl Recovery {
             return Some(receiver);
         }
         // A missing parent could not be saved while the archive is full.
-        let may_follow = walk.remaining > 0
-            && source
-                .member_work()
-                .archive_full_wait(SystemClock.monotonic_ms())
-                .is_none();
+        let may_follow = walk.remaining > 0 && !archive_paused(source.member_work());
         let (receiver, response, result) = self
             .on_row(
                 state,
@@ -782,15 +1065,7 @@ impl Recovery {
                     .iter()
                     .any(|other| holder.same_original(&other.holder))
                 {
-                    self.peers.push_back(Peer {
-                        holder,
-                        continuation: None,
-                        cursor_due: 0,
-                        pages: 0,
-                        lists: Lists::new(),
-                        due: 0,
-                        quiet_delay: 0,
-                    });
+                    self.peers.push_back(Peer::new(holder));
                 }
             }
         }
@@ -803,21 +1078,9 @@ impl Recovery {
                 .0
                 .retain(|lost| peers.iter().any(|peer| peer.holder.peer() == *lost));
         }
+        let paused = archive_paused(source.member_work());
         let now = SystemClock.monotonic_ms();
-        for peer in &mut self.peers {
-            if peer.continuation.is_some() && now >= peer.cursor_due {
-                peer.restart();
-            }
-        }
-        let Some(index) = next_inventory(
-            now,
-            self.peers.iter().map(|peer| {
-                (
-                    peer.continuation.as_ref().map(|_| peer.cursor_due),
-                    peer.due <= now,
-                )
-            }),
-        ) else {
+        let Some(index) = choose_holder(&mut self.peers, now, paused) else {
             return Some(receiver);
         };
         let peer = self
@@ -831,15 +1094,17 @@ impl Recovery {
                 receiver,
                 local_deadline(),
                 peer,
-                |prepared, receiver, peer, _| {
+                |prepared, receiver, peer, local| {
+                    // Read this under the permit. A live message may have met
+                    // the limit since this holder was chosen.
+                    if peer.lists.own_outbox && archive_paused(local) {
+                        return Err(V2MemberSaveRefusal::Busy);
+                    }
                     if let Some(continuation) = &peer.continuation {
                         prepared.continue_founder_archive_inventory(receiver, continuation)
                     } else if peer.lists.own_outbox {
-                        prepared.prepare_founder_own_outbox_inventory(
-                            receiver,
-                            &peer.holder,
-                            peer.lists.own_resume,
-                        )
+                        // Each slice first proves where the outbox ends now.
+                        prepared.prepare_founder_own_outbox_inventory(receiver, &peer.holder)
                     } else {
                         prepared.prepare_founder_archive_inventory(receiver, &peer.holder)
                     }
@@ -866,7 +1131,7 @@ impl Recovery {
                 });
             }
             Err(V2MemberSaveRefusal::Busy) => self.peers.push_back(peer),
-            Err(_) => self.end_sweep(peer, true),
+            Err(_) => self.end_sweep(peer, true, paused),
         }
         Some(receiver)
     }
@@ -1022,97 +1287,316 @@ fn a_full_archive_pauses_fetches_and_early_sweeps_but_not_copy_checks() {
 #[cfg(test)]
 #[test]
 fn founder_archive_reads_the_own_outbox_after_the_first_served_page() {
-    let mut lists = Lists::<()>::new();
+    let mut lists = Lists::new();
     // A holder that refuses its archive gets no request for its own posts.
-    assert!(!lists.end_sweep(0, true));
+    assert!(!lists.end_sweep(0, true, false));
     // The first served page is enough, however long the archive is.
-    assert!(lists.finish_page(1, true, None));
-    assert!(lists.end_sweep(1, false));
-    assert!(lists.finish_page(1, false, None));
-    assert!(!lists.end_sweep(1, false));
+    assert!(lists.finish_archive_page(1, true, false));
+    assert!(lists.end_sweep(1, false, false));
+    assert_eq!(
+        lists.finish_own_page(1, (0, 1, 1), false),
+        OwnNext::Finished
+    );
+    assert!(!lists.end_sweep(1, false, false));
     // The archive then keeps its whole sweep and the two lists alternate.
-    assert!(!lists.finish_page(1, true, None));
-    assert!(lists.finish_page(2, false, None));
-    assert!(lists.end_sweep(2, false));
+    assert!(!lists.finish_archive_page(1, true, false));
+    assert!(lists.finish_archive_page(2, false, false));
+    assert!(lists.end_sweep(2, false, false));
 
     for _ in 0..OWN_RETRIES {
-        assert!(lists.end_sweep(0, true), "a brief refusal is tried again");
+        assert!(
+            lists.end_sweep(0, true, false),
+            "a brief refusal is tried again"
+        );
     }
-    assert!(!lists.end_sweep(0, true));
+    assert!(!lists.end_sweep(0, true, false));
     // Without an answer, later rounds spend one request instead of four.
-    assert!(lists.end_sweep(1, false));
-    assert!(!lists.end_sweep(0, true));
+    assert!(lists.end_sweep(1, false, false));
+    assert!(!lists.end_sweep(0, true, false));
     // One answer restores the short retries.
-    assert!(lists.end_sweep(1, false));
-    assert!(!lists.end_sweep(1, false));
-    assert!(lists.end_sweep(1, false));
-    assert!(lists.end_sweep(0, true));
+    assert!(lists.end_sweep(1, false, false));
+    assert!(!lists.end_sweep(1, false, false));
+    assert!(lists.end_sweep(1, false, false));
+    assert!(lists.end_sweep(0, true, false));
 }
 
 #[cfg(test)]
 #[test]
 fn founder_archive_keeps_own_outbox_order_unless_a_page_was_cut_short() {
-    let mut lists = Lists::<()>::new();
-    assert!(lists.finish_page(1, false, None));
+    let mut lists = Lists::new();
+    assert!(lists.finish_archive_page(1, false, false));
     // Each archive sweep starts at a different entry.
     assert_eq!(lists.first_entry(), 1);
-    assert!(lists.end_sweep(1, false));
+    assert!(lists.end_sweep(1, false, false));
     assert_eq!(lists.first_entry(), 0);
-    assert!(lists.finish_page(1, false, None));
+    let finish =
+        |lists: &mut Lists| lists.finish_own_page(1, (0, 1, 1), false) == OwnNext::Finished;
+    assert!(finish(&mut lists));
     assert_eq!(lists.first_entry(), 0, "a post stays before its own edit");
     lists.own_cut = true;
-    assert!(lists.finish_page(1, false, None));
+    assert!(finish(&mut lists));
     assert_eq!(lists.first_entry(), 1, "a missed entry gets a turn");
-    assert!(lists.finish_page(1, false, None));
+    assert!(finish(&mut lists));
     assert_eq!(lists.first_entry(), 0);
+}
+
+/// One holder in the schedule tests, with the length of its own outbox. Its
+/// pages name no entries, because the order of requests never depends on them.
+#[cfg(test)]
+type TestPeer = Peer<u64, catcoms_sync::owner_v2::V2MemberHistoryCursor>;
+
+/// Serve this holder's next page under the real page rules and finish it. Its
+/// archive has one page. Returns the positions that an own-outbox page offers.
+#[cfg(test)]
+fn serve_page(peer: &mut TestPeer, now: u64, paused: bool) -> Option<(u64, u64)> {
+    use catcoms_sync::owner_v2::{V2MemberHistoryCursor, V2MemberHistoryPage};
+    peer.pages += 1;
+    let pages = peer.pages;
+    let (ended, offered) = if peer.lists.own_outbox {
+        let cursor = peer
+            .continuation
+            .take()
+            .unwrap_or_else(V2MemberHistoryCursor::first);
+        let end = cursor.bounds().1.unwrap_or(peer.holder);
+        let page = V2MemberHistoryPage::new(cursor, end, vec![]).unwrap();
+        let (start, next, _) = page.span();
+        let known = peer.lists.opens_known_entries();
+        let follows = peer.lists.finish_own_page(pages, page.span(), paused);
+        let times = (now, now + CURSOR_USE_MS);
+        let ended = peer.follow_own(follows, times, |start| page.window(start));
+        (ended, Some((start, if known { start } else { next })))
+    } else {
+        (peer.lists.finish_archive_page(pages, false, paused), None)
+    };
+    if ended {
+        peer.end_sweep(now, (false, paused), || (false, false));
+    }
+    offered
+}
+
+/// Let the real schedule choose a holder, and serve that one. Returns the
+/// length of its outbox with the positions offered.
+#[cfg(test)]
+fn serve_turn(
+    peers: &mut VecDeque<TestPeer>,
+    now: u64,
+    paused: bool,
+) -> Option<(u64, Option<(u64, u64)>)> {
+    let index = choose_holder(peers, now, paused)?;
+    let mut peer = peers.remove(index).expect("the chosen holder is queued");
+    let served = (peer.holder, serve_page(&mut peer, now, paused));
+    peers.push_back(peer);
+    Some(served)
 }
 
 #[cfg(test)]
 #[test]
 fn founder_archive_bounds_and_resumes_an_own_outbox_with_a_huge_claimed_end() {
-    use catcoms_sync::owner_v2::{
-        V2MemberHistoryCursor, V2MemberHistoryPage, V2_MEMBER_HISTORY_PAGE_SPAN,
-    };
-    let mut lists = Lists::new();
-    assert!(lists.finish_page(1, true, None));
-    assert!(lists.end_sweep(1, false));
-    let mut cursor = V2MemberHistoryCursor::first();
-    for slice in 1..=2 {
-        let mut pages = 0;
-        loop {
-            let page = V2MemberHistoryPage::new(cursor, u64::MAX, vec![]).unwrap();
-            pages += 1;
-            cursor = page.continuation().expect("the claimed end is far away");
-            if lists.finish_page(pages, true, Some(cursor)) {
-                break;
+    let mut peer = TestPeer::new(u64::MAX);
+    let mut walked = 0;
+    for _ in 0..2 {
+        // The archive has a turn before each sweep of the own outbox.
+        assert_eq!(serve_page(&mut peer, 0, false), None);
+        let (mut pages, before) = (0, walked);
+        while peer.lists.own_outbox {
+            let mut slice = 0;
+            loop {
+                let (start, next) = serve_page(&mut peer, 0, false).expect("an own-outbox page");
+                slice += 1;
+                if start == walked {
+                    walked = next;
+                }
+                // A rest holds no cursor, so another holder can take its place.
+                if peer.continuation.is_none() {
+                    break;
+                }
             }
+            assert_eq!(slice, OWN_SLICE_PAGES);
+            pages += slice;
         }
         assert_eq!(pages, MAX_PAGES);
-        let read = (slice * MAX_PAGES * V2_MEMBER_HISTORY_PAGE_SPAN) as u64;
-        assert_eq!(cursor.bounds(), (read, Some(u64::MAX)));
-        assert_eq!(lists.own_resume, Some(cursor));
-        // The archive has a turn before the next slice. The stopped sweep
-        // holds no cursor, so another holder is not kept waiting for it.
-        assert!(!lists.end_sweep(pages, false));
-        assert_eq!(
-            next_inventory(0, [(None, false), (None, true)].into_iter()),
-            Some(1)
-        );
-        assert!(lists.end_sweep(1, false));
+        assert_eq!(peer.lists.own_resume, walked);
+        // Most pages serve the walk, whatever end the holder claims.
+        assert!(walked - before > MAX_PAGES as u64 / 2 * OWN_PAGE_SPAN);
     }
 
-    // A brief refusal keeps the position. A holder that refuses every retry
-    // is asked from the beginning next time.
+    // A brief refusal keeps the position and the page count. A holder that
+    // refuses every retry is asked from the beginning next time.
+    assert_eq!(serve_page(&mut peer, 0, false), None);
+    assert_eq!(serve_page(&mut peer, 0, false), Some((0, 0)));
     for _ in 0..=OWN_RETRIES {
-        assert_eq!(lists.own_resume, Some(cursor));
-        lists.end_sweep(0, true);
+        assert!(peer.lists.own_outbox);
+        assert_eq!((peer.lists.own_resume, peer.pages), (walked, 1));
+        peer.end_sweep(0, (true, false), || (false, false));
     }
-    assert_eq!(lists.own_resume, None);
+    assert!(!peer.lists.own_outbox);
+    assert_eq!(peer.lists.own_resume, 0);
     // A complete sweep also starts over, so later posts are found.
-    assert!(lists.end_sweep(1, false));
-    assert!(!lists.finish_page(1, true, Some(cursor)));
-    assert!(lists.finish_page(2, false, None));
-    assert_eq!(lists.own_resume, None);
+    peer.holder = 3;
+    assert_eq!(serve_page(&mut peer, 0, false), None);
+    assert_eq!(serve_page(&mut peer, 0, false), Some((0, 3)));
+    assert!(!peer.lists.own_outbox);
+    assert_eq!(peer.lists.own_resume, 0);
+}
+
+/// Two holders with endless own outboxes used to keep both open sweeps for
+/// 256 pages each, and everybody else waited.
+#[cfg(test)]
+#[test]
+fn two_endless_own_outboxes_leave_room_for_a_third_holder() {
+    // A request, its reply and the page's entries take a turn each.
+    const PAGE_TURNS_MS: u64 = 3 * TURN_MS;
+    let clock = catcoms_rt::ManualClock::new(0);
+    let mut peers: VecDeque<TestPeer> = [u64::MAX; 2].map(TestPeer::new).into();
+    let next = |peers: &mut VecDeque<TestPeer>| {
+        let served = serve_turn(peers, clock.monotonic_ms(), false);
+        clock.advance_ms(PAGE_TURNS_MS);
+        served
+    };
+    let open = |peers: &VecDeque<TestPeer>| {
+        peers
+            .iter()
+            .filter(|peer| peer.continuation.is_some())
+            .count()
+    };
+    for _ in 0..2 * OWN_SLICE_PAGES {
+        if open(&peers) < OPEN_SWEEPS {
+            next(&mut peers);
+        }
+    }
+    assert_eq!(open(&peers), OPEN_SWEEPS, "both places are taken");
+
+    peers.push_back(TestPeer::new(3));
+    let first = (1..=MAX_PAGES).find(|_| next(&mut peers).is_some_and(|(end, _)| end == 3));
+    assert!(
+        first.is_some_and(|pages| pages <= 2 * OWN_SLICE_PAGES),
+        "the third holder waited for {first:?} pages"
+    );
+    // Its own outbox gets a place in the same way.
+    let own = (1..=MAX_PAGES).find(|_| next(&mut peers) == Some((3, Some((0, 3)))));
+    assert!(
+        own.is_some_and(|pages| pages <= 4 * OWN_SLICE_PAGES),
+        "its own outbox waited for {own:?} pages"
+    );
+}
+
+/// The walk reads the oldest post first, and each saved entry used to take a
+/// turn of its own. The newest post of a long outbox came after 20 minutes.
+#[cfg(test)]
+#[test]
+fn a_post_missed_after_a_thousand_saved_ones_is_found_within_a_few_turns() {
+    const POSTS: u64 = 1_001;
+    // What one local check of a saved entry may cost.
+    const CHECK_MS: u64 = 50;
+    let clock = catcoms_rt::ManualClock::new(0);
+    let mut peers: VecDeque<TestPeer> = [TestPeer::new(POSTS)].into();
+    let mut offered = vec![false; POSTS as usize];
+    let (mut turns, mut found) = (0, None);
+    while !peers[0].lists.own_tried || peers[0].lists.own_outbox {
+        let served = serve_turn(&mut peers, clock.monotonic_ms(), false);
+        // An idle turn, or the request and its reply.
+        let mut spent = if served.is_some() { 2 } else { 1 };
+        let (mut entry, next) = served.and_then(|(_, page)| page).unwrap_or_default();
+        while entry < next {
+            spent += 1;
+            let started = clock.monotonic_ms();
+            loop {
+                offered[entry as usize] = true;
+                if entry == POSTS - 1 {
+                    found.get_or_insert(turns + spent);
+                }
+                clock.advance_ms(CHECK_MS);
+                entry += 1;
+                if entry == next || !may_pass_more(started, clock.monotonic_ms(), false) {
+                    break;
+                }
+            }
+        }
+        turns += spent;
+        clock.advance_ms(spent * TURN_MS);
+        assert!(turns < 600, "the walk through the outbox did not end");
+    }
+    assert!(
+        found.is_some_and(|turns| turns <= 20),
+        "the missed post took {found:?} turns"
+    );
+    assert!(
+        offered.iter().all(|offered| *offered),
+        "the walk offers every entry"
+    );
+
+    // A live message ends the turn after one check, and so does a slow disk.
+    assert!(may_pass_more(0, PASS_MS - 1, false));
+    assert!(!may_pass_more(0, PASS_MS, false));
+    assert!(!may_pass_more(0, 0, true));
+
+    // A post that is added during the walk is asked for in the next slice,
+    // before the walk goes on from its saved position.
+    let mut peer = TestPeer::new(POSTS);
+    assert_eq!(serve_page(&mut peer, 0, false), None);
+    for _ in 0..OWN_SLICE_PAGES {
+        assert!(serve_page(&mut peer, 0, false).is_some());
+    }
+    assert!(peer.continuation.is_none() && peer.is_sweeping());
+    let resume = peer.lists.own_resume;
+    peer.holder = POSTS + 1;
+    let pages = [(); 3].map(|()| serve_page(&mut peer, 0, false).unwrap());
+    assert_eq!(
+        pages,
+        [(0, 0), (POSTS, POSTS + 1), (resume, resume + OWN_PAGE_SPAN)]
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn a_full_archive_pauses_own_outbox_pages_and_keeps_their_position() {
+    const RESUME: u64 = 10 * OWN_PAGE_SPAN;
+    let action = ActionId::from_bytes([1; 32]);
+    for page_was_open in [false, true] {
+        let clock = catcoms_rt::ManualClock::new(1_000);
+        let local = server_table::NativeMemberWork::new();
+        let paused = || local.archive_full_wait(clock.monotonic_ms()).is_some();
+        let mut peers: VecDeque<TestPeer> = [TestPeer::new(1_001)].into();
+        let next = |peers: &mut VecDeque<TestPeer>| {
+            let served = serve_turn(peers, clock.monotonic_ms(), paused());
+            clock.advance_ms(TURN_MS);
+            served
+        };
+        for _ in 0..100 {
+            if peers[0].lists.own_resume < RESUME {
+                next(&mut peers);
+            }
+        }
+        assert!(peers[0].continuation.is_some());
+
+        local.refuse_full_archive_change(action, action, clock.monotonic_ms());
+        if page_was_open {
+            // Its entries could not be saved, so the page does not count.
+            serve_page(&mut peers[0], clock.monotonic_ms(), paused());
+            assert!(!peers[0].lists.own_outbox);
+        }
+        let mut archive_pages = 0;
+        while paused() {
+            if let Some((_, own)) = next(&mut peers) {
+                assert_eq!(own, None, "an own-outbox page was requested");
+                archive_pages += 1;
+            }
+        }
+        assert!(archive_pages > 1, "archive pages go on during the pause");
+        assert_eq!(peers[0].lists.own_resume, RESUME);
+
+        let resumed = (0..200).find_map(|_| {
+            next(&mut peers)
+                .and_then(|(_, own)| own)
+                .filter(|(start, _)| *start == RESUME)
+        });
+        assert_eq!(resumed, Some((RESUME, RESUME + OWN_PAGE_SPAN)));
+    }
+
+    // The own outbox is owed its first turn, but not before the pause ends.
+    let mut lists = Lists::new();
+    assert!(!lists.finish_archive_page(1, true, true));
+    assert!(lists.finish_archive_page(2, true, false));
 }
 
 #[cfg(test)]

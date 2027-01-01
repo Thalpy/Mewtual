@@ -190,9 +190,9 @@ impl V2FounderMemberDependencyAccess<'_> {
     }
 
     /// Prepare an exact request for an original that the discovered holder
-    /// signed itself and offered from its own outbox. An archive request for
-    /// the same ID would miss, because a member's archive holds only the
-    /// posts it received.
+    /// signed itself: one it offered from its own outbox, or the Create of its
+    /// own Edit or Delete. An archive request for the same ID would miss,
+    /// because a member's archive holds only the posts it received.
     pub fn prepare_holder_original(
         &self,
         verifier: &V2GeneralPrefixVerifier,

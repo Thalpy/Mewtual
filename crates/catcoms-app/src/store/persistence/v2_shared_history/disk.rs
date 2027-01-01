@@ -156,6 +156,7 @@ impl SharedHistoryDisk {
                 attempt: None,
                 indexed,
                 indexed_retiring: false,
+                already_saved: false,
                 _lease: session.retain_for_physical_work(),
                 _payment: payment,
             });
@@ -170,6 +171,7 @@ impl SharedHistoryDisk {
             attempt: None,
             indexed: None,
             indexed_retiring: false,
+            already_saved: false,
             _lease: session.retain_for_physical_work(),
             _payment: payment,
         })
@@ -876,11 +878,19 @@ pub(in crate::store::persistence) struct PreparedSharedHistorySave {
     attempt: Option<(File, SessionId)>,
     indexed: Option<indexed::PreparedIndexedSave>,
     indexed_retiring: bool,
+    /// The commit found this record already selected and wrote nothing.
+    already_saved: bool,
     _lease: VaultPhysicalWorkLease,
     _payment: CatalogReadReservation,
 }
 
 impl PreparedSharedHistorySave {
+    /// Whether a successful commit added this record. A saved retry did not,
+    /// and it also succeeds in a full archive, so it says nothing about space.
+    pub(in crate::store::persistence) fn new_record(&self) -> bool {
+        !self.already_saved
+    }
+
     pub(in crate::store::persistence) fn action(&self) -> ActionId {
         self.expected.action
     }
@@ -906,8 +916,10 @@ impl PreparedSharedHistorySave {
         advance_revision(&mut gate)?;
         let path = disk.directory.child(WAL_NAME);
         if self.attempt.is_none() {
-            disk.recover_locked(key)?;
+            let recovered = disk.recover_locked(key)?;
             if let Some(selected) = self.prior_selection(disk, key)? {
+                // Finishing an interrupted write of this record adds it.
+                self.already_saved = recovered != Some(selected);
                 return Ok(selected);
             }
             let (selector, bundle) = decode_wal(&self.wal)?;

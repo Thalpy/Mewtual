@@ -22,7 +22,7 @@ use crate::store::persistence::v2_shared_history::{
     SharedHistoryScope, SharedHistoryTargetSelection, ARCHIVED_LEDGER_LIMITS,
     ARCHIVED_PROJECTION_WORK, SHARED_HISTORY_RECORD_FEE,
 };
-use crate::store::ServerStore;
+use crate::store::{NativeTextArchiveSaved, ServerStore};
 use catcoms_net::{
     NativeChatMemberFrame, NativeChatMemberFrameObservation, NativeChatMemberGossip,
     NativeChatMemberGossipError, NativeChatMemberGossipEvent, NativeChatMemberIngress,
@@ -1094,8 +1094,7 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         original: &NativeTextJoinedReceivedOriginal,
         caller: &RequestCancellation,
         rng: &mut impl CryptoRngCore,
-    ) -> Result<Option<catcoms_storage::private_chat_page::PrivateChatPageId>, V2MemberSaveRefusal>
-    {
+    ) -> Result<Option<NativeTextArchiveSaved>, V2MemberSaveRefusal> {
         self.archive_received_member_with_admission(ledger, original, caller, rng, || true)
     }
 
@@ -1106,8 +1105,7 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         caller: &RequestCancellation,
         rng: &mut impl CryptoRngCore,
         admit_write: impl FnOnce() -> bool,
-    ) -> Result<Option<catcoms_storage::private_chat_page::PrivateChatPageId>, V2MemberSaveRefusal>
-    {
+    ) -> Result<Option<NativeTextArchiveSaved>, V2MemberSaveRefusal> {
         use V2MemberSaveRefusal as Refusal;
         require_archivable(ledger, original)?;
         self.with_member_receiver(&ledger.selection, caller, |source| {
@@ -1133,7 +1131,7 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         original: &NativeTextJoinedReceivedOriginal,
         caller: &RequestCancellation,
         rng: &mut impl CryptoRngCore,
-    ) -> Result<catcoms_storage::private_chat_page::PrivateChatPageId, V2MemberSaveRefusal> {
+    ) -> Result<NativeTextArchiveSaved, V2MemberSaveRefusal> {
         require_archivable(ledger, original)?;
         self.with_member_receiver(&ledger.selection, caller, |source| {
             source.select_history_original(ledger, original, caller, rng, || true)
@@ -1759,7 +1757,7 @@ impl<R: CryptoRngCore> ReceiverSource<'_, R> {
         caller: &RequestCancellation,
         rng: &mut impl CryptoRngCore,
         admit_write: impl FnOnce() -> bool,
-    ) -> Result<catcoms_storage::private_chat_page::PrivateChatPageId, V2MemberSaveRefusal> {
+    ) -> Result<NativeTextArchiveSaved, V2MemberSaveRefusal> {
         use V2MemberSaveRefusal as Refusal;
         let record = self.prepare_history_original(ledger, original, rng)?;
         if caller.is_cancelled() {

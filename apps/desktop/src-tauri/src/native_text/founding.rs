@@ -13,8 +13,56 @@ type Preparation = NativeTextCreationPreparation<catcoms_net::MeshService, OsCry
 type CreationBudget = NativeTextCreationBudget<catcoms_net::MeshService, OsCryptoRng>;
 type CreationJob = NativeTextCreationJob<catcoms_net::MeshService, OsCryptoRng>;
 pub(super) const BUSY: &str = "Chat setup is busy. Retry with the same request.";
-const SUPERSEDED: &str = "Chat setup was interrupted. Retry with the same request.";
+pub(super) const SUPERSEDED: &str = "Chat setup was interrupted. Retry with the same request.";
+pub(super) const KEEP_OPEN: &str =
+    "Keep Mewtual open until setup finishes. Closing it first can leave this vault unable to open.";
 const NO_DIRECT_MESSAGES: &str = "Direct messages are not available in Chat V2 yet.";
+
+/// What closing the app costs when a setup step fails. The signing device
+/// exists only in this process, so a saved Pending row without its activation
+/// is a vault that this version cannot open again.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Closing {
+    /// Nothing is saved yet, or the saved row is already active.
+    Harmless,
+    /// This step saves Pending. It commits the row before the network file, so
+    /// a failed attempt may still have saved it.
+    SavingPending,
+    /// Pending is saved and not yet active.
+    LosesSetup,
+}
+impl Closing {
+    /// `attempted` is false when the step refused before it could save.
+    fn refuse(self, message: impl Into<String>, attempted: bool) -> Refusal {
+        Refusal {
+            message: message.into(),
+            keep_open: self == Self::LosesSetup || (attempted && self == Self::SavingPending),
+        }
+    }
+}
+/// `keep_open` stays apart from the message, because a superseded request
+/// replaces the message and must still give the advice.
+struct Refusal {
+    message: String,
+    keep_open: bool,
+}
+impl From<String> for Refusal {
+    fn from(message: String) -> Self {
+        Closing::Harmless.refuse(message, false)
+    }
+}
+impl From<&str> for Refusal {
+    fn from(message: &str) -> Self {
+        Closing::Harmless.refuse(message, false)
+    }
+}
+fn refusal_text(message: &str, keep_open: bool) -> String {
+    if keep_open {
+        format!("{message} {KEEP_OPEN}")
+    } else {
+        message.to_owned()
+    }
+}
 
 struct Intent {
     request: [u8; 32],
@@ -228,7 +276,8 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
             || !original_mount
             || !original_row
         {
-            resolver.reject(SUPERSEDED);
+            let keep_open = result.as_ref().is_err_and(|refusal| refusal.keep_open);
+            resolver.reject(refusal_text(SUPERSEDED, keep_open));
         } else {
             match &mut result {
                 // Keep the owning original selection in the OUTER result
@@ -236,7 +285,7 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
                 Ok(output) => resolver.resolve(InvokeResponseBody::Json(
                     output.body.take().expect("one founder reply"),
                 )),
-                Err(error) => resolver.reject(&*error),
+                Err(refusal) => resolver.reject(refusal_text(&refusal.message, refusal.keep_open)),
             }
         }
     }));
@@ -343,19 +392,23 @@ async fn run_setup_step<T: Send + 'static>(
     state: &AppState,
     invocation: &Invocation,
     _name: &'static str,
+    closing: Closing,
     run: impl Fn(CreationJob) -> Result<T, NativeTextCreationRefusal> + Copy + Send + 'static,
-) -> Result<T, String> {
+) -> Result<T, Refusal> {
     let deadline = SystemClock.monotonic_ms().saturating_add(2_000);
     loop {
-        let preparation = capture(state, invocation).await?;
+        let preparation = capture(state, invocation)
+            .await
+            .map_err(|error| closing.refuse(error, false))?;
         let result = tauri::async_runtime::spawn_blocking(move || run(preparation.finish()?))
             .await
-            .map_err(|_| SUPERSEDED)?;
+            .map_err(|_| closing.refuse(SUPERSEDED, true))?;
         match result {
             Ok(value) => return Ok(value),
+            // Busy is reported before the step's own index write.
             Err(NativeTextCreationRefusal::Busy) => {
                 if SystemClock.monotonic_ms() >= deadline {
-                    return Err(BUSY.to_owned());
+                    return Err(closing.refuse(BUSY, false));
                 }
                 #[cfg(test)]
                 if let Some(probe) = state.native_text.found_setup_busy.lock().unwrap().as_ref() {
@@ -365,40 +418,68 @@ async fn run_setup_step<T: Send + 'static>(
                 SystemClock.sleep(Duration::from_millis(25)).await;
             }
             Err(NativeTextCreationRefusal::ReviewCatalogReopen) => {
-                return Err("Reopen the vault to finish setting up held posts.".to_owned());
+                // Only an active founder reaches review storage, and reopening
+                // is how it finishes. Never ask to keep the app open here.
+                return Err("Reopen the vault to finish setting up held posts.".into());
             }
             Err(NativeTextCreationRefusal::FounderAlreadyExists) => {
-                return Err("You can create one Chat V2 server in this vault. A server already exists or its setup is in progress.".to_owned());
+                return Err(closing.refuse("You can create one Chat V2 server in this vault. A server already exists or its setup is in progress.", false));
             }
             Err(error) => {
                 #[cfg(test)]
                 eprintln!("Native founder {_name} failed: {error:?}");
-                // The signing device exists only in this process. Once Pending
-                // is saved, closing the app loses the only way to finish it.
-                return Err(format!(
-                    "Server setup did not finish ({error:?}). Keep Mewtual open and retry with the same request. Closing it before setup finishes can leave this vault unable to open."
+                return Err(closing.refuse(
+                    format!(
+                        "Server setup did not finish ({error:?}). Retry with the same request."
+                    ),
+                    true,
                 ));
             }
         }
     }
 }
 
-async fn execute(state: &AppState, invocation: &Invocation) -> Result<Output, String> {
+async fn execute(state: &AppState, invocation: &Invocation) -> Result<Output, Refusal> {
+    use Closing::{Harmless, LosesSetup, SavingPending};
     if let Some(receipt) = recovered_receipt(state, invocation).await? {
         return Ok(receipt);
     }
     // Each consuming call restores the same whole runtime before acquisition.
     // Only explicit contention retries the current step, with its original data.
-    let steps: [(_, fn(CreationJob) -> _); 7] = [
-        ("device preparation", CreationJob::prepare_device),
-        ("network preparation", CreationJob::prepare_network),
-        ("pending network save", CreationJob::cover_pending_network),
-        ("transport preparation", CreationJob::prepare_transport),
-        ("founder preparation", CreationJob::prepare_founder),
-        ("activation save", CreationJob::cover_founder_activation),
-        ("review storage", CreationJob::cover_founder_review_storage),
+    let steps: [(_, _, fn(CreationJob) -> _); 7] = [
+        ("device preparation", Harmless, CreationJob::prepare_device),
+        (
+            "network preparation",
+            Harmless,
+            CreationJob::prepare_network,
+        ),
+        (
+            "pending network save",
+            SavingPending,
+            CreationJob::cover_pending_network,
+        ),
+        (
+            "transport preparation",
+            LosesSetup,
+            CreationJob::prepare_transport,
+        ),
+        (
+            "founder preparation",
+            LosesSetup,
+            CreationJob::prepare_founder,
+        ),
+        (
+            "activation save",
+            LosesSetup,
+            CreationJob::cover_founder_activation,
+        ),
+        (
+            "review storage",
+            Harmless,
+            CreationJob::cover_founder_review_storage,
+        ),
     ];
-    for (name, step) in steps {
+    for (name, closing, step) in steps {
         #[cfg(test)]
         {
             let edge = state.native_text.found_step_edge.lock().unwrap().clone();
@@ -406,12 +487,13 @@ async fn execute(state: &AppState, invocation: &Invocation) -> Result<Output, St
                 edge.wait_once().await;
             }
         }
-        run_setup_step(state, invocation, name, step).await?;
+        run_setup_step(state, invocation, name, closing, step).await?;
     }
     let founder = run_setup_step(
         state,
         invocation,
         "stored row selection",
+        Harmless,
         CreationJob::select_stored_review_runtime,
     )
     .await?;
@@ -594,6 +676,31 @@ const _: () =
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Only the time between the Pending save and activation is dangerous. A
+    /// save that started and failed may have reached the disk, so it counts.
+    #[test]
+    fn native_text_found_keep_open_advice_covers_only_an_unfinished_creation() {
+        for (closing, attempted, advised) in [
+            (Closing::Harmless, false, false),
+            (Closing::Harmless, true, false),
+            (Closing::SavingPending, false, false),
+            (Closing::SavingPending, true, true),
+            (Closing::LosesSetup, false, true),
+            (Closing::LosesSetup, true, true),
+        ] {
+            let refusal = closing.refuse(BUSY, attempted);
+            assert_eq!(refusal.keep_open, advised);
+            for reason in [refusal.message.as_str(), SUPERSEDED] {
+                let text = refusal_text(reason, refusal.keep_open);
+                assert!(text.starts_with(reason));
+                assert_eq!(text.ends_with("Keep Mewtual open until setup finishes. Closing it first can leave this vault unable to open."), advised);
+                assert_eq!(text == reason, !advised);
+            }
+        }
+        assert!(!Refusal::from(SUPERSEDED).keep_open);
+        assert!(!Refusal::from(BUSY.to_owned()).keep_open);
+    }
+
     #[test]
     fn native_text_found_arguments_bind_nonzero_token_and_bound_every_retained_field() {
         let base = serde_json::json!({"requestId":"01".repeat(32),"displayName":"Founder",

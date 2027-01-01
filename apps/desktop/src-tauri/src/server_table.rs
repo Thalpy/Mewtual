@@ -489,10 +489,26 @@ impl NativeMemberWork {
             .is_ok()
     }
 
-    /// A save succeeded, so fetching may resume at once.
+    /// A new record was written, so there is room and fetching may resume at
+    /// once. A retry of a saved record proves no room, because the archive
+    /// answers it before it checks the limit.
     pub(super) fn clear_archive_full(&self) {
         self.archive_full
             .store(0, std::sync::atomic::Ordering::Release);
+    }
+
+    /// The archive holds this action, so its debt can go either way.
+    /// `new_record` is false when it was already saved.
+    pub(super) fn settle_saved_archive_change(
+        &self,
+        action: ActionId,
+        target: ActionId,
+        new_record: bool,
+    ) {
+        self.settle_archive_change(action, target);
+        if new_record {
+            self.clear_archive_full();
+        }
     }
 
     pub(super) fn unsettled_archive_changes(
@@ -1110,6 +1126,37 @@ mod tests {
         assert_eq!(work.take_archive_invalidation(uncertain), Some(target));
         work.refuse_full_archive_change(action, target, 1);
         assert!(work.archive_change_pending(uncertain));
+    }
+
+    /// A contact can send a saved message again without limit. That says
+    /// nothing about free space, so it must not restart fetches or notices.
+    #[test]
+    fn a_saved_retry_settles_its_debt_without_ending_the_full_archive_pause() {
+        let work = NativeMemberWork::new();
+        let refused = ActionId::from_bytes([1; 32]);
+        let saved = ActionId::from_bytes([2; 32]);
+        work.refuse_full_archive_change(refused, refused, 1_000);
+        assert!(work.take_archive_full_notice());
+
+        for now in [2_000, 3_000] {
+            assert_eq!(work.reserve_archive_change(saved, saved), Some(true));
+            work.settle_saved_archive_change(saved, saved, false);
+            assert!(work.pending_archive_changes().iter().all(Option::is_none));
+            assert!(work.archive_full());
+            assert_eq!(
+                work.archive_full_wait(now),
+                Some(ARCHIVE_FULL_RECHECK_MS + 1_000 - now)
+            );
+            // The next refusal is still the same news.
+            work.refuse_full_archive_change(refused, refused, now);
+            assert!(!work.take_archive_full_notice());
+        }
+
+        assert_eq!(work.reserve_archive_change(saved, saved), Some(true));
+        work.settle_saved_archive_change(saved, saved, true);
+        assert!(work.pending_archive_changes().iter().all(Option::is_none));
+        assert!(!work.archive_full());
+        assert_eq!(work.archive_full_wait(4_000), None);
     }
 
     #[test]
