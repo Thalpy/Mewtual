@@ -88,6 +88,9 @@ command followed by `--joiner` and the joiner command. For example, on
 a machine configured as the joiner, use the following with an SSH alias
 and a trusted remote launcher that sets the founder environment and runs
 the test binary as above. Use noninteractive, host-key-verified SSH.
+Run from Windows or Linux with Python 3.9 or newer. Bound the remote
+command independently (for example with GNU timeout at 400 seconds).
+The local process tree guard cannot reach processes across SSH.
 
 ```sh
 python apps/desktop/scripts/native-lan-pair.py ssh -T lan-host run-founder-test --joiner "$TEST_BINARY" native_voice_lan_room --ignored --nocapture --test-threads=1

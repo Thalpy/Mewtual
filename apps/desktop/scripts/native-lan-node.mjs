@@ -10,7 +10,15 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { build } from "esbuild";
 
 let stage = "bootstrap";
+let abort = () => {};
+let failing = false;
 function fail() {
+  if (failing) return;
+  failing = true;
+  // A parent can disappear with both output pipes blocked. Never wait on
+  // a native reply or an unbounded diagnostic flush in the failure path.
+  setTimeout(() => process.exit(1), 250);
+  try { abort(); } catch { /* No success verdict after failed cleanup. */ }
   // Native errors and invalid IPC input can contain descriptions and identifiers.
   process.stderr.write("LAN audio endpoint failed at " + stage + "\n", () => process.exit(1));
 }
@@ -34,7 +42,30 @@ function host(candidate) {
   return { protocol: match[1], address: match[2], port: Number(match[3]), type: "host" };
 }
 
-function installAudio(wrtc, founder) {
+// Keep references across failed attempts. In particular the last peer
+// connection closing says nothing about an earlier, abandoned connection.
+function teardownAudit(token) {
+  const connections = new Set(), ended = new Set();
+  let left = false;
+  return {
+    track(pc) { connections.add(pc); },
+    reply(request, reply) {
+      if (reply?.phase !== "ended") return;
+      if (request.action === "end" && request.room === token) ended.add(request.attempt);
+      if (request.action === "leave" && request.attempt === token) left = true;
+    },
+    released(attempt) {
+      return left && ended.has(attempt) && connections.size > 0 &&
+        [...connections].every(pc => pc.connectionState === "closed");
+    },
+    // Only after failure: never fix up a missing production close before checking it.
+    abort() {
+      for (const pc of connections) if (pc.connectionState !== "closed") pc.close();
+    },
+  };
+}
+
+function installAudio(wrtc, founder, audit) {
   const [sendHz, sendAck, receiveHz, receiveAck] = founder
     ? [440, 1270, 880, 1530] : [880, 1530, 440, 1270];
   const { RTCAudioSource, RTCAudioSink } = wrtc.nonstandard;
@@ -53,6 +84,7 @@ function installAudio(wrtc, founder) {
     constructor(config) {
       super(config);
       pc = this;
+      audit.track(this);
       // Node also gathers loopback/public addresses. Only advertise this
       // test's private local IPv4 candidates. Never edit remote input.
       return new Proxy(this, {
@@ -147,6 +179,10 @@ function installAudio(wrtc, founder) {
   };
   return {
     player: () => players.size === 1 ? [...players][0] : null,
+    abort() {
+      for (const player of players) player.pause();
+      for (const track of active) track.stop();
+    },
     released: () => players.size === 0 && [...active].every(t => t.readyState === "ended"),
     async stats() {
       check(pc?.connectionState === "connected");
@@ -167,7 +203,9 @@ function installAudio(wrtc, founder) {
 
 async function main() {
   check(!process.stdin.isTTY && !process.stdout.isTTY && process.env.MEWTUAL_LAN_WRTC);
+  let finished = false;
   const lines = createInterface({ input: process.stdin });
+  lines.once("close", () => { if (!finished) fail(); });
   const input = lines[Symbol.asyncIterator]();
   check((await input.next()).value === "READY");
   const require = createRequire(process.env.MEWTUAL_LAN_WRTC + "/package.json");
@@ -183,10 +221,10 @@ async function main() {
   const { NativeVoiceRoom, NativeVoiceRtc, voiceAttemptId } =
     await import("data:text/javascript;base64," + Buffer.from(bundle.outputFiles[0].contents).toString("base64"));
 
-  let serial = 0, finished = false;
+  let serial = 0;
   const pending = new Map();
   function invoke(data) {
-    check(pending.size < 16);
+    check(!failing && pending.size < 16);
     return new Promise((resolve, reject) => {
       const id = ++serial;
       pending.set(id, { resolve, reject });
@@ -204,20 +242,22 @@ async function main() {
       if (result.error !== undefined) task.reject(result.error === "Voice busy." ? "Voice busy." : "Unavailable");
       else task.resolve(result.reply);
     }
-  })();
+  })().catch(fail);
 
   const setup = await invoke({ bootstrap: true });
   check(setup.allowed.length === 1 && setup.allowed[0].peer !== setup.identity);
   const role = process.env.MEWTUAL_LAN_ROLE;
   check(role === "founder" || role === "joiner");
-  const audio = installAudio(wrtc, role === "founder");
-  let snapshot, ended = false, mediaClosed = false, left = false;
-  const room = new NativeVoiceRoom({ ...setup.target, attempt: voiceAttemptId() }, {
+  const token = voiceAttemptId();
+  const audit = teardownAudit(token);
+  const audio = installAudio(wrtc, role === "founder", audit);
+  let snapshot, ended = false, latestAttempt, measuredAttempt;
+  const room = new NativeVoiceRoom({ ...setup.target, attempt: token }, {
     now: () => performance.now(),
     request: async request => {
+      if (request.action === "start") latestAttempt = request.attempt;
       const result = await invoke({ request });
-      if (request.action === "end" && result?.phase === "ended") mediaClosed = true;
-      if (request.action === "leave") left = true;
+      audit.reply(request, result);
       return result;
     },
     current: () => !ended,
@@ -232,6 +272,12 @@ async function main() {
   });
   stage = "room";
   const tick = setInterval(() => void room.tick(), 500);
+  abort = () => {
+    clearInterval(tick);
+    room.end();
+    audio.abort();
+    audit.abort();
+  };
   try {
     void room.tick();
     const deadline = performance.now() + 100000;
@@ -242,6 +288,8 @@ async function main() {
     }
     stage = "remote acknowledgement";
     const player = audio.player();
+    measuredAttempt = latestAttempt;
+    check(measuredAttempt);
     const before = await audio.stats();
     while (player.bothMs < 1000) {
       check(!ended && audio.player() === player && performance.now() < deadline);
@@ -249,7 +297,8 @@ async function main() {
     }
     stage = "RTP growth";
     const after = await audio.stats();
-    check(after.sent > before.sent && after.received > before.received);
+    check(measuredAttempt === latestAttempt && audio.player() === player &&
+      after.sent > before.sent && after.received > before.received);
     // The other endpoint may still be completing its own measurement.
     clearInterval(tick);
     await sleep(3000);
@@ -260,10 +309,40 @@ async function main() {
   stage = "leave";
   const end = performance.now() + 5000;
   while (pending.size && performance.now() < end) await sleep(50);
-  check(!pending.size && mediaClosed && left && audio.released());
+  check(!failing && !pending.size && audit.released(measuredAttempt) && audio.released());
   finished = true;
   lines.close();
-  process.stdout.write('{"done":true}\n', () => process.exit(0));
+  process.stdout.write('{"done":true}\n', error => process.exit(error || failing ? 1 : 0));
 }
-setTimeout(fail, 125000);
-main().catch(fail);
+
+// Run with --self-test without installing wrtc. Use an inert close and
+// a stale End to reproduce two independent false-success cases.
+function testTeardown() {
+  const audit = teardownAudit("room");
+  const abandoned = { connectionState: "connected", close() {} };
+  const current = { connectionState: "closed" };
+  audit.track(abandoned);
+  audit.track(current);
+  const reply = { phase: "ended" };
+  audit.reply({ action: "end", room: "room", attempt: "old" }, reply);
+  abandoned.close();
+  audit.reply({ action: "leave", attempt: "room" }, reply);
+  check(!audit.released("old"));
+  abandoned.connectionState = "closed";
+  check(!audit.released("retry"));
+  audit.reply({ action: "end", room: "room", attempt: "retry" }, reply);
+  check(audit.released("retry"));
+
+  const other = teardownAudit("other");
+  other.track(current);
+  other.reply({ action: "end", room: "other", attempt: "call" }, reply);
+  other.reply({ action: "leave", attempt: "wrong" }, reply);
+  check(!other.released("call"));
+}
+
+if (process.argv[2] === "--self-test") {
+  testTeardown();
+} else {
+  setTimeout(fail, 125000);
+  main().catch(fail);
+}

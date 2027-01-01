@@ -13,7 +13,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import { ownedDebuggerEndpoint } from "./flow-processes.mjs";
-import { ownedRtcBrowserCleanup, installRtcBrowserSignals } from "./voice-rtc-browser-process.mjs";
+import { ownedRtcBrowserCleanup, installRtcBrowserSignals, watchRtcBrowserParent } from "./voice-rtc-browser-process.mjs";
 
 const lan = process.argv.includes("--lan");
 const role = process.env.MEWTUAL_LAN_ROLE;
@@ -62,6 +62,12 @@ const profile = mkdtempSync(join(target, "voice-rtc-edge-"));
 let browser, socket;
 const cleanup = ownedRtcBrowserCleanup({ getChild: () => browser, getSocket: () => socket, server, profile, target, waitMs: 15_000 });
 const removeSignals = installRtcBrowserSignals(cleanup);
+// Rust grants 155s for LAN media and another 25s to join after EOF.
+// Bound the entire browser lifetime, including debugger startup, so a
+// stalled page cannot exhaust the parent's cleanup reserve.
+const parent = native ? watchRtcBrowserParent({
+  input: process.stdin, output: process.stdout, cleanup, timeoutMs: lan ? 120_000 : undefined,
+}) : null;
 let serial = 0;
 const pending = new Map();
 function send(method, params = {}, timeout = room ? 250_000 : native ? 100_000 : 40_000) {
@@ -112,6 +118,7 @@ async function relay({ payload, executionContextId }) {
 }
 
 try {
+  if (parent?.aborted) throw new Error("Vault harness disconnected");
   // The LAN test needs the browser's ordinary microphone-authorized host
   // gathering path. Use Chromium's synthetic devices in this isolated test
   // profile only. The page also checks the fake input before opening it.
@@ -354,15 +361,19 @@ try {
   });
 
 } finally {
-  lines?.close();
-  if (native) process.stdin.destroy();
   // Prefer graceful browser shutdown before the shared forced-exit fallback.
-  if (socket?.readyState === WebSocket.OPEN && browser.exitCode === null) {
+  if (!parent?.aborted && socket?.readyState === WebSocket.OPEN && browser.exitCode === null) {
     const exited = new Promise(resolve => browser.once("exit", resolve));
     try { await send("Browser.close", {}, 3000); } catch { /* closing the socket may win */ }
     await Promise.race([exited, new Promise(resolve => setTimeout(resolve, 12_000).unref())]);
   }
-  try { await cleanup(); } finally { removeSignals(); }
+  try { await cleanup(); } finally {
+    parent?.dispose();
+    lines?.close();
+    if (native) process.stdin.destroy();
+    removeSignals();
+  }
+  if (parent?.aborted) throw new Error("Vault harness aborted");
 }
 if (native) process.stdout.write(JSON.stringify({ done: true }) + "\n");
 else if (room) console.log("Joined alone, connected two then three participants, recovered the pair and left cleanly.");

@@ -230,6 +230,11 @@ impl Calls {
         slot.pending.is_some() || slot.current.is_some()
     }
 
+    #[cfg(test)]
+    pub(super) fn has_enrollment(&self) -> bool {
+        self.joined.lock().unwrap().is_some()
+    }
+
     fn current(&self) -> Option<Arc<Call>> {
         self.slot.lock().ok()?.current.clone()
     }

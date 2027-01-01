@@ -105,6 +105,58 @@ async fn bootstrap(desktop: &Desktop) -> Value {
     }
 }
 
+// The IPC deliberately acknowledges idempotent hangups. A reply alone
+// cannot show that the measured call and its room have actually gone.
+#[derive(Default)]
+struct Receipt {
+    active: Option<String>,
+    ended: bool,
+    left: bool,
+}
+
+impl Receipt {
+    fn observe(&mut self, action: &str, attempt: &str, phase: &str) {
+        if action == "start" {
+            *self = Self::default();
+        }
+        if matches!(phase, "accept" | "active") && !matches!(action, "room" | "leave" | "end") {
+            if self.active.is_none() {
+                eprintln!("LAN native description exchange complete");
+            }
+            self.active = Some(attempt.to_owned());
+            self.ended = false;
+        }
+        if phase == "ended" {
+            if action == "end" && self.active.as_deref() == Some(attempt) {
+                self.ended = true;
+            }
+            if action == "leave" {
+                self.left = true;
+            }
+        }
+    }
+
+    fn complete(&self, call_present: bool, room_present: bool) -> bool {
+        self.ended && self.left && !call_present && !room_present
+    }
+}
+
+#[test]
+fn native_voice_lan_requires_matching_end_and_empty_native_slots() {
+    let mut receipt = Receipt::default();
+    receipt.observe("poll", "first", "active");
+    receipt.observe("end", "first", "ended");
+    receipt.observe("start", "retry", "waiting");
+    receipt.observe("answer", "retry", "accept");
+    receipt.observe("end", "first", "ended");
+    receipt.observe("leave", "room", "ended");
+    assert!(!receipt.complete(false, false));
+    receipt.observe("end", "retry", "ended");
+    assert!(!receipt.complete(true, false));
+    assert!(!receipt.complete(false, true));
+    assert!(receipt.complete(false, false));
+}
+
 async fn media(desktop: &Desktop, setup: Value) {
     let script = if std::env::var_os("MEWTUAL_LAN_WRTC").is_some() {
         "../scripts/native-lan-node.mjs"
@@ -116,15 +168,42 @@ async fn media(desktop: &Desktop, setup: Value) {
         .args([script, "--native-stdio", "--lan"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .kill_on_drop(true)
+        // On unwind let EOF reach the browser owner. Killing Node first
+        // would bypass its profile and descendant cleanup.
+        .kill_on_drop(false)
         .spawn()
         .expect("launch LAN voice endpoint");
+    let result = timeout(
+        Duration::from_secs(155),
+        exchange(desktop, setup, &mut child),
+    )
+    .await;
+    // Dropping exchange closes stdin even on timeout. Allow the owner to
+    // finish browser shutdown before the outer process-tree guard is needed.
+    let status = match timeout(Duration::from_secs(25), child.wait()).await {
+        Ok(status) => status.unwrap(),
+        Err(_) => {
+            let _ = timeout(Duration::from_secs(5), child.kill()).await;
+            panic!("LAN endpoint cleanup timed out");
+        }
+    };
+    let receipt = result.expect("LAN media timeout");
+    assert!(status.success(), "LAN endpoint failed");
+    let state = desktop.app.state::<AppState>();
+    let calls = &state.native_text.voice;
+    assert!(
+        receipt.complete(calls.has_attempt(), calls.has_enrollment()),
+        "missing native call or room teardown"
+    );
+}
+
+async fn exchange(desktop: &Desktop, setup: Value, child: &mut tokio::process::Child) -> Receipt {
     let mut input = child.stdin.take().unwrap();
     let output = child.stdout.take().unwrap().take(8 * 1024 * 1024);
     let mut lines = BufReader::new(output).lines();
     input.write_all(b"READY\n").await.unwrap();
     let mut enrollment = None;
-    let (mut active, mut ended, mut left) = (false, false, false);
+    let mut receipt = Receipt::default();
     loop {
         let line = lines
             .next_line()
@@ -159,12 +238,11 @@ async fn media(desktop: &Desktop, setup: Value) {
             match answer.await.unwrap() {
                 InvokeResponse::Ok(body) => {
                     let reply: Value = body.deserialize().unwrap();
-                    if !active && matches!(reply["phase"].as_str(), Some("accept" | "active")) {
-                        eprintln!("LAN native description exchange complete");
-                        active = true;
-                    }
-                    ended |= action == "end" && reply["phase"] == "ended";
-                    left |= action == "leave";
+                    receipt.observe(
+                        action,
+                        request["attempt"].as_str().unwrap(),
+                        reply["phase"].as_str().unwrap_or_default(),
+                    );
                     json!({"id": id, "reply": reply})
                 }
                 InvokeResponse::Err(error) => json!({"id": id, "error": error.0}),
@@ -174,31 +252,27 @@ async fn media(desktop: &Desktop, setup: Value) {
         wire.push(b'\n');
         input.write_all(&wire).await.unwrap();
     }
-    drop(input);
-    assert!(child.wait().await.unwrap().success(), "LAN endpoint failed");
-    assert!(
-        active && ended && left,
-        "missing native call or room teardown"
-    );
+    receipt
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires two hosts and private LAN acceptance wrapper"]
 async fn native_voice_lan_room() {
     let role = std::env::var("MEWTUAL_LAN_ROLE").expect("missing LAN role");
-    timeout(Duration::from_secs(285), async {
-        let root = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let (desktop, setup) = timeout(Duration::from_secs(150), async {
         let mut desktop = Desktop::unlock(&root.path().join("vault"), None).await;
         mount(&mut desktop, &role).await;
         eprintln!("LAN vault mounted");
-        let setup = timeout(Duration::from_secs(100), bootstrap(&desktop))
-            .await
-            .expect("LAN second member did not join");
+        let setup = bootstrap(&desktop).await;
         eprintln!("LAN roster ready");
-        media(&desktop, setup).await;
-        desktop.close().await;
-        eprintln!("LAN room left and vault closed");
+        (desktop, setup)
     })
     .await
-    .expect("LAN room acceptance timed out");
+    .expect("LAN room setup timed out");
+    media(&desktop, setup).await;
+    timeout(Duration::from_secs(20), desktop.close())
+        .await
+        .expect("LAN vault close timed out");
+    eprintln!("LAN room left and vault closed");
 }
