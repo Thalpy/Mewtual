@@ -839,6 +839,45 @@ fn a_same_token_retry_with_changed_data_is_a_conflict_in_every_custody_state() {
     ));
 }
 
+/// A short account passes, so the send may try again. A full context table never empties while
+/// its mount lives, so that send must be told the truth instead of waiting.
+#[test]
+fn a_full_context_table_is_unavailable_and_a_short_account_is_busy() {
+    use crate::store::persistence::v2_member_outbox::{
+        MemberOutboxContextId, MEMBER_OUTBOX_LOOKUP_FEE,
+    };
+    let mut f = saving(0x7fbc8);
+    let live = session();
+    let body = create("the first message of this context");
+    let mount = f
+        .layout
+        .checked_store()
+        .unwrap()
+        .member_outbox_mount()
+        .unwrap();
+    let dispatches = member_sign_dispatches_for_test();
+
+    // Leave exactly enough for the lookup, so that only the table entry is unpaid.
+    let pool = mount.pool_for_test();
+    let free = pool.capacity() - pool.charged_for_test();
+    let held = pool.try_reserve(free - MEMBER_OUTBOX_LOOKUP_FEE).unwrap();
+    assert_eq!(
+        f.prepare([0xf3; 32], &body, &live),
+        Err(V2MemberSaveRefusal::Busy)
+    );
+    drop(held);
+
+    let full = (1..=u8::MAX)
+        .find_map(|n| mount.cell(MemberOutboxContextId::from_bytes([n; 32])).err())
+        .expect("the table has a fixed size");
+    assert!(full.refusal().is_none(), "the table is full, not unpaid");
+    assert_eq!(
+        f.prepare([0xf3; 32], &body, &live),
+        Err(V2MemberSaveRefusal::Unavailable)
+    );
+    assert_eq!(member_sign_dispatches_for_test(), dispatches);
+}
+
 #[test]
 fn another_tokens_retained_original_is_named_rather_than_reported_busy() {
     let mut f = saving(0x7fbb0);

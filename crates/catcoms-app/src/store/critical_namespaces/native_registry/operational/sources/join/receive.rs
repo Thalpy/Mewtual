@@ -1494,7 +1494,7 @@ impl<R: CryptoRngCore> ReceiverSource<'_, R> {
         if !self
             .store
             .has_mounted_shared_history()
-            .map_err(|_| Refusal::Busy)?
+            .map_err(|error| Refusal::from_store(&error, Refusal::Unavailable))?
         {
             return Ok(None);
         }
@@ -1779,10 +1779,13 @@ impl<R: CryptoRngCore> ReceiverSource<'_, R> {
                 &record.bundle,
                 rng,
             )
+            // A held archive or a short account passes, and a save that is
+            // repeated finds the record it already wrote. A damaged archive
+            // stays final.
             .map_err(|error| match error {
                 // Nothing was written, so this is not an uncertain save.
                 AppError::ChatV2ArchiveFull => Refusal::Pressure,
-                _ => Refusal::Failed,
+                error => Refusal::from_store(&error, Refusal::Failed),
             })?;
         require_archivable(ledger, original)?;
         Ok(selected)
@@ -1844,15 +1847,17 @@ impl<R: CryptoRngCore> ReceiverSource<'_, R> {
         let mount = self
             .store
             .member_outbox_mount()
-            .map_err(|_| Refusal::Unavailable)?;
+            .map_err(|error| Refusal::from_store(&error, Refusal::Unavailable))?;
         let key = member_outbox_key(self.store).map_err(|_| Refusal::Unavailable)?;
         let context = self
             .registration
             .member_outbox_context_data()
             .map_err(|_| Refusal::Failed)?;
+        // A locked outbox or a short account passes, so it must not look like
+        // a damaged one.
         let saved = mount
             .lookup_existing_action(self.store, context, &key, action, rng)
-            .map_err(|_| Refusal::Failed)?;
+            .map_err(|error| Refusal::from(&error).busy_or(Refusal::Failed))?;
         if saved.as_ref().is_some_and(|saved| {
             saved.action().spec().realm.channel() != channel
                 || saved.receipt().admission != self.registration.selected_data().1

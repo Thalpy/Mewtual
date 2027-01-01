@@ -427,11 +427,21 @@
     }
     return jobs;
   });
+  // Native keeps one revision scan, and a read of another message starts it over.
+  // Finish it first, also while its row still shows the text read before.
+  function unfinished(action: string) {
+    const selected = own[action];
+    return !!selected && (selected.scanning || !!selected.partial);
+  }
+  // One turn covers up to 128 later operations. The limit is for an outbox that
+  // stays occupied: native reports that as an unfinished scan too, and the other
+  // rows must still get their turn.
+  const scanTurns = 32;
   const nextRead = $derived.by(() => {
     const eligible = work.filter(job => (attempts.get(job.key) ?? 0) < 3 && (!job.page || pageBudget > 0)
       && (!job.archivePage || archiveBudget > 0) && (!job.sparseSearch || sparseSearchBudget > 0));
     return eligible.find(job => job.interactive)
-      ?? work.find(job => job.key === scanning && own[job.key]?.scanning)
+      ?? work.find(job => job.key === scanning && unfinished(job.key) && (attempts.get(job.key) ?? 0) < scanTurns)
       ?? eligible.filter(job => !job.sparseSearch).sort((a,b) => (attempts.get(a.key) ?? 0) - (attempts.get(b.key) ?? 0))[0]
       ?? eligible.find(job => job.sparseSearch);
   });
@@ -477,7 +487,8 @@
       try {
         await job.run();
         if (!retired) {
-          scanning = own[job.key]?.scanning ? job.key : "";
+          // A page the reader asked for leaves the native scan where it is.
+          if (!job.interactive) scanning = unfinished(job.key) ? job.key : "";
           // A later append can request another poll of the same pending tick.
           // Each successful selection finishes its own retry budget.
           if (own[job.key] && !dueSelection(job.key)) {
@@ -627,7 +638,7 @@
       onclick={() => { resume(); edgeRequest = "earlier"; }}>{loadingOlder ? "Loading older messages" : "Earlier messages"}</button></li>{/if}
     {#if failure && !timeline.length && !visibleEchoes.length}<li class="muted" role="status">Couldn’t load your messages.</li>
     {:else if !timeline.length && !visibleEchoes.length && (!loaded || loading || archive?.loading)}<li class="muted">Loading messages…</li>
-    {:else if !timeline.length && !visibleEchoes.length && !earlier && !more && !archive?.more && !archive?.retry && loaded}<li class="muted">No messages on this device yet.</li>{/if}
+    {:else if !timeline.length && !visibleEchoes.length && !earlier && !more && !archive?.more && !archive?.retry && !unreadable && loaded}<li class="muted">No messages on this device yet.</li>{/if}
     {#each timeline as row (row.action)}
       {@const view = row.original ? own[row.action]?.item : null}
       {@const mark = view ? ownMark(view.revision, view.status, view.holders) : row.item ? receivedMarks[row.item.certainty] : null}

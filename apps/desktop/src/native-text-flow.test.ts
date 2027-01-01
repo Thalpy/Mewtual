@@ -720,3 +720,41 @@ test("a pending recheck keeps the message readable through contention and partia
   assert.deepEqual(app.nativeOwn().messages[own.action], { scanning: false, item: selected("submitted").item });
   app.done();
 });
+
+test("an unfinished recheck is marked, and a notice for another message does not replace its native scan", async () => {
+  const app = await openChat();
+  const other = { ...own, ordinal: "1", action: "05".repeat(32) };
+  const at = (row: typeof own, status: string) =>
+    ({ ...selected(status), action: row.action, item: { revision: row.action, text: "original", status } });
+  app.nativeHistory({ backend: "text-v2", scope: "own-saved-originals", next: "2", end_exclusive: "2", items: [own, other] });
+  app.nativeOwnHistory(at(other, "pending"), at(own, "pending"));
+  await app.nativeRefresh();
+  await app.nativeReadOwn(own.action);
+  app.nativeOwnHistory(...Array.from({ length: 16 }, () => ({ ...at(own, "pending"), scanning: true, item: null })));
+  await app.nativeReadOwn(own.action);
+  const waiting = { scanning: false, item: at(own, "pending").item, refreshPending: true };
+  assert.deepEqual(app.nativeOwn().messages[own.action], { ...waiting, partial: true });
+
+  const reads = () => app.nativeOwn().calls.slice(before).map((call: { ownAction: string }) => call.ownAction);
+  const before = app.nativeOwn().calls.length;
+  const notice = async (action: string) => {
+    await app.receiveNotice({ ...checkpoint, action });
+    app.syncRetry();
+    await settle();
+  };
+  await notice(other.action);
+  assert.deepEqual(reads(), [], "a read of the other message would start the scan over");
+  assert.deepEqual(app.nativeOwn().messages[other.action], { ...waiting, item: at(other, "pending").item },
+    "the pane still finds that row marked");
+
+  // The row's own notice continues its scan. A failure ends its precedence.
+  app.nativeOwnHistory(new Error("Chat history is busy. Try again."), at(other, "submitted"), at(own, "submitted"));
+  await notice(own.action);
+  assert.deepEqual(app.nativeOwn().messages[own.action], waiting);
+  await notice(other.action);
+  await notice(own.action);
+  assert.deepEqual(reads(), [own.action, other.action, own.action]);
+  for (const row of [own, other])
+    assert.deepEqual(app.nativeOwn().messages[row.action], { scanning: false, item: at(row, "submitted").item });
+  app.done();
+});

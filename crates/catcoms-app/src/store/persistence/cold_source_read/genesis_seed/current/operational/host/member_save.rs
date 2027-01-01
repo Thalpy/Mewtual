@@ -540,7 +540,10 @@ impl<T: MeshTransport, R: CryptoRngCore> MemberSavePath<'_, T, R> {
         }
         .digest(id)
         .map_err(|_| V2MemberSaveRefusal::Signing)?;
-        let cell = mount.cell(id).map_err(|_| V2MemberSaveRefusal::Busy)?;
+        // Only a short account passes. A full or damaged table stays that way for this mount.
+        let cell = mount.cell(id).map_err(|error| {
+            V2MemberSaveRefusal::from(&error).busy_or(V2MemberSaveRefusal::Unavailable)
+        })?;
         let mut guard = cell.lock_recovering();
         // Move the vector into a binding declared AFTER the lock: all of this call's
         // slot-funded scratch must drop before unlocking for the next phase-1 caller.

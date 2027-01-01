@@ -1029,7 +1029,7 @@ async fn receive(
                 );
             }
         }
-        let child = WaitingChild {
+        let mut child = WaitingChild {
             original: Arc::new(original),
             hint: RecoveryHint {
                 pending: Some((recovery.clone(), publisher)),
@@ -1045,7 +1045,15 @@ async fn receive(
             &scope,
             true,
         );
-        Some(Ok((child, status)))
+        match status.transpose() {
+            Ok(status) => Some(Ok((child, status))),
+            Err(refusal) => {
+                // The next try opens this frame again and makes its own hint.
+                // If no try succeeds, the check below names the publisher once.
+                child.hint.settle();
+                Some(Err(refusal))
+            }
+        }
     })
     .await;
     if refused_open_may_be_lost(&admission) {
@@ -1058,7 +1066,7 @@ async fn receive(
     Some((child, status))
 }
 
-/// Whether a frame that never opened may still have been valid. `None` means
+/// Whether a frame that was not admitted may still have been valid. `None` means
 /// that the row could not run the open at all. An authentication failure must
 /// never nominate a publisher or allocate a queue entry.
 fn refused_open_may_be_lost<T>(admission: &Option<Result<T, V2MemberSaveRefusal>>) -> bool {
@@ -1238,24 +1246,32 @@ async fn recover_dependency(
     {
         return None;
     }
+    // Each local step waits out short contention. A try only prepares, so
+    // the one request goes out after a try has succeeded.
     let original = child.clone();
-    let exchange = with_row(state, source, move |selected, _, _, scope| {
-        selected
-            .prepare_received_dependency_exchange(&original, action, scope, &mut OsCryptoRng)
-            .ok()
+    let exchange = with_row_while_busy(state, source, move |selected, _, _, scope| {
+        Some(selected.prepare_received_dependency_exchange(
+            &original,
+            action,
+            scope,
+            &mut OsCryptoRng,
+        ))
     })
-    .await?;
+    .await?
+    .ok()?;
     let response = tokio::time::timeout(DEPENDENCY_TIMEOUT, exchange.receive())
         .await
         .ok()?
         .ok()?;
-    with_row(state, source, move |selected, row, _, scope| {
-        selected
-            .open_dependency_response(&row, response, &scope)
-            .ok()
-            .flatten()
+    // Keep the fetched reply across tries, so a busy moment does not cost a
+    // second request. Each try checks the reply and its lifetime again.
+    let response = Arc::new(response);
+    with_row_while_busy(state, source, move |selected, row, _, scope| {
+        Some(selected.open_exact_dependency_reply(&row, &response, &scope))
     })
-    .await
+    .await?
+    .ok()
+    .flatten()
     .map(Arc::new)
 }
 
@@ -1267,7 +1283,7 @@ async fn replay_local_dependency(
 ) -> Option<bool> {
     for may_rotate in [true, false] {
         let child = child.clone();
-        let outcome = with_row(state, source, move |selected, row, local, scope| {
+        let outcome = with_row_while_busy(state, source, move |selected, row, local, scope| {
             let mut slot = local.received.lock().ok()?;
             if !child.is_for_original_row_cached(&row) {
                 return None;
@@ -1326,6 +1342,17 @@ impl JoinedApply {
             Ok(status) => Some(Self::Ordinary(status)),
             Err(refusal) if was_refused_locally(&refusal) => None,
             Err(_) => Some(Self::Rejected),
+        }
+    }
+
+    /// Hand a busy staging back to the retry helper, which tries the same
+    /// original again for a short, bounded time. Every other answer is final.
+    fn staging(
+        status: Result<V2OrdinaryReceiveStatus, V2MemberSaveRefusal>,
+    ) -> Option<Result<Self, V2MemberSaveRefusal>> {
+        match status {
+            Err(V2MemberSaveRefusal::Busy) => Some(Err(V2MemberSaveRefusal::Busy)),
+            status => Self::staged(status).map(Ok),
         }
     }
 
@@ -1430,14 +1457,13 @@ async fn apply_to_current_ledger(
     original: Arc<NativeTextJoinedReceivedOriginal>,
     may_rotate: bool,
 ) -> Option<JoinedApply> {
-    // Only a busy capture is retried here. An occupied archive has its own
-    // status, which `finish_apply` waits out.
+    // A busy capture and a busy staging are retried here. An archive that is
+    // occupied after staging has its own status, which `finish_apply` waits out.
     with_row_while_busy(state, source, move |selected, row, local, scope| {
         let mut slot = local.received.lock().ok()?;
         apply_original(
             &selected, &row, &mut slot, &original, local, &scope, may_rotate,
         )
-        .map(Ok)
     })
     .await?
     .ok()
@@ -1451,11 +1477,11 @@ fn apply_original(
     local: &server_table::NativeMemberWork,
     scope: &RequestCancellation,
     may_rotate: bool,
-) -> Option<JoinedApply> {
+) -> Option<Result<JoinedApply, V2MemberSaveRefusal>> {
     // The other lane may have begun an archive-backed rotation after
     // prepare_ledger. Keep the paid child through one checked reprepare.
     let Some(ledger) = slot.as_deref_mut() else {
-        return may_rotate.then_some(JoinedApply::RetryAfterRollover);
+        return may_rotate.then_some(Ok(JoinedApply::RetryAfterRollover));
     };
     let action = original.action_id_data();
     let target = original.projection_target_data();
@@ -1482,7 +1508,7 @@ fn apply_original(
             && original.is_for_original_row_cached(row)
             && !scope.is_cancelled()
         {
-            return Some(JoinedApply::RetryAfterRollover);
+            return Some(Ok(JoinedApply::RetryAfterRollover));
         }
         if status == Err(V2MemberSaveRefusal::ReceiveCapacity)
             && may_rotate
@@ -1491,9 +1517,9 @@ fn apply_original(
             && !scope.is_cancelled()
         {
             *slot = None;
-            return Some(JoinedApply::RetryAfterRollover);
+            return Some(Ok(JoinedApply::RetryAfterRollover));
         }
-        return JoinedApply::staged(status);
+        return JoinedApply::staging(status);
     }
     let archived = selected.archive_received_member(ledger, original, scope, &mut OsCryptoRng);
     #[cfg(test)]
@@ -1515,17 +1541,18 @@ fn apply_original(
                 .project_received_member(ledger, original, scope)
                 .ok()
                 .map(JoinedApply::Ordinary)
+                .map(Ok)
         }
         Ok(Some(saved)) => {
             local.settle_saved_archive_change(action, target, saved.new_record);
-            status.ok().map(JoinedApply::Ordinary)
+            status.ok().map(JoinedApply::Ordinary).map(Ok)
         }
         Err(refusal) => {
             let applied = JoinedApply::archived(&refusal);
             if applied == JoinedApply::ArchiveFull {
                 local.refuse_full_archive_change(action, target, SystemClock.monotonic_ms());
             }
-            Some(applied)
+            Some(Ok(applied))
         }
     }
 }
@@ -2288,6 +2315,59 @@ mod contention_tests {
             Some(((), Err(V2MemberSaveRefusal::Failed)))
         ));
         assert_eq!(tries.get(), 1);
+    }
+
+    /// Staging reads the member's own outbox and archive for a missing parent.
+    /// A moment of contention there must not send a valid frame to history.
+    #[tokio::test]
+    async fn a_busy_staging_is_tried_again_and_a_bad_frame_is_not() {
+        use V2MemberSaveRefusal as Refusal;
+        let saved = || V2OrdinaryReceiveStatus::Retained(ActionState::Valid);
+        let (_, _owner, scope) = row();
+        let clock = ManualClock::new(0);
+        let tries = Cell::new(0);
+        {
+            let admitted = retry_while_busy(&clock, scope.clone(), || {
+                tries.set(tries.get() + 1);
+                ready(JoinedApply::staging(if tries.get() == 1 {
+                    Err(Refusal::Busy)
+                } else {
+                    Ok(saved())
+                }))
+            });
+            tokio::pin!(admitted);
+            assert!(poll_once(admitted.as_mut()).await.is_none());
+            clock.advance_ms(25);
+            let admitted = poll_once(admitted.as_mut()).await.flatten();
+            assert!(!refused_open_may_be_lost(&admitted));
+            assert!(
+                matches!(admitted, Some(Ok(JoinedApply::Ordinary(status))) if status == saved())
+            );
+        }
+
+        // A bad signature and damaged evidence are final after one try. They
+        // leave nothing for history, so a stranger cannot order more work.
+        tries.set(0);
+        let refused = retry_while_busy(&clock, scope.clone(), || {
+            tries.set(tries.get() + 1);
+            ready(JoinedApply::staging(Err(Refusal::Failed)))
+        })
+        .await;
+        assert_eq!(tries.get(), 1);
+        assert!(!refused_open_may_be_lost(&refused));
+        assert!(matches!(&refused, Some(Ok(JoinedApply::Rejected))));
+        assert!(JoinedApply::Rejected.is_settled());
+
+        // Lasting contention ends, and then history looks for the message.
+        let expiring = retry_while_busy(&clock, scope, || {
+            ready(JoinedApply::staging(Err(Refusal::Busy)))
+        });
+        tokio::pin!(expiring);
+        assert!(poll_once(expiring.as_mut()).await.is_none());
+        clock.advance_ms(FRAME_RETRY_MS);
+        let expired = poll_once(expiring.as_mut()).await.flatten();
+        assert!(matches!(&expired, Some(Err(Refusal::Busy))));
+        assert!(refused_open_may_be_lost(&expired));
     }
 
     #[tokio::test]

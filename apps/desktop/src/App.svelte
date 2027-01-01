@@ -8120,7 +8120,10 @@
         // row and let the pane continue the scan instead of blanking it. A row
         // hidden by a deletion stays hidden in the same way.
         const shown = refreshTick && result.scanning ? nativeOwnMessages[action] : null;
-        nativeOwnMessages = { ...nativeOwnMessages, [action]: shown && !shown.scanning ? { ...shown, refreshPending: true } : result };
+        const kept: NativeOwnMessage | null = shown && !shown.scanning ? { ...shown, refreshPending: true } : null;
+        // Tell the pane to finish this scan first. Nothing continues a hidden row.
+        if (kept?.item) kept.partial = true;
+        nativeOwnMessages = { ...nativeOwnMessages, [action]: kept ?? result };
       }
     } catch (failure) {
       if (latest()) {
@@ -8128,7 +8131,11 @@
         // Keep it readable through contention. A change made here still clears it.
         // A checked deletion is final, so no failed reread may bring its row back.
         const busy = isNativeHistoryBusy(failure), shown = nativeOwnMessages[action];
-        if (refreshTick && shown && !shown.scanning && (busy || !shown.item)) return;
+        if (refreshTick && shown && !shown.scanning && (busy || !shown.item)) {
+          // A failed scan no longer goes first, so that other rows get a turn.
+          if (shown.partial) nativeOwnMessages = { ...nativeOwnMessages, [action]: { scanning: false, item: shown.item, refreshPending: true } };
+          return;
+        }
         if (!busy) nativeChatPane?.dismissEchoAction(action);
         const next = { ...nativeOwnMessages };
         delete next[action];
@@ -8244,9 +8251,16 @@
   }
 
   function resumeNativeOwnReceipt() {
-    const [action, current] = nativeOwnReceiptReads.entries().next().value!;
-    nativeOwnReceiptReads.delete(action);
-    if (current()) void refreshNativeOwnMessages(new Set([action]), false, current);
+    const unfinished = Object.values(nativeOwnMessages).some(message => message.partial);
+    for (const [action, current] of nativeOwnReceiptReads) {
+      nativeOwnReceiptReads.delete(action);
+      // Reading another message would start an unfinished native scan over. A row
+      // that is still shown is already marked, so the pane reads it in its turn.
+      const shown = nativeOwnMessages[action];
+      if (unfinished && shown?.refreshPending && !shown.partial) continue;
+      if (current()) void refreshNativeOwnMessages(new Set([action]), false, current);
+      return;
+    }
   }
 
   async function refreshNativeReceived(payload: unknown) {

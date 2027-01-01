@@ -128,7 +128,11 @@ Deleted and hidden messages are not counted.
 
 As a fallback for a lost notice, a visible pending own row is read again after
 20 seconds and then each minute, at most 30 times per message until the reader
-returns to the window or asks for more.
+returns to the window or asks for more. Native keeps one unfinished search for
+the latest revision of an own message, and a read of another message starts it
+over. The chat therefore finishes one such search before it begins the next,
+while the row keeps the text read before. A search that fails, whose row leaves
+the screen, or that is still unfinished after 32 turns lets the others go first.
 
 ## Chat V2 connection bootstrap
 
@@ -172,9 +176,11 @@ milliseconds. Each step waits that out before it gives up:
   across the whole command and always at least one retry, under one token. It
   gives up the row before each pause and queues for it again, so other work gets
   its turn. The pauses grow from 25 to 250 ms. A refused admission started no
-  save, so the retry cannot store the message twice. If the time runs out, also
-  behind another message that is still parked, the answer is that chat is busy.
-  The composer then backs off and repeats the same request. A reply to a received
+  save, so the retry cannot store the message twice. If the time runs out, the
+  answer is that chat is busy. A send behind another message that is sealed but
+  not saved gets that answer at once. Only a repeat of that other message can
+  finish it, and it needs the one command permit that this send holds. The
+  composer then backs off and repeats the same request. A reply to a received
   message first reads that message from the local archive. If the archive is busy,
   the reply waits it out in the same way. A missing or damaged message is final.
   A save wakes the publisher at once, also when reading its receipt stays busy
@@ -188,12 +194,20 @@ milliseconds. Each step waits that out before it gives up:
   short: inside a burst, a message after the first takes the row only if it is
   free. If another job has the row at such a try, the message waits for the
   ordinary five-second retry, so that a burst cannot hold up other work.
-- A joined receiver repeats capture, frame open and the archive write with the
-  same original, each for about two seconds. A founder repeats all of them
-  within one limit of about two seconds. That includes a message it verified
-  whose archive write was refused for a moment. The pauses between tries grow
-  from 25 to 250 ms. A frame that still cannot be saved leaves a history hint. A
-  frame that fails authentication is not repeated and leaves no hint.
+- A joined receiver repeats its local steps with the same frame or original. Each
+  step has its own limit of about two seconds. Opening the frame and staging the
+  message in the live ledger are one step, so a parent lookup that meets a busy
+  outbox repeats both. Only a short refusal by the archive is repeated, at the
+  check before the write or at the write itself. A damaged or full archive is
+  not. For a missing parent, the local replay, the preparation of the request
+  and the opening of the reply are separate steps. They send one request and
+  keep the fetched reply between tries, as long as it is current. A founder
+  repeats capture, frame open and the archive write within one limit of about
+  two seconds. That includes a message it verified whose archive write was
+  refused for a moment. The pauses between tries grow from 25 to 250 ms. A frame
+  that still cannot be saved leaves a history hint, also after a lookup that
+  stayed busy. A frame that fails authentication is not repeated and leaves no
+  hint.
 - A founder's archive sweep that fetched a missing parent while the archive was
   busy keeps it and saves it on a later turn, ahead of its child and without a
   second request, for as long as the reply and the sweep are current.

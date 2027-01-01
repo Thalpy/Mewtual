@@ -207,7 +207,16 @@ impl NativeTextColdFounderSource {
             mount: sent.clone(),
             caller: caller.clone(),
         }));
-        match self.run_member_debt(FounderDebtOperation::Checkpoint(batch), &signal, rng)? {
+        // The receipt is used up from here on, and a registry held after the
+        // work can hide a checkpoint that was already written. Only the
+        // returned batch below may still promise the caller a later try.
+        let outcome = self
+            .run_member_debt(FounderDebtOperation::Checkpoint(batch), &signal, rng)
+            .map_err(|error| match error {
+                AppError::ChatV2RegistryBusy => refused(),
+                error => error,
+            })?;
+        match outcome {
             FounderDebtOutcome::Checkpointed(front) => Ok(front),
             FounderDebtOutcome::Returned { batch, refusal: _ } => {
                 *receipt = Some(NativeTextColdFounderPublicationReceipt {

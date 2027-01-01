@@ -81,6 +81,9 @@ export type NativeOwnRevision = { revision: string; text: string; status: Native
 export type NativeOwnMessage = { scanning: boolean; item: NativeOwnRevision | null;
   /** Renderer-only hint. A visible, previously pending tick needs a fresh native selection. */
   refreshPending?: true;
+  /** Renderer-only hint beside `refreshPending`. That selection has begun and native
+   * holds its position, while the text shown is still the one read before. */
+  partial?: true;
 };
 /** Activity in already-published projections. Later lanes supersede earlier
  * ones before matching, so a live edit can also remove an archived mention. */
@@ -719,20 +722,34 @@ export class NativeTimelineOrder {
     if (!waiting.length) return;
     const slots = entries.filter(entry => !entry.row.misdated && entry.at !== null && entry.at <= limit).map(entry => entry.at!)
       .sort((a, b) => a < b ? -1 : Number(a > b));
-    // A wider window brings in rows that were signed before those on screen, so
-    // they must stay above them.
-    const first = new Map<string | undefined, bigint>();
-    for (const { row, at, open } of entries) {
-      if (!row.misdated || open || at === null) continue;
-      const known = first.get(row.signer);
-      if (known === undefined || at < known) first.set(row.signer, at);
+    const oldest = slots[0];
+    // Rows that already have a place never move. A wider window brings in rows
+    // signed before them, and a missed notice one signed after them, so a new row
+    // goes between the older and the newer rows of its own signer.
+    const placed = new Map<string | undefined, typeof entries>();
+    for (const entry of entries) {
+      if (!entry.row.misdated || entry.open || entry.at === null) continue;
+      const own = placed.get(entry.row.signer);
+      if (own) own.push(entry); else placed.set(entry.row.signer, [entry]);
     }
-    let next = slots.length - 1;
-    for (const entry of waiting.sort((a, b) => a.signed === b.signed ? (a.row.action < b.row.action ? 1 : -1) : a.signed! < b.signed! ? 1 : -1)) {
-      const above = first.get(entry.row.signer);
+    type Signed = Pick<(typeof entries)[number], "row" | "signed">;
+    const newer = (a: Signed, b: Signed) => a.signed === b.signed ? a.row.action > b.row.action : a.signed! > b.signed!;
+    // Newest first, so the last place given to a signer is above all their later ones.
+    const last = new Map<string | undefined, bigint>();
+    for (const entry of waiting.sort((a, b) => newer(a, b) ? -1 : 1)) {
+      let above = last.get(entry.row.signer), below: bigint | undefined;
+      for (const row of placed.get(entry.row.signer) ?? []) {
+        const at = row.at!;
+        if (newer(row, entry)) { if (above === undefined || at < above) above = at; }
+        else if (below === undefined || at > below) below = at;
+      }
+      // Search anew for each row: the limits of one signer say nothing about another.
+      let next = slots.length - 1;
       while (next >= 0 && above !== undefined && slots[next] >= above) next--;
-      entry.at = next >= 0 ? slots[next--] : above ?? slots[0] ?? now;
-      first.set(entry.row.signer, entry.at);
+      const at = next >= 0 && (below === undefined || slots[next] > below)
+        ? slots.splice(next, 1)[0] : below ?? above ?? oldest ?? now;
+      entry.at = at;
+      last.set(entry.row.signer, at);
     }
   }
 }

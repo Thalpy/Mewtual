@@ -394,6 +394,24 @@ test("stored messages with an impossible time alternate with the newest others, 
   assert.deepEqual(actions(order.arrange(wider.filter(row => row !== h2), true, NOW + 60_000)), actions(wider.filter(row => row !== h2)));
 });
 
+test("a newer stored message dated ahead stays below the older ones of its sender, and moves nothing", () => {
+  const order = new NativeTimelineOrder();
+  const h = shown(posts(100, honest, range(24, n => NOW - 24_000 + n * 1_000)));
+  const [f0, f1, f2, f3] = shown(posts(0, other, range(4, n => NOW + YEAR + n)));
+  const [g1, g2] = shown(posts(50, "c0".repeat(32), [NOW + 2 * YEAR, NOW + 2 * YEAR + 1]));
+  const opened = [h[0], h[1], f1, h[2], g2, h[3]];
+  assert.deepEqual(actions(order.arrange([f1, g2, ...h.slice(0, 4)], true, NOW)), actions(opened));
+  // No notice brought f2, so a scan finds it after twenty other messages. The
+  // older g1 of another sender belongs far above it and must not pull it along.
+  const later = [h[0], h[1], f1, g1, h[2], g2, ...h.slice(3, 23), f2, h[23]];
+  for (const ready of [false, true])
+    assert.deepEqual(actions(order.arrange([f2, g1, ...opened, ...h.slice(4)], ready, NOW + 60_000)), actions(later));
+  // A wider window still puts the older one above, and a row without a newer
+  // message to stand above stays just after the last one of its sender.
+  const wider = [h[0], f0, h[1], ...later.slice(2, -1), f3, h[23]];
+  assert.deepEqual(actions(order.arrange([f3, f0, ...later], true, NOW + 120_000)), actions(wider));
+});
+
 test("own messages and ordinary times keep the signed order exactly", () => {
   const order = new NativeTimelineOrder();
   const fast = shown(posts(0, other, [NOW + NATIVE_CLOCK_GRACE_MS]));
