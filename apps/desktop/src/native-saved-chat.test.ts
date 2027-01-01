@@ -4,7 +4,7 @@ import { mount,unmount,flushSync,tick } from "svelte";
 import { fromStore, writable } from "svelte/store";
 import DOMPurify from "dompurify";
 import NativeSavedChat from "./NativeSavedChat.svelte";
-import { NativeTimelineOrder, type NativeArchiveGaps, type NativeOriginal, type NativeOwnMessage, type NativeReceived } from "./native-text-history.ts";
+import { nativeArchiveGaps, NativeTimelineOrder, type NativeArchiveGaps, type NativeOriginal, type NativeOwnMessage, type NativeReceived } from "./native-text-history.ts";
 const w=window as Window & typeof globalThis;
 Object.assign(globalThis,{HTMLMediaElement:w.HTMLMediaElement,HTMLInputElement:w.HTMLInputElement,HTMLTextAreaElement:w.HTMLTextAreaElement,Event:w.Event});
 test("native local history renders absence only after a complete successful empty read",async()=>{
@@ -596,8 +596,9 @@ test("messages dated years ahead do not cover the newest one, and say that their
       const text = node.querySelector(".text")?.textContent;
       const marks = [...node.querySelectorAll(".clock-mark")];
       assert.equal(marks.length, text === "current" ? 0 : 1, `${text}`);
+      assert.equal(node.querySelector(".author")?.textContent?.includes("2099"), text !== "current", "the claimed date is in plain sight");
       for (const mark of marks) {
-        // The row itself shows only a time of day, so the mark has to name the date.
+        // The mark names the whole date and time for a screen reader.
         assert.match(mark.getAttribute("title") ?? "", /^This sender's clock looks wrong\. It says .*2099/);
         assert.equal(mark.getAttribute("aria-label"), mark.getAttribute("title"));
         assert.equal(mark.getAttribute("role"), "img");
@@ -629,6 +630,7 @@ test("a time that no calendar can show falls back to the plain clock mark", asyn
     const mark = target.querySelector(".clock-mark")!;
     assert.equal(mark.getAttribute("title"), "This sender's clock looks wrong");
     assert.equal(mark.getAttribute("aria-label"), "This sender's clock looks wrong");
+    assert.equal(target.querySelector(".author .time"), null, "no date is made up");
   } finally { await unmount(app); }
 });
 
@@ -709,6 +711,59 @@ test("rereads that make progress go on, and one that does not backs off", async 
     gaps.set({ stalls: 0, skipped: skipped(5), missing: false }); flushSync();
     await pass(50);
     assert.equal(reads, 3);
+  } finally { await unmount(app); }
+});
+
+test("the reader hears about one unreadable record within seconds, but not because of a busy one", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const busy of [false, true]) {
+    const target = document.createElement("div");
+    const action = "0e".repeat(32);
+    const gaps = writable<NativeArchiveGaps>({ stalls: 0, skipped: [{ action, tries: 0 }], missing: false });
+    const state = fromStore(gaps);
+    let reads = 0;
+    const app = mount(NativeSavedChat, { target, props: {
+      rows: [], get archive() { return { items: [post(1, "1", "readable")], note: null, loading: false, more: false,
+        retry: state.current.skipped.length > 0, gaps: state.current }; },
+      // App's own rule for a reread, without the command behind it.
+      readArchive() {
+        reads++;
+        gaps.update(now => nativeArchiveGaps(now, null, { covered: [], failed: busy ? [] : [action], incomplete: !busy, blocked: busy }).gaps);
+      },
+      loaded: true, loading: false, failure: null, more: false, text: "", busy: false,
+      change() {}, send() {}, refresh() {}, loadMore() {},
+    } });
+    const told = () => target.textContent?.includes("Some received messages could not be loaded.");
+    try {
+      flushSync();
+      assert.equal(told(), false);
+      for (let second = 0; second < 10; second++) { t.mock.timers.tick(1000); await settleTimers(); }
+      assert.deepEqual([told(), reads], [!busy, 3], `busy ${busy}`);
+    } finally { await unmount(app); }
+  }
+});
+
+test("an approved list that cannot be read stops holding a message dated ahead at the end", async () => {
+  const target = document.createElement("div");
+  const now = Date.now(), ahead = post(1, String(now + 365 * 86_400_000), "ahead");
+  const current = { ...post(2, String(now - 60_000), "current") }, next = post(3, String(now - 30_000), "next");
+  // App shows the scan as running for as long as the approved list has a cursor.
+  const view = writable({ more: true, received: [] as NativeReceived[] });
+  const state = fromStore(view);
+  const app = mount(NativeSavedChat, { target, props: {
+    rows: [], get archive() { return { items: [ahead, current], note: null, loading: false, more: state.current.more, after: "1",
+      gaps: { stalls: 0, skipped: [], missing: !state.current.more } }; },
+    get received() { return state.current.received; },
+    loaded: true, loading: false, failure: null, more: false, text: "", busy: false,
+    change() {}, send() {}, refresh() {}, loadMore() {},
+  } });
+  const texts = () => [...target.querySelectorAll("li[id] .text")].map(node => node.textContent);
+  try {
+    flushSync();
+    assert.deepEqual(texts(), ["ahead", "current"]);
+    view.set({ more: false, received: [] }); flushSync();
+    view.set({ more: false, received: [next] }); flushSync();
+    assert.deepEqual(texts(), ["ahead", "current", "next"], "its place is fixed once the scan gives up");
   } finally { await unmount(app); }
 });
 

@@ -1553,7 +1553,7 @@ impl<R: CryptoRngCore> ReceiverSource<'_, R> {
         let mount = self
             .store
             .member_outbox_mount()
-            .map_err(|_| Refusal::Unavailable)?;
+            .map_err(|error| Refusal::from_store(&error, Refusal::Unavailable))?;
         let key = member_outbox_key(self.store).map_err(|_| Refusal::Unavailable)?;
         let context = self
             .registration

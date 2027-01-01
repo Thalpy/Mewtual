@@ -182,8 +182,8 @@ impl NativeTextColdFounderSource {
     }
 
     /// Record that a submitted message was sent. `ChatV2RegistryBusy` leaves
-    /// the receipt with the caller for a later try. Success and every refusal
-    /// met after the checkpoint starts consume it.
+    /// the receipt with the caller for a later try, and means that nothing was
+    /// written. Success and every other refusal consume it.
     pub fn checkpoint_member_publication(
         &mut self,
         receipt: &mut Option<NativeTextColdFounderPublicationReceipt>,
@@ -236,30 +236,44 @@ impl NativeTextColdFounderSource {
         caller: &RequestCancellation,
         rng: &mut impl CryptoRngCore,
     ) -> Result<FounderDebtOutcome, AppError> {
-        self.work
-            .with_recovered_founder_store(&self.selection, &self.source, |store| {
-                if caller.is_cancelled() {
-                    return Err(refused());
-                }
-                let mount = store.member_outbox_mount()?;
-                let key = member_outbox_key(store)?;
-                let mut batch = Some(batch);
-                let result = mount.checkpoint_publication_debt(
-                    store,
-                    self.outbox_context()?,
-                    &key,
-                    &mut batch,
-                    rng,
-                    || !caller.is_cancelled(),
-                );
-                match (result, batch) {
-                    (Ok(saved), _) => Ok(FounderDebtOutcome::Checkpointed(saved.front)),
-                    // The mount leaves the batch only after a momentary refusal.
-                    (Err(MemberOutboxError::Refused(refusal)), Some(batch)) => {
-                        Ok(FounderDebtOutcome::Returned { batch, refusal })
+        // The batch stays outside the closure, because the registry can be held
+        // before the closure runs. The mount takes the batch before its first
+        // write and leaves it only after a momentary refusal. So a batch that is
+        // still here always means that nothing was written.
+        let mut batch = Some(batch);
+        let result =
+            self.work
+                .with_recovered_founder_store(&self.selection, &self.source, |store| {
+                    if caller.is_cancelled() {
+                        return Err(refused());
                     }
-                    (Err(_), _) => Err(refused()),
-                }
-            })
+                    let mount = store.member_outbox_mount()?;
+                    let key = member_outbox_key(store)?;
+                    let saved = mount.checkpoint_publication_debt(
+                        store,
+                        self.outbox_context()?,
+                        &key,
+                        &mut batch,
+                        rng,
+                        || !caller.is_cancelled(),
+                    );
+                    match saved {
+                        Ok(saved) => Ok(Ok(saved.front)),
+                        Err(MemberOutboxError::Refused(refusal)) => Ok(Err(refusal)),
+                        Err(_) => Err(refused()),
+                    }
+                });
+        match (result, batch) {
+            (Ok(Ok(front)), _) => Ok(FounderDebtOutcome::Checkpointed(front)),
+            (Ok(Err(refusal)), Some(batch)) => Ok(FounderDebtOutcome::Returned { batch, refusal }),
+            (Err(AppError::ChatV2RegistryBusy | AppError::ChatV2ArchiveBusy), Some(batch)) => {
+                Ok(FounderDebtOutcome::Returned {
+                    batch,
+                    refusal: MemberOutboxRefusal::Busy,
+                })
+            }
+            (Ok(Err(_)), None) => Err(refused()),
+            (Err(error), _) => Err(error),
+        }
     }
 }

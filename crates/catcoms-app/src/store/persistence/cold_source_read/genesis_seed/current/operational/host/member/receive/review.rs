@@ -189,7 +189,7 @@ fn exact_saved_dependency(
     use V2MemberSaveRefusal as Refusal;
     let mount = store
         .member_outbox_mount()
-        .map_err(|_| Refusal::Unavailable)?;
+        .map_err(|error| Refusal::from_store(&error, Refusal::Unavailable))?;
     let key = member_outbox_key(store).map_err(|_| Refusal::Unavailable)?;
     history.saved(&mount, &key, id, rng)
 }

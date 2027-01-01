@@ -818,8 +818,9 @@ fn admit(
 }
 struct Reply {
     body: String,
-    /// The message was saved by an earlier command, so nobody has told the
-    /// publisher about it in this one. A save made here wakes it at once.
+    /// An earlier command saved the message, or nobody knows yet whether this
+    /// one did, so the publisher has not been told. A confirmed save made here
+    /// wakes it at once.
     wake_publisher: bool,
 }
 
@@ -878,7 +879,9 @@ async fn execute(state: &AppState, invocation: &Invocation) -> Result<Reply, Str
         if report == MemberSaveJobReport::Uncertain {
             return Ok(Reply {
                 body: serde_json::json!({"backend":"text-v2","disposition":"uncertain","retry_token":hex::encode(token)}).to_string(),
-                wake_publisher,
+                // The commit may have reached the disk. If it did not, this
+                // costs the publisher one short look at the outbox.
+                wake_publisher: true,
             });
         }
         // The message is in the outbox now, whatever becomes of its receipt

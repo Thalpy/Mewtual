@@ -7465,9 +7465,9 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
             if successor.is_none() {
                 use crate::store::critical_namespaces::native_registry::operational::upgrade_source::owning::SourceWork;
                 let mut receipt = Some(receipt);
-                // The first two selections come before the checkpoint, so the
+                // The first three selections come before the checkpoint, so the
                 // caller is told to try again and still holds the receipt.
-                for earlier in 0..2 {
+                for earlier in 0..3 {
                     let (refused, reached) =
                         SourceWork::with_held_founder_registry_for_test(earlier, || {
                             original.checkpoint_member_publication(

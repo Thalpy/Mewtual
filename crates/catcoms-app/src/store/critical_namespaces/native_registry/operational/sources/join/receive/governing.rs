@@ -480,7 +480,7 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
                 |_, store| {
                     let mount = store
                         .member_outbox_mount()
-                        .map_err(|_| Refusal::Unavailable)?;
+                        .map_err(|error| Refusal::from_store(&error, Refusal::Unavailable))?;
                     let _fee = mount
                         .pay(crate::store::persistence::v2_member_outbox::MEMBER_OUTBOX_LOOKUP_FEE)
                         .map_err(|_| Refusal::Busy)?;

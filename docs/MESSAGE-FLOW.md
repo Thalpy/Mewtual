@@ -103,9 +103,10 @@ Places are provisional until the opening scan ends. After that they stay as they
 are while the conversation is selected, through rescans, a wider window and
 visits to the Inbox, files or wiki. Nothing stores them. Choosing a group in the
 server list, a lock or a removal forgets them, so such a row
-can sit elsewhere after that. The row still shows its signed time of day, with a
-small mark that says "This sender's clock looks wrong". The label of the mark
-also gives the full signed date, unless no calendar can show it. The user's own
+can sit elsewhere after that. If this device's own clock is fast, such a row can
+stay below newer messages until the real time reaches its place. The row still
+shows its signed time of day, and the signed date beside it unless no calendar
+can show it. A small mark says "This sender's clock looks wrong". The user's own
 rows and all other rows keep the order of their signed times. Inbox entries are
 still ordered by signed time.
 
@@ -124,9 +125,12 @@ between two scan pages. If own history has nothing older, the press waits until
 the scan ends and is dropped if there is nothing more to show. The wider window
 survives a rescan of the same conversation. A page that fails three times for a
 reason other than contention is passed, and its records are read again after
-the scan, up to four times each. If some still cannot be read, a line under the
-chat says "Some received messages could not be loaded." and offers a refresh.
-Deleted and hidden messages are not counted.
+the scan, up to three times each. Pages of approved posts follow the same rule,
+which starts to count once the archive pages are done. If one of the two lists
+itself cannot be read six times in a row, the scan gives up the rest of that
+list. If anything is still missing then, a line under the chat says "Some
+received messages could not be loaded." and offers a refresh. Contention never
+counts, and deleted and hidden messages are not missing.
 
 As a fallback for a lost notice, a visible pending own row is read again after
 20 seconds and then each minute, at most 30 times per message until the reader

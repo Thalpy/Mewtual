@@ -1222,15 +1222,12 @@ async fn replay_local_dependency(
                 &mut OsCryptoRng,
             );
             if result == Err(V2MemberSaveRefusal::ReceiveCapacity) && may_rotate {
-                match selected.mounted_receive_archive(&row, &scope) {
-                    Ok(true) if child.is_for_original_row_cached(&row) && !scope.is_cancelled() => {
-                        *slot = None;
-                    }
-                    // The full ledger stays until a busy archive can be checked.
-                    Err(V2MemberSaveRefusal::Busy) => {
-                        return Some(Err(V2MemberSaveRefusal::Busy));
-                    }
-                    _ => return None,
+                let mounted = selected.mounted_receive_archive(&row, &scope);
+                let current = child.is_for_original_row_cached(&row) && !scope.is_cancelled();
+                match FullLedger::decide(mounted, current) {
+                    FullLedger::Replace => *slot = None,
+                    FullLedger::TryAgain => return Some(Err(V2MemberSaveRefusal::Busy)),
+                    FullLedger::Keep | FullLedger::Stop => return None,
                 }
             }
             Some(result)
@@ -1245,6 +1242,50 @@ async fn replay_local_dependency(
         return outcome.ok().map(|original| original.is_some());
     }
     None
+}
+
+/// What to do with a receive ledger that has no room for one more message.
+#[derive(Debug, PartialEq, Eq)]
+enum FullLedger {
+    /// The archive holds what this ledger knows, so a fresh one may replace it.
+    Replace,
+    /// The archive is busy. Keep the ledger and try the same original again.
+    TryAgain,
+    /// Nothing else could rebuild this ledger, or the original has retired.
+    Keep,
+    /// The archive cannot be checked at all.
+    Stop,
+}
+
+impl FullLedger {
+    /// `mounted` says whether a selected archive backs this row, and `current`
+    /// whether the original that needs the room still belongs to it.
+    fn decide(mounted: Result<bool, V2MemberSaveRefusal>, current: bool) -> Self {
+        match mounted {
+            Ok(true) if current => Self::Replace,
+            Ok(_) => Self::Keep,
+            Err(V2MemberSaveRefusal::Busy) => Self::TryAgain,
+            Err(_) => Self::Stop,
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_full_ledger_is_replaced_only_when_its_archive_can_rebuild_it() {
+    use V2MemberSaveRefusal as Refusal;
+    for current in [true, false] {
+        assert_eq!(FullLedger::decide(Ok(false), current), FullLedger::Keep);
+        assert_eq!(
+            FullLedger::decide(Err(Refusal::Busy), current),
+            FullLedger::TryAgain
+        );
+        for lasting in [Refusal::Unavailable, Refusal::Stale, Refusal::Failed] {
+            assert_eq!(FullLedger::decide(Err(lasting), current), FullLedger::Stop);
+        }
+    }
+    assert_eq!(FullLedger::decide(Ok(true), true), FullLedger::Replace);
+    assert_eq!(FullLedger::decide(Ok(true), false), FullLedger::Keep);
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1438,15 +1479,16 @@ fn apply_original(
             return Some(Ok(JoinedApply::RetryAfterRollover));
         }
         if status == Err(V2MemberSaveRefusal::ReceiveCapacity) && may_rotate {
-            match selected.mounted_receive_archive(row, scope) {
-                Ok(true) if original.is_for_original_row_cached(row) && !scope.is_cancelled() => {
+            let mounted = selected.mounted_receive_archive(row, scope);
+            let current = original.is_for_original_row_cached(row) && !scope.is_cancelled();
+            match FullLedger::decide(mounted, current) {
+                FullLedger::Replace => {
                     *slot = None;
                     return Some(Ok(JoinedApply::RetryAfterRollover));
                 }
-                // The full ledger stays until a busy archive can be checked.
-                Err(V2MemberSaveRefusal::Busy) => return Some(Err(V2MemberSaveRefusal::Busy)),
-                Err(_) => return None,
-                Ok(_) => {}
+                FullLedger::TryAgain => return Some(Err(V2MemberSaveRefusal::Busy)),
+                FullLedger::Keep => {}
+                FullLedger::Stop => return None,
             }
         }
         return JoinedApply::staging(status);
