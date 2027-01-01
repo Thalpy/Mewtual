@@ -1,6 +1,7 @@
 // Run with node scripts/native-voice-rtc-browser.mjs after npm ci.
 // Default mode uses a stub signalling transport and synthetic microphones.
 // Add --video for cameras. --group uses a fixed trio. --room exercises joining and leaving.
+// --lan runs one audio endpoint per host with --native-stdio and MEWTUAL_LAN_ROLE.
 // --native-stdio is reserved for the Rust vault harnesses. It passes private
 // SDP via the owned debugger and anonymous pipes. Never log descriptions.
 import { createInterface } from "node:readline";
@@ -12,13 +13,18 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import { ownedDebuggerEndpoint } from "./flow-processes.mjs";
-import { ownedRtcBrowserCleanup, installRtcBrowserSignals } from "./voice-rtc-browser-process.mjs";
+import { ownedRtcBrowserCleanup, installRtcBrowserSignals, watchRtcBrowserParent } from "./voice-rtc-browser-process.mjs";
 
+const lan = process.argv.includes("--lan");
+const role = process.env.MEWTUAL_LAN_ROLE;
 const group = process.argv.includes("--group");
-const room = process.argv.includes("--room");
+const room = lan || process.argv.includes("--room");
 if (group && room) throw new Error("Choose either group or room");
 const native = process.argv.includes("--native-stdio");
 const video = process.argv.includes("--video");
+if (lan && (!native || video || !["founder", "joiner"].includes(role))) {
+  throw new Error("Expected an audio-only native LAN harness with an explicit role");
+}
 if (native && (process.stdin.isTTY || process.stdout.isTTY)) throw new Error("Expected vault harness");
 const lines = native ? createInterface({ input: process.stdin }) : null;
 const replies = lines?.[Symbol.asyncIterator]();
@@ -28,6 +34,7 @@ const desktop = fileURLToPath(new URL("..", import.meta.url));
 const target = fileURLToPath(new URL("../../../target/", import.meta.url));
 const sleep = ms => new Promise(yes => setTimeout(yes, ms));
 const browserPath = [process.env.EDGE_PATH, process.env.CHROME_PATH,
+  "/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/microsoft-edge",
   "C:/Program Files/Google/Chrome/Application/chrome.exe",
   "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe",
   "C:/Program Files/Microsoft/Edge/Application/msedge.exe",
@@ -55,6 +62,12 @@ const profile = mkdtempSync(join(target, "voice-rtc-edge-"));
 let browser, socket;
 const cleanup = ownedRtcBrowserCleanup({ getChild: () => browser, getSocket: () => socket, server, profile, target, waitMs: 15_000 });
 const removeSignals = installRtcBrowserSignals(cleanup);
+// Rust grants 155s for LAN media and another 25s to join after EOF.
+// Bound the entire browser lifetime, including debugger startup, so a
+// stalled page cannot exhaust the parent's cleanup reserve.
+const parent = native ? watchRtcBrowserParent({
+  input: process.stdin, output: process.stdout, cleanup, timeoutMs: lan ? 120_000 : undefined,
+}) : null;
 let serial = 0;
 const pending = new Map();
 function send(method, params = {}, timeout = room ? 250_000 : native ? 100_000 : 40_000) {
@@ -91,7 +104,7 @@ async function relay({ payload, executionContextId }) {
   if (room) {
     const context = roomContexts.get(value.id);
     executionContextId = context?.executionContextId;
-    console.error("Room bridge", context?.index, context?.action, value.reply?.phase ?? (value.error === "Voice busy." ? "busy" : "other"), value.reply?.members?.length ?? "-");
+    if (!lan) console.error("Room bridge", context?.index, context?.action, value.reply?.phase ?? (value.error === "Voice busy." ? "busy" : "other"), value.reply?.members?.length ?? "-");
     if (!roomContexts.delete(value.id)) throw new Error("Unknown room response");
   } else {
     const { index, action } = JSON.parse(payload);
@@ -105,7 +118,12 @@ async function relay({ payload, executionContextId }) {
 }
 
 try {
-  browser = spawn(browserPath, ["--headless=new", "--mute-audio", "--no-first-run", "--no-default-browser-check",
+  if (parent?.aborted) throw new Error("Vault harness disconnected");
+  // The LAN test needs the browser's ordinary microphone-authorized host
+  // gathering path. Use Chromium's synthetic devices in this isolated test
+  // profile only. The page also checks the fake input before opening it.
+  const fakeMedia = lan ? ["--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream"] : [];
+  browser = spawn(browserPath, [...fakeMedia, "--headless=new", "--mute-audio", "--no-first-run", "--no-default-browser-check",
     "--disable-extensions", "--disable-background-networking", "--disable-component-update", "--disable-background-timer-throttling", "--disable-renderer-backgrounding",
     "--disable-backgrounding-occluded-windows", "--remote-debugging-port=0", "--user-data-dir=" + profile, url,
   ], { windowsHide: true, stdio: "ignore" });
@@ -322,25 +340,40 @@ try {
     }
   }
 
-  const check = room ? (await import("./native-room-browser.mjs")).checkRoom
+  const check = lan ? (await import("./native-lan-browser.mjs")).checkLan
+    : room ? (await import("./native-room-browser.mjs")).checkRoom
     : group ? (await import("./native-group-browser.mjs")).checkGroup : checkMedia;
-  const result = await evaluate(`(${check.toString()})(${native},${video})`);
-  if (group || room) assert.equal(result, true);
+  const args = lan ? JSON.stringify(role) : `${native},${video}`;
+  const result = await evaluate(`(${check.toString()})(${args})`);
+  if (lan) {
+    // The only allowed diagnostics are locally generated counters, protocol
+    // names and fixed stages. Do not emit the underlying WebRTC stats.
+    console.error("LAN audio", role, result?.stage);
+    console.error("LAN RTP packets received", result?.received, "sent", result?.sent);
+    for (const field of ["dtlsState", "dtlsCipher", "srtpCipher"]) {
+      if (result?.[field]) console.error("LAN", field, result[field]);
+    }
+    assert.equal(result?.ok, true);
+  } else if (group || room) assert.equal(result, true);
   else assert.deepEqual(result, {
     tones: [440, 880], mutedAndResumed: true, failures: [], devicesStopped: true, playbackReleased: true, bothEnded: true,
     videoChecked: video, camerasStopped: true, screensReleased: true,
   });
 
 } finally {
-  lines?.close();
-  if (native) process.stdin.destroy();
   // Prefer graceful browser shutdown before the shared forced-exit fallback.
-  if (socket?.readyState === WebSocket.OPEN && browser.exitCode === null) {
+  if (!parent?.aborted && socket?.readyState === WebSocket.OPEN && browser.exitCode === null) {
     const exited = new Promise(resolve => browser.once("exit", resolve));
     try { await send("Browser.close", {}, 3000); } catch { /* closing the socket may win */ }
     await Promise.race([exited, new Promise(resolve => setTimeout(resolve, 12_000).unref())]);
   }
-  try { await cleanup(); } finally { removeSignals(); }
+  try { await cleanup(); } finally {
+    parent?.dispose();
+    lines?.close();
+    if (native) process.stdin.destroy();
+    removeSignals();
+  }
+  if (parent?.aborted) throw new Error("Vault harness aborted");
 }
 if (native) process.stdout.write(JSON.stringify({ done: true }) + "\n");
 else if (room) console.log("Joined alone, connected two then three participants, recovered the pair and left cleanly.");

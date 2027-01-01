@@ -67,6 +67,41 @@ WebView permission prompts or connectivity between separate machines.
 For a manual check, confirm speech in both directions, mute and resume,
 then end or leave the chat and check that capture stops on both sides.
 
+### Two-host Chat V2 voice acceptance
+
+Use two trusted computers on a private LAN. Both need the desktop npm
+dependencies and a native test binary built from the same revision with
+`cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --lib --no-run`.
+Each endpoint runs that binary with `native_voice_lan_room --ignored --nocapture --test-threads=1`.
+The founder uses `MEWTUAL_LAN_ROLE=founder`. The joiner uses
+`MEWTUAL_LAN_ROLE=joiner` and `MEWTUAL_LAN_HOST` set to the founder's
+private IPv4 address. Allow direct TCP and UDP between the test hosts.
+
+Use a Chromium browser with `CHROME_PATH` or `EDGE_PATH`. For a headless
+machine without a supported browser, install `@roamhq/wrtc@0.10.0` in a
+separate test dependency directory using npm with `--ignore-scripts`.
+Set `MEWTUAL_LAN_WRTC` to its absolute path to use the Node adapter.
+That adapter supports numeric private IPv4 host candidates only.
+
+Run `python apps/desktop/scripts/native-lan-pair.py` with the founder
+command followed by `--joiner` and the joiner command. For example, on
+a machine configured as the joiner, use the following with an SSH alias
+and a trusted remote launcher that sets the founder environment and runs
+the test binary as above. Use noninteractive, host-key-verified SSH.
+Run from Windows or Linux with Python 3.9 or newer. Bound the remote
+command independently (for example with GNU timeout at 400 seconds).
+The local process tree guard cannot reach processes across SSH.
+
+```sh
+python apps/desktop/scripts/native-lan-pair.py ssh -T lan-host run-founder-test --joiner "$TEST_BINARY" native_voice_lan_room --ignored --nocapture --test-threads=1
+```
+
+The launcher transfers a temporary invitation privately. Do not capture
+the founder's raw stdout. Both sides create disposable vaults and join
+the same room. Chat V2 carries the call signalling. The test checks
+decoded synthetic audio, packet counters and teardown without using a
+physical microphone. It does not validate device permissions or speakers.
+
 ## Native provider replacement and CI
 
 At `0e7b63d`, the [Windows native trace](https://github.com/Thalpy/Mewtual/actions/runs/48950124700/job/150555129851)
