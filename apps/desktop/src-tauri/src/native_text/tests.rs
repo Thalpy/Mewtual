@@ -383,13 +383,17 @@ fn app_with_policy(
 /// local App handle. Drain the original owners while the runtime and vault
 /// directory still exist. A detached Drop task could race TempDir cleanup.
 async fn close_fixture_vault(app: &tauri::App<MockRuntime>) {
-    let state = app.state::<AppState>();
-    let _close = register_vault_close(&state).await.unwrap();
-    sources::close_server_rows(&state, &SystemClock)
-        .await
-        .unwrap();
-    assert!(state.store.lock().await.is_none());
-    assert!(state.servers.lock().await.is_empty());
+    timeout(Duration::from_secs(60), async {
+        let state = app.state::<AppState>();
+        let _close = register_vault_close(&state).await.unwrap();
+        sources::close_server_rows(&state, &SystemClock)
+            .await
+            .unwrap();
+        assert!(state.store.lock().await.is_none());
+        assert!(state.servers.lock().await.is_empty());
+    })
+    .await
+    .expect("fixture vault shutdown did not release its owners");
 }
 
 fn request(

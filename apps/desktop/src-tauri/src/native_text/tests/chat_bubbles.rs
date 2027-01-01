@@ -1459,15 +1459,24 @@ async fn native_studio_two_members_share_new_score_without_founder_and_reopen() 
                     .is_some();
             }
             if found_index {
-                let object = returned
+                let document = returned
                     .member_command("studio_read", membership::BUSY, read(&returned))
                     .await;
-                last_title = object
+                last_title = document
                     .pointer(TITLE)
                     .cloned()
                     .unwrap_or(serde_json::Value::Null);
                 if last_title.as_str() == Some("From the other member") {
-                    break;
+                    // A direct document read can outlive its index entry.
+                    // Require a fresh listing before reporting recovery.
+                    found_index = returned
+                        .member_command("studio_list", membership::BUSY, list(&returned))
+                        .await["content"]["objects"]
+                        .get(&object)
+                        .is_some();
+                    if found_index {
+                        break;
+                    }
                 }
             }
             // A missed notice must not stall the projection indefinitely.
