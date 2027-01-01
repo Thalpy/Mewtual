@@ -22,8 +22,10 @@ use std::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ExchangeMiss {
     /// Other local work held the row, its vault or the one outbound request
-    /// slot. It says nothing about the peer, which may never have been asked.
+    /// slot before any request left. The peer was never asked.
     LocallyBusy,
+    /// The peer answered, but this device could not open the reply in time.
+    Unopened,
     /// The peer was asked and gave no usable answer, or the route retired.
     Unanswered,
 }
@@ -42,7 +44,10 @@ impl From<TransportError> for ExchangeMiss {
 /// deadline also covers local preparation and opening the reply. Running out
 /// of time there must not look like a silent peer.
 #[derive(Default)]
-pub(super) struct PeerWait(AtomicBool);
+pub(super) struct PeerWait {
+    asked: AtomicBool,
+    answered: AtomicBool,
+}
 
 impl PeerWait {
     pub(super) async fn answer<T>(
@@ -51,19 +56,48 @@ impl PeerWait {
     ) -> Result<T, ExchangeMiss> {
         // Dropping this future at the deadline leaves the flag set, which is
         // how `timed_out` can tell that the peer still owed an answer.
-        self.0.store(true, Ordering::Relaxed);
+        self.asked.store(true, Ordering::Relaxed);
         let answer = request.await;
-        self.0.store(false, Ordering::Relaxed);
+        self.asked.store(false, Ordering::Relaxed);
+        self.answered.store(answer.is_ok(), Ordering::Relaxed);
         answer.map_err(ExchangeMiss::from)
     }
 
     pub(super) fn timed_out(&self) -> ExchangeMiss {
-        if self.0.load(Ordering::Relaxed) {
+        if self.asked.load(Ordering::Relaxed) {
             ExchangeMiss::Unanswered
+        } else if self.answered.load(Ordering::Relaxed) {
+            ExchangeMiss::Unopened
         } else {
             ExchangeMiss::LocallyBusy
         }
     }
+}
+
+/// How often one local step of an exchange may find this device busy. The
+/// pauses between the tries add up to less than five seconds.
+///
+/// Contention normally ends much sooner. An interrupted removal keeps the
+/// registry busy until somebody settles it, though, and a Studio scan has no
+/// deadline of its own. Without a limit it would ask twice a second until then
+/// and never reach its next peer. The wait for the peer does not count here.
+const LOCAL_TRIES: u32 = 13;
+
+/// Wait before a busy local step is tried again, or end the exchange with
+/// `miss` once its tries are used up.
+async fn pause_local_step(
+    scope: &catcoms_rt::RequestCancellation,
+    delay: &mut Duration,
+    tries: &mut u32,
+    miss: ExchangeMiss,
+) -> Result<(), ExchangeMiss> {
+    *tries += 1;
+    if *tries >= LOCAL_TRIES {
+        return Err(miss);
+    }
+    wait_for_workspace(scope, delay)
+        .await
+        .map_err(|_| ExchangeMiss::Unanswered)
 }
 
 pub(super) async fn holders(
@@ -112,14 +146,15 @@ pub(super) async fn founder_exchange_observed(
     previous: Option<Arc<NativeWorkspacePage>>,
     waiting: &PeerWait,
 ) -> Result<NativeWorkspacePage, ExchangeMiss> {
-    use ExchangeMiss::Unanswered;
+    use ExchangeMiss::{LocallyBusy, Unanswered, Unopened};
     let holder = source
         .founder_archive_candidates()
         .and_then(|peers| peers.into_iter().find(|p| p.peer() == peer))
         .ok_or(Unanswered)?;
     let scope = source.negative();
     let channel = source.channel();
-    let mut delay = Duration::from_millis(40);
+    let first = Duration::from_millis(40);
+    let (mut delay, mut tries) = (first, 0);
     let exchange = loop {
         let turn = source
             .member_work()
@@ -161,9 +196,7 @@ pub(super) async fn founder_exchange_observed(
                 return Err(Unanswered);
             }
         }
-        wait_for_workspace(&source.negative(), &mut delay)
-            .await
-            .map_err(|_| Unanswered)?;
+        pause_local_step(&source.negative(), &mut delay, &mut tries, LocallyBusy).await?;
     };
     let mut reply = waiting
         .answer(exchange.receive())
@@ -173,6 +206,7 @@ pub(super) async fn founder_exchange_observed(
             #[cfg(test)]
             eprintln!("founder workspace receive: {_reason:?}");
         })?;
+    (delay, tries) = (first, 0);
     loop {
         let turn = source
             .member_work()
@@ -204,9 +238,31 @@ pub(super) async fn founder_exchange_observed(
                 return Err(Unanswered);
             }
         }
-        wait_for_workspace(&scope, &mut delay)
-            .await
-            .map_err(|_| Unanswered)?;
+        pause_local_step(&scope, &mut delay, &mut tries, Unopened).await?;
+    }
+}
+
+/// A step that stays busy must end, and one that frees up must go on.
+#[cfg(test)]
+#[tokio::test]
+async fn a_local_step_that_stays_busy_ends_its_exchange() {
+    let (_live, signal) = tokio::sync::watch::channel(false);
+    let scope = catcoms_rt::RequestCancellation::new(signal, None);
+    for miss in [ExchangeMiss::LocallyBusy, ExchangeMiss::Unopened] {
+        let mut tries = 0;
+        for _ in 1..LOCAL_TRIES {
+            // Start each pause short. Only the count decides here.
+            let mut delay = Duration::from_millis(1);
+            assert_eq!(
+                pause_local_step(&scope, &mut delay, &mut tries, miss).await,
+                Ok(())
+            );
+        }
+        let mut delay = Duration::from_millis(1);
+        assert_eq!(
+            pause_local_step(&scope, &mut delay, &mut tries, miss).await,
+            Err(miss)
+        );
     }
 }
 
@@ -229,9 +285,10 @@ async fn only_an_asked_peer_can_leave_an_exchange_unanswered() {
             Err(ExchangeMiss::Unanswered)
         );
     }
-    // A paid reply still waiting to be opened is local work again.
+    // A paid reply still waiting to be opened says nothing bad about the peer,
+    // but asking again would make it answer a second time.
     assert_eq!(waiting.answer(ready(Ok(7))).await, Ok(7));
-    assert_eq!(waiting.timed_out(), ExchangeMiss::LocallyBusy);
+    assert_eq!(waiting.timed_out(), ExchangeMiss::Unopened);
 
     let unanswered = waiting.answer(pending::<Result<(), TransportError>>());
     assert!(tokio::time::timeout(Duration::ZERO, unanswered)

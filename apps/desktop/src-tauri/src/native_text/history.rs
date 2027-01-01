@@ -906,10 +906,7 @@ fn read_archived_target(
     .map_err(|failure| {
         #[cfg(test)]
         eprintln!("native archive lookup refused (founder {founder}): {failure:?}");
-        match failure {
-            V2MemberSaveRefusal::Busy => BUSY.to_owned(),
-            _ => "Saved received messages could not be read. Try again.".to_owned(),
-        }
+        archive_refusal(failure)
     })?;
     // A selected change can retire its exact slot while other changes
     // still block this target. Never retire unresolved debt by association.
@@ -930,6 +927,31 @@ fn read_archived_target(
         return Err(INCOMPLETE.into());
     }
     Ok(projection)
+}
+
+/// What the chat is told when the saved received messages refuse a read.
+///
+/// The chat counts every answer but `BUSY` as a fault and gives a list up after
+/// six of them, which hides whatever is behind it. Short contention must
+/// therefore keep its own text, for the list as well as for each message.
+fn archive_refusal(refusal: V2MemberSaveRefusal) -> &'static str {
+    match refusal {
+        V2MemberSaveRefusal::Busy => BUSY,
+        _ => "Saved received messages could not be read. Try again.",
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_busy_archive_is_never_reported_as_a_fault() {
+    assert_eq!(archive_refusal(V2MemberSaveRefusal::Busy), BUSY);
+    for lasting in [
+        V2MemberSaveRefusal::Unavailable,
+        V2MemberSaveRefusal::Stale,
+        V2MemberSaveRefusal::Failed,
+    ] {
+        assert_ne!(archive_refusal(lasting), BUSY);
+    }
 }
 
 async fn execute_archive(
@@ -953,7 +975,7 @@ async fn execute_archive(
                     original.archived_action_page(&row, channel, after, limit, &scope)
                 }
             }
-            .map_err(|_| "Saved received messages could not be read. Try again.")?;
+            .map_err(archive_refusal)?;
             let ids = page.as_ref().map_or_else(Vec::new, |page| {
                 page.actions()
                     .iter()

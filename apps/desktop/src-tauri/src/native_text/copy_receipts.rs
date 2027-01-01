@@ -268,9 +268,14 @@ impl Copies {
     /// charging the peer for that would hide a tick for 30 seconds or more.
     /// `probe` already paced this attempt, so a slot that stays busy costs
     /// each holder one local try per `PEER_RETRY_MS`.
+    ///
+    /// A reply that this device could not open in time did cost the holder an
+    /// answer. Asking again at once would make it work for nothing as long as
+    /// this device stays slow, so it gets the wait of an answered peer.
     fn missed(&self, probe: Probe, peer: &NativeTextCopyHolder, now: u64, miss: ExchangeMiss) {
         match miss {
             ExchangeMiss::LocallyBusy => {}
+            ExchangeMiss::Unopened => self.defer(probe, peer, now, true),
             ExchangeMiss::Unanswered => self.defer(probe, peer, now, false),
         }
     }
@@ -805,6 +810,23 @@ mod tests {
         copies.missed(probe, &peer, again, ExchangeMiss::Unanswered);
         assert!(copies.next_author_probe(1, &peer, again + 89_999).is_none());
         assert!(copies.next_author_probe(1, &peer, again + 90_000).is_some());
+    }
+
+    /// The holder did answer, and this device was too slow to open the reply.
+    #[test]
+    fn an_unopened_reply_waits_as_long_as_an_answered_one() {
+        let copies = Copies::default();
+        let action = ActionId::from_bytes([1; 32]);
+        let (_live, peer) = contact(3);
+        copies.observe(1, action, action, b"signed");
+        let mut now = 0;
+        for wait in [15_000, 45_000] {
+            let probe = copies.next_author_probe(1, &peer, now).unwrap();
+            copies.missed(probe, &peer, now, ExchangeMiss::Unopened);
+            assert!(copies.next_author_probe(1, &peer, now + wait - 1).is_none());
+            now += wait;
+        }
+        assert!(copies.next_author_probe(1, &peer, now).is_some());
     }
 
     #[test]

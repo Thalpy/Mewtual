@@ -109,8 +109,10 @@ grant and Noise connection. An empty response backs off from 15 seconds and an
 unsupported request from 30 seconds, up to 15 minutes. A fresh revision, a new
 authenticated connection or a specific new archive offer can be checked sooner.
 Unsupported peers simply leave the mark unconfirmed. If this device's own request
-slot or row is busy, the peer was never asked. That attempt starts no back-off
-and is repeated at the ordinary five-second pace.
+slot or row is busy before the request leaves, the peer was never asked. That
+attempt starts no back-off and is repeated at the ordinary five-second pace. A
+reply that arrives but cannot be opened in time backs off like an empty one,
+because asking again makes the peer answer again.
 
 ## V2 workspace surfaces
 

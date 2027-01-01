@@ -225,8 +225,9 @@
   import { createNativeTextDriver, type NativeReviewDisposition, type NativeSaveIssue } from "./native-text-driver";
   import { decodeNativeMembershipNotice, decodeRestoredChatSession, type NativeTextServer } from "./native-text-session";
   import {
-    decodeNativeReceived, decodeNativeReceivedNotice, decodeNativeReviewRemovals, isNativeHistoryBusy, keepNewestReceived,
-    mergeNativeArchive, mergeNativeOriginalWindow, NATIVE_ARCHIVE_REREADS, NATIVE_ORIGINAL_PAGE_SIZE, NATIVE_RECEIVED_LIMIT,
+    decodeNativeReceived, decodeNativeReceivedNotice, decodeNativeReviewRemovals, foundNativeReceived, isNativeHistoryBusy,
+    keepNewestReceived, mergeNativeArchive, mergeNativeOriginalWindow, missNativeReceived, retryNativeArchiveGaps,
+    NATIVE_ARCHIVE_REREADS, NATIVE_ORIGINAL_PAGE_SIZE, NATIVE_RECEIVED_LIMIT,
     NATIVE_RECEIVED_WINDOW, nativeArchiveGaps, nativeInboxEntries, nativeLeaveHistoryDisclosure, openNativeDepartedArchive,
     readNativeArchivedActions, readNativeCreateExtension, readNativeOriginals, readNativeOwnMessage, readNativeReceivedArchive,
     readNativeReceivedIndex, readNativeReviewedArchive, NativeTimelineOrder, removeNativeReceived,
@@ -8355,6 +8356,10 @@
         // so it stays on screen or behind "Earlier messages".
         if (nativeArchive && kept.length < rows.length)
           nativeArchive = mergeNativeArchive(nativeArchive, rows.filter(row => !kept.includes(row)));
+        if (nativeArchive) {
+          const gaps = foundNativeReceived(nativeArchive.gaps, action);
+          if (gaps !== nativeArchive.gaps) nativeArchive = { ...nativeArchive, gaps };
+        }
         settleReceivedAction(action);
       },
     };
@@ -8366,14 +8371,15 @@
   async function drainNativeReceived() {
     try {
       for (const [action, work] of nativeReceivedReads) {
-        let busy = false;
+        let busy = false, missed = false;
         work.dirty = false;
         if (work.current()) {
           try { await work.read(); }
           catch (failure) {
             const message = failure instanceof Error ? failure.message : failure;
-            busy = message === "Chat history is busy. Try again.";
-            if (message === "A received change is waiting to be saved." && work.current()
+            busy = isNativeHistoryBusy(failure);
+            missed = !busy && message !== "A received change is waiting to be saved.";
+            if (!busy && !missed && work.current()
               && nativeReceivedReads.get(action) === work) {
               // Bound diagnostics independently of the timeline. Overflow
               // stays uncertain until the conversation is reopened.
@@ -8397,6 +8403,11 @@
         if (work.current() && (busy || work.dirty)) {
           nativeReceivedReads.set(action, work);
           if (busy) await new Promise<void>(resolve => setTimeout(resolve, 100));
+        } else if (missed && work.current() && nativeArchive) {
+          // The notice took this row off the screen, and the scan may already be
+          // past it. Its bounded rereads bring it back, or tell the reader. Without
+          // an archive the opening scan is still to come and finds it anyway.
+          nativeArchive = { ...nativeArchive, gaps: missNativeReceived(nativeArchive.gaps, action), retry: true };
         }
       }
     } finally {
@@ -8531,8 +8542,8 @@
       // Approved posts have no index of their own. Only another pass over their
       // list can bring back one that the narrower window had dropped.
       ...(page.reviewedCut ? { reviewedAfter: null, reviewedCut: false } : {}),
-      // Only the two lists can name a record that an earlier scan gave up on.
-      ...(page.gaps?.missing ? { after: null, more: true, reviewedAfter: null, gaps: undefined } : {}) }, []);
+      // What an earlier scan gave up on gets another turn too.
+      ...retryNativeArchiveGaps(page.gaps) }, []);
   }
 
   function loadRequestedNativeArchive() {
@@ -8644,12 +8655,9 @@
         } catch (failure) { reviewFailed = true; reviewBusy = isNativeHistoryBusy(failure); }
       }
       if (!current()) return;
-      // Archive pages can follow each other quickly, so a brief fault would use up
-      // the tries of the approved list. They count only once the archive is done.
-      const reviewUnread = reviewFailed || reviewed?.status === "stale";
       const reviewTurn = previous.reviewedAfter === undefined ? null
-        : reviewBusy || (paging && (reviewUnread || reviewed?.incomplete)) ? { covered: [], failed: [], incomplete: false, blocked: true }
-        : reviewUnread ? "failed" : reviewed;
+        : reviewBusy ? { covered: [], failed: [], incomplete: false, blocked: true }
+        : reviewFailed || reviewed?.status === "stale" ? "failed" : reviewed;
       const ordinaryCovered = new Set([page, filled, reread].flatMap(part => part?.covered ?? []));
       const reviewedCovered = new Set(reviewed?.covered ?? []);
       const covered = new Set([...ordinaryCovered, ...reviewedCovered].filter(action => !changed.has(action)));
@@ -8660,8 +8668,9 @@
       if (nativeReceivedScope?.server === server && nativeReceivedScope.channel === channel && nativeReceivedScope.context === context) {
         nativeReceived = nativeReceived.filter(item => !covered.has(item.action));
       }
+      // A notice read can add or settle a record while this page is being read.
       const { gaps, hold: retryPage, ended, holdReview: retryReview, reviewEnded } =
-        nativeArchiveGaps(previous.gaps, listFailed ? "failed" : read, reread, reviewTurn);
+        nativeArchiveGaps(nativeArchive ? nativeArchive.gaps : previous.gaps, listFailed ? "failed" : read, reread, reviewTurn);
       const more = listFailed ? !ended : page ? retryPage || page.more : previous.more;
       const note = read?.blocked ? "Saved received messages could not be loaded. Try again."
         : retryPage || gaps.skipped.length || gaps.missing ? "Some saved received messages could not be loaded."

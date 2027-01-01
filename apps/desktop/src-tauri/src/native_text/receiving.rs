@@ -1227,7 +1227,7 @@ async fn replay_local_dependency(
                 match FullLedger::decide(mounted, current) {
                     FullLedger::Replace => *slot = None,
                     FullLedger::TryAgain => return Some(Err(V2MemberSaveRefusal::Busy)),
-                    FullLedger::Keep | FullLedger::Stop => return None,
+                    FullLedger::Keep => return None,
                 }
             }
             Some(result)
@@ -1251,10 +1251,10 @@ enum FullLedger {
     Replace,
     /// The archive is busy. Keep the ledger and try the same original again.
     TryAgain,
-    /// Nothing else could rebuild this ledger, or the original has retired.
+    /// This ledger cannot be replaced now: nothing else could rebuild it, its
+    /// archive cannot be checked, or the original has retired. The message is
+    /// left to a later history read.
     Keep,
-    /// The archive cannot be checked at all.
-    Stop,
 }
 
 impl FullLedger {
@@ -1263,9 +1263,8 @@ impl FullLedger {
     fn decide(mounted: Result<bool, V2MemberSaveRefusal>, current: bool) -> Self {
         match mounted {
             Ok(true) if current => Self::Replace,
-            Ok(_) => Self::Keep,
             Err(V2MemberSaveRefusal::Busy) => Self::TryAgain,
-            Err(_) => Self::Stop,
+            Ok(_) | Err(_) => Self::Keep,
         }
     }
 }
@@ -1281,7 +1280,7 @@ fn a_full_ledger_is_replaced_only_when_its_archive_can_rebuild_it() {
             FullLedger::TryAgain
         );
         for lasting in [Refusal::Unavailable, Refusal::Stale, Refusal::Failed] {
-            assert_eq!(FullLedger::decide(Err(lasting), current), FullLedger::Stop);
+            assert_eq!(FullLedger::decide(Err(lasting), current), FullLedger::Keep);
         }
     }
     assert_eq!(FullLedger::decide(Ok(true), true), FullLedger::Replace);
@@ -1487,8 +1486,7 @@ fn apply_original(
                     return Some(Ok(JoinedApply::RetryAfterRollover));
                 }
                 FullLedger::TryAgain => return Some(Err(V2MemberSaveRefusal::Busy)),
-                FullLedger::Keep => {}
-                FullLedger::Stop => return None,
+                FullLedger::Keep => return None,
             }
         }
         return JoinedApply::staging(status);

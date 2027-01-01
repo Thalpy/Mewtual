@@ -232,6 +232,22 @@
     return visited < 4 ? 16 : visited < 16 ? 50 : visited < 64 ? 100 : 200;
   }
   let reading = $state(false);
+  const unfinishedScan = $derived(!!archive && !!(archive.more || archive.retry));
+  // The scan has more to read but has used up its tries, so it now waits a minute.
+  // An empty chat would look broken for that long, and a half loaded one complete.
+  const stalled = $derived(unfinishedScan && !!readArchive && !archive?.loading && !reading
+    && ((attempts.get(archiveKey) ?? 0) >= 3 || archiveBudget <= 0));
+  // The reader pressed the refresh button and that scan has not ended yet.
+  let refreshing = $state(false);
+  $effect(() => { if (!archive?.loading && (!unfinishedScan || stalled)) refreshing = false; });
+  function refreshReceived() {
+    if (refreshing) return;
+    refreshing = true;
+    // A stalled scan goes on from where it is. Any other one starts over.
+    const resumed = stalled;
+    resume();
+    if (!resumed) readArchive?.(false);
+  }
   let scanning = $state("");
   // Remember which snapshot was searched. Replaying the scanned edits forward
   // could evict the recovered Create from the bounded window and start a loop.
@@ -727,9 +743,13 @@
   {:else if archive?.unsettled}
     <small role="status">Received changes are waiting to be saved. Some messages may be missing.</small>
   {/if}
-  {#if unreadable}<small class="muted" role="status">Some received messages could not be loaded.</small>{/if}
-  {#if (unreadable || (archive?.unsettled && !archive.atCapacity)) && readArchive}
-    <button class="ghost small" disabled={busy || archive?.loading} onclick={() => { resume(); readArchive?.(false); }}>Refresh received messages</button>
+  {#if refreshing || unreadable || stalled}<small class="muted" role="status">{refreshing ? "Loading received messages"
+    : unreadable ? "Some received messages could not be loaded." : "Some received messages are still loading."}</small>{/if}
+  <!-- The button stays enabled during its own scan, so that a reader who pressed
+       it from the keyboard keeps their focus. -->
+  {#if (refreshing || unreadable || stalled || (archive?.unsettled && !archive.atCapacity)) && readArchive}
+    <button class="ghost small" aria-busy={refreshing} disabled={busy || (!refreshing && archive?.loading)}
+      onclick={refreshReceived}>Refresh received messages</button>
   {/if}
   {#if saveFailed}<small class="muted" role="status">Couldn’t update the message queue on this device. Retrying automatically.</small>
   {:else if issues.includes("capacity")}<small role="status">The local outbox has reached a storage or queue limit. Your changes are queued for retry.</small>

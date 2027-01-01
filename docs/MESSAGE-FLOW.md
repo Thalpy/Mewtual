@@ -111,8 +111,10 @@ rows and all other rows keep the order of their signed times. Inbox entries are
 still ordered by signed time.
 
 The scan remembers signers and signed times, never text, for the open
-conversation. A rescan reads only bodies that are new or belong in the window.
-Beside each index page it also reads up to eight rows of the window, newest
+conversation. A rescan reads only bodies that are new or belong in the window,
+and those of deleted or hidden messages. It does not remember the latter as
+empty: it often follows a lost notice, and that notice could have made one
+visible. Beside each index page it also reads up to eight rows of the window, newest
 first, so the messages that were on screen return first. A switch, lock or
 removal forgets the remembered times. Chat V2 shows one group with one channel
 per vault so far, so choosing that group again is the only such switch.
@@ -125,12 +127,19 @@ between two scan pages. If own history has nothing older, the press waits until
 the scan ends and is dropped if there is nothing more to show. The wider window
 survives a rescan of the same conversation. A page that fails three times for a
 reason other than contention is passed, and its records are read again after
-the scan, up to three times each. Pages of approved posts follow the same rule,
-which starts to count once the archive pages are done. If one of the two lists
-itself cannot be read six times in a row, the scan gives up the rest of that
-list. If anything is still missing then, a line under the chat says "Some
-received messages could not be loaded." and offers a refresh. Contention never
-counts, and deleted and hidden messages are not missing.
+the scan, up to three times each. Pages of approved posts follow the same rule.
+If one of the two lists itself cannot be read six times in a row, the scan gives
+up the rest of that list. A failure counts only in a turn in which the other
+list did not move on. Such turns follow each other within a second, and a brief
+fault would otherwise use up every try. A message whose read after a notice
+fails joins the same rereads, because that notice took its row off the screen.
+If anything is still missing then, a line under the chat says "Some received
+messages could not be loaded." and offers a refresh. "Earlier messages" tries
+those records again by name and goes through a list again only if that list was
+given up. Contention never counts, and deleted and hidden messages are not
+missing. A scan that has used up its quick tries waits a minute. Meanwhile the
+line says "Some received messages are still loading." and the button goes on at
+once.
 
 As a fallback for a lost notice, a visible pending own row is read again after
 20 seconds and then each minute, at most 30 times per message until the reader

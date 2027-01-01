@@ -690,7 +690,8 @@ test("an approved post that cannot be read does not hide the ones behind it", as
   app.nativeArchivePages(index([], false), failure(), body(good, 2));
   app.nativeReviewedPages(approvedList([bad, good], cursor));
   await app.nativeArchiveRefresh();
-  for (let turn = 0; turn < 3; turn++) {
+  // The opening turn was the first of three: the other list had nothing further.
+  for (let turn = 1; turn < 3; turn++) {
     assert.equal(app.archive().reviewedAfter, null, "the cursor is held first");
     assert.equal(app.archive().gaps.skipped.length, 0);
     app.nativeArchivePages(failure(), body(good, 2));
@@ -737,6 +738,119 @@ for (const list of ["approved", "received"] as const) {
     app.done();
   });
 }
+
+test("a list that cannot be read for a while loses nothing as long as the other one moves on", async () => {
+  const cursor = (n: number) => n.toString(16).padStart(438, "0");
+  for (const list of ["approved", "received"] as const) {
+    const app = await openChat();
+    const broken = () => new Error("The saved message could not be opened.");
+    for (let n = 0; n < 20; n++) {
+      // Nine turns fail, which is more than either list may fail in a row.
+      const fails = n < 9;
+      if (list === "received") app.nativeArchivePages(fails ? broken() : index([id(1)], false), body(id(1), 1));
+      else {
+        const page = Array.from({ length: 8 }, (_, at) => n * 8 + at);
+        app.nativeArchivePages(index(page.map(id), n < 18), ...page.map(at => body(id(at), at + 1)));
+      }
+      app.nativeReviewedPages(list === "approved" && fails ? broken()
+        : approvedList([], list === "received" && n < 19 ? cursor(n + 1) : null));
+      await app.nativeArchiveRefresh(n > 0);
+      if (!scanning(app)) break;
+    }
+    assert.deepEqual([scanning(app), !!app.archive().gaps?.missing], [false, false], list);
+    assert.ok(app.archive().items.length > 0, "the rows behind the fault are there");
+    app.done();
+  }
+});
+
+/** One received row that the finished opening scan put on screen. */
+async function openReceived() {
+  const app = await openChat();
+  app.nativeArchivePages(index([id(1)], false), body(id(1), 1));
+  await app.nativeArchiveRefresh();
+  assert.equal(app.archive().items.length, 1);
+  return app;
+}
+const received = { server: 7, channel: "9", context, action: id(1) };
+
+test("a message whose read after a notice fails comes back, or the reader is told", async () => {
+  const broken = () => new Error("The saved message could not be opened.");
+  const app = await openReceived();
+  app.nativeHistory(broken());
+  await app.receiveNotice(received);
+  assert.deepEqual([app.archive().items.length, app.archive().retry], [0, true], "another read is asked for");
+  app.nativeArchivePages(body(id(1), 1));
+  await app.nativeArchiveRefresh(true);
+  assert.deepEqual([shownTimes(app), app.archive().retry, app.archive().gaps.missing], [[1], false, false]);
+  // This time the fault lasts.
+  app.nativeHistory(broken());
+  await app.receiveNotice(received);
+  let turns = 0;
+  for (; app.archive().retry && turns < 20; turns++) {
+    app.nativeArchivePages(broken());
+    await app.nativeArchiveRefresh(true);
+  }
+  assert.ok(turns < 10, `${turns} bounded rereads`);
+  assert.equal(app.archive().gaps.missing, true);
+  // A reread that a later notice asked for takes the warning back.
+  app.nativeHistory(broken());
+  await app.receiveNotice(received);
+  app.nativeArchivePages(body(id(1), 1));
+  await app.nativeArchiveRefresh(true);
+  assert.deepEqual([shownTimes(app), app.archive().gaps.missing], [[1], false]);
+  // So does a notice whose own read succeeds.
+  app.nativeHistory(broken());
+  await app.receiveNotice(received);
+  assert.equal(app.archive().retry, true);
+  app.nativeHistory(body(id(1), 1, "received-live"));
+  await app.receiveNotice(received);
+  assert.deepEqual([app.received().length, app.archive().gaps.skipped], [1, []]);
+  app.done();
+});
+
+test("a notice read that fails while an archive page is read keeps its next turn", async () => {
+  const app = await openChat();
+  app.nativeArchivePages(index([id(1)], false), body(id(1), 1));
+  await app.nativeArchiveRefresh();
+  const held = deferred<unknown>();
+  app.nativeArchivePages(held.promise, body(id(1), 1));
+  const reading = app.nativeArchiveRefresh();
+  await turn();
+  app.nativeHistory(new Error("The saved message could not be opened."));
+  await app.receiveNotice({ ...received, action: id(5) });
+  held.resolve(index([id(1)], false));
+  await reading;
+  assert.equal(app.archive().retry, true);
+  assert.deepEqual(app.archive().gaps.skipped, [{ action: id(5), tries: 0 }]);
+  app.nativeArchivePages(body(id(5), 5));
+  await app.nativeArchiveRefresh(true);
+  assert.deepEqual(shownTimes(app), [5, 1]);
+  app.done();
+});
+
+test("with one unreadable record, earlier messages does not walk the whole index again", async () => {
+  const app = await openChat();
+  const stored: Map<string, unknown> = records(512);
+  // The oldest one, so that no window ever asks for it by itself.
+  const [bad] = [...records(512)].find(([, row]) => row.item.presentation.presented_ms === "1")!;
+  stored.set(bad, Promise.reject(new Error("The saved message could not be opened.")));
+  (stored.get(bad) as Promise<unknown>).catch(() => {});
+  serve(app, stored);
+  const settleGaps = async () => {
+    await finishScan(app);
+    for (let n = 0; app.archive().retry && n < 20; n++) await app.nativeArchiveRefresh(true);
+  };
+  await app.nativeArchiveRefresh();
+  await settleGaps();
+  assert.deepEqual([app.archive().gaps.missing, app.archive().gaps.lost], [true, [bad]]);
+  app.olderArchive();
+  const { pages, bodies } = await archiveReads(app, settleGaps);
+  assert.equal(pages, 0, "the index is not read again");
+  assert.equal(bodies, 64 + 3, "the new rows and the bounded rereads");
+  assert.deepEqual(shownTimes(app), newestTimes(512, 128));
+  assert.equal(app.archive().gaps.missing, true, "the reader is still told");
+  app.done();
+});
 
 test("a busy list holds the scan, however often it is retried", async () => {
   for (const list of ["approved", "received"] as const) {
