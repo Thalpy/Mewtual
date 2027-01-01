@@ -736,8 +736,8 @@ impl Recovery {
                 tokio::select! {
                     biased;
                     event = receiver.next() => {
-                        let Some(event) = event else { return None };
-                        self.pending_live = Some(event);
+                        // No event means that this receiver has closed.
+                        self.pending_live = Some(event?);
                     }
                     _ = std::future::ready(()) => {},
                 }

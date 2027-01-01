@@ -1830,30 +1830,30 @@ mod live_alert_tests {
     fn a_post_that_was_already_saved_does_not_end_a_full_archive_pause() {
         let refused = ActionId::from_bytes([1; 32]);
         let old = ActionId::from_bytes([2; 32]);
-        let founder = |local: &server_table::NativeMemberWork, new_record| {
-            let receipt = NativeTextFounderReceived {
-                action: old,
-                projection_target: old,
-                archived: Some(true),
-                archive_new_record: new_record,
-                archive_full: false,
-                archive_busy: false,
-            };
-            note_founder_archive_change(local, &receipt);
-        };
-        let joined = |local: &server_table::NativeMemberWork, new_record| {
-            local.settle_saved_archive_change(old, old, new_record);
-        };
-        let saves: [&dyn Fn(&server_table::NativeMemberWork, bool); 2] = [&founder, &joined];
-        for save in saves {
+        for founder in [true, false] {
             let local = server_table::NativeMemberWork::new();
+            let save = |new_record| {
+                if !founder {
+                    local.settle_saved_archive_change(old, old, new_record);
+                    return;
+                }
+                let receipt = NativeTextFounderReceived {
+                    action: old,
+                    projection_target: old,
+                    archived: Some(true),
+                    archive_new_record: new_record,
+                    archive_full: false,
+                    archive_busy: false,
+                };
+                note_founder_archive_change(&local, &receipt);
+            };
             local.refuse_full_archive_change(refused, refused, 1_000);
             assert!(local.take_archive_full_notice());
             let wait = local.archive_full_wait(2_000);
             assert!(wait.is_some());
 
             assert_eq!(local.reserve_archive_change(old, old), Some(true));
-            save(&local, false);
+            save(false);
             // The retry settles its own debt and changes nothing else.
             assert!(local.pending_archive_changes().iter().all(Option::is_none));
             assert!(local.archive_full());
@@ -1861,7 +1861,7 @@ mod live_alert_tests {
             local.refuse_full_archive_change(refused, refused, 2_000);
             assert!(!local.take_archive_full_notice());
 
-            save(&local, true);
+            save(true);
             assert!(!local.archive_full());
         }
     }
