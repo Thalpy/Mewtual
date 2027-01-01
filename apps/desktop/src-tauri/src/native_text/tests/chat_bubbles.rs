@@ -1420,6 +1420,12 @@ async fn native_studio_two_members_share_new_score_without_founder_and_reopen() 
     })
     .await
     .expect("the first desktop receives the second member's edit while founder remains offline");
+    // The returning founder must recover the edit from the first member.
+    // Otherwise discovery can reconnect the editor and a direct transfer
+    // from the author could satisfy the relay assertion. Reopen both vaults
+    // independently below to check their durable copies.
+    let reader_row = reader.row.clone();
+    reader.close().await;
     let returned = Desktop::reopen(&root.path().join("founder"), None, &founder_row).await;
     // Re-establish one approved connection to the returning founder. The Studio
     // tab must find the ordinary member's state without re-authoring the score.
@@ -1438,9 +1444,7 @@ async fn native_studio_two_members_share_new_score_without_founder_and_reopen() 
             if serde_json::from_str::<Value>(event.payload()).is_ok_and(|event| {
                 event["server"] == server
                     && event["channel"] == channel
-                    && event.get("object").is_some_and(|target| {
-                        target.is_null() || target.as_str() == Some(score_id.as_str())
-                    })
+                    && event["object"].as_str() == Some(score_id.as_str())
             }) {
                 // Keep a permit if the notice races a read already in progress.
                 changed.notify_one();
@@ -1479,10 +1483,12 @@ async fn native_studio_two_members_share_new_score_without_founder_and_reopen() 
                     }
                 }
             }
-            // A missed notice must not stall the projection indefinitely.
+            // An index notice alone cannot satisfy the title check. Avoid
+            // queuing an expensive negative document read ahead of the
+            // holder's object turn. Fall back even if the notice was lost.
             tokio::select! {
                 _ = changed.notified() => {}
-                _ = SystemClock.sleep(Duration::from_secs(12)) => {}
+                _ = SystemClock.sleep(Duration::from_secs(30)) => {}
             }
         }
     })
@@ -1493,9 +1499,7 @@ async fn native_studio_two_members_share_new_score_without_founder_and_reopen() 
         "returning founder's Studio index contains Score: {found_index}, last title: {last_title}"
     );
     returned.close().await;
-    let reader_row = reader.row.clone();
     let member_row = member.row.clone();
-    reader.close().await;
     member.close().await;
     for (path, row) in [("reader", reader_row), ("member", member_row)] {
         let cold = Desktop::reopen(&root.path().join(path), None, &row).await;
