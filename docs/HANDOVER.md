@@ -469,9 +469,12 @@ destinations and leave the original model intact.
 
 The three-vault discovery regression covers founder-offline Wiki edits, restarting
 both members, and a subsequent edit from the returning founder. File bytes and
-Studio objects have their own transfer and storage checks. In the Studio Score
-regression a returning founder can receive the Index and an authenticated
-object page while the title is still missing at the test deadline.
+Studio objects have their own transfer and storage checks. The Studio Score tests
+exercise a returning founder with both holders online and with the editor
+offline. Only the latter proves relay through the remaining member. Both
+require a fresh listing after the edit and independent cold reads on all
+three vaults. Under load the founder has previously received the Index and
+an authenticated object page without showing the title before the deadline.
 
 The `release/chat-v2-alpha.23` branch packages Text Chat V2 with Snow 0.10.2.
 It uses the same preview vault path as Alpha 21 and updates by manual installation.

@@ -1350,6 +1350,52 @@ async fn native_server_profiles_save_solo_and_relay_the_latest_after_both_author
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_studio_two_members_share_new_score_without_founder_and_reopen() {
+    studio_score_recovery(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_studio_score_relay_after_editor_leaves() {
+    studio_score_recovery(false).await;
+}
+
+/// The first notice only means the entry exists. Keep the score permit
+/// independently so an update racing an index read cannot be lost.
+#[derive(Default)]
+struct ScoreNotices {
+    index: Notify,
+    score: Notify,
+}
+
+impl ScoreNotices {
+    fn observe(&self, target: Option<&Value>, expected: &str) {
+        match target {
+            Some(Value::Null) => self.index.notify_one(),
+            Some(Value::String(id)) if id == expected => self.score.notify_one(),
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn studio_index_notice_only_wakes_discovery() {
+    let notices = ScoreNotices::default();
+    notices.observe(Some(&Value::Null), "score");
+    notices.observe(Some(&json!("other")), "score");
+    tokio::select! {
+        biased;
+        _ = notices.score.notified() => panic!("unrelated update woke document read"),
+        _ = notices.index.notified() => {}
+        _ = std::future::ready(()) => panic!("missed index update"),
+    }
+    notices.observe(Some(&json!("score")), "score");
+    tokio::select! {
+        biased;
+        _ = notices.score.notified() => {}
+        _ = std::future::ready(()) => panic!("missed score update"),
+    }
+}
+
+async fn studio_score_recovery(editor_online: bool) {
     let root = tempfile::tempdir().unwrap();
     let group = "Studio member collaboration";
     let mut founder = Desktop::unlock(&root.path().join("founder"), None).await;
@@ -1420,12 +1466,15 @@ async fn native_studio_two_members_share_new_score_without_founder_and_reopen() 
     })
     .await
     .expect("the first desktop receives the second member's edit while founder remains offline");
-    // The returning founder must recover the edit from the first member.
-    // Otherwise discovery can reconnect the editor and a direct transfer
-    // from the author could satisfy the relay assertion. Reopen both vaults
-    // independently below to check their durable copies.
+    // Exercise discovery with both holders and, separately, force a relay
+    // through the first member by retiring the original editor before dialing.
     let reader_row = reader.row.clone();
-    reader.close().await;
+    let editor = if editor_online {
+        Some(reader)
+    } else {
+        reader.close().await;
+        None
+    };
     let returned = Desktop::reopen(&root.path().join("founder"), None, &founder_row).await;
     // Re-establish one approved connection to the returning founder. The Studio
     // tab must find the ordinary member's state without re-authoring the score.
@@ -1434,28 +1483,27 @@ async fn native_studio_two_members_share_new_score_without_founder_and_reopen() 
     // Follow the renderer's invalidation path. Even a negative read on a
     // recovered founder takes the same member turn as the background pull.
     // Subscribe before the first list selects the channel for Studio sync.
-    let changed = Arc::new(tokio::sync::Notify::new());
+    let notices = Arc::new(ScoreNotices::default());
     let listener = returned.app.listen_any("studio-updated", {
-        let changed = changed.clone();
+        let notices = notices.clone();
         let server = returned.row["server"].clone();
         let channel = returned.row["channel"].clone();
         let score_id = object.clone();
         move |event| {
-            if serde_json::from_str::<Value>(event.payload()).is_ok_and(|event| {
-                event["server"] == server
-                    && event["channel"] == channel
-                    && event["object"].as_str() == Some(score_id.as_str())
-            }) {
-                // Keep a permit if the notice races a read already in progress.
-                changed.notify_one();
+            if let Ok(event) = serde_json::from_str::<Value>(event.payload()) {
+                if event["server"] == server && event["channel"] == channel {
+                    notices.observe(event.get("object"), &score_id);
+                }
             }
         }
     });
+    let mut stage = "initial list";
     let mut found_index = false;
     let mut last_title = serde_json::Value::Null;
     let recovered = timeout(Duration::from_secs(150), async {
         loop {
             if !found_index {
+                stage = "discover index";
                 found_index = returned
                     .member_command("studio_list", membership::BUSY, list(&returned))
                     .await["content"]["objects"]
@@ -1463,6 +1511,14 @@ async fn native_studio_two_members_share_new_score_without_founder_and_reopen() 
                     .is_some();
             }
             if found_index {
+                // No index-only wake can queue a negative read ahead of
+                // the holder's object pull. Still recover missed notices.
+                stage = "await score";
+                tokio::select! {
+                    _ = notices.score.notified() => {}
+                    _ = SystemClock.sleep(Duration::from_secs(30)) => {}
+                }
+                stage = "read score";
                 let document = returned
                     .member_command("studio_read", membership::BUSY, read(&returned))
                     .await;
@@ -1473,6 +1529,7 @@ async fn native_studio_two_members_share_new_score_without_founder_and_reopen() 
                 if last_title.as_str() == Some("From the other member") {
                     // A direct document read can outlive its index entry.
                     // Require a fresh listing before reporting recovery.
+                    stage = "confirm listing";
                     found_index = returned
                         .member_command("studio_list", membership::BUSY, list(&returned))
                         .await["content"]["objects"]
@@ -1483,12 +1540,12 @@ async fn native_studio_two_members_share_new_score_without_founder_and_reopen() 
                     }
                 }
             }
-            // An index notice alone cannot satisfy the title check. Avoid
-            // queuing an expensive negative document read ahead of the
-            // holder's object turn. Fall back even if the notice was lost.
-            tokio::select! {
-                _ = changed.notified() => {}
-                _ = SystemClock.sleep(Duration::from_secs(30)) => {}
+            if !found_index {
+                stage = "await index";
+                tokio::select! {
+                    _ = notices.index.notified() => {}
+                    _ = SystemClock.sleep(Duration::from_secs(12)) => {}
+                }
             }
         }
     })
@@ -1496,12 +1553,19 @@ async fn native_studio_two_members_share_new_score_without_founder_and_reopen() 
     returned.app.unlisten(listener);
     assert!(
         recovered.is_ok(),
-        "returning founder's Studio index contains Score: {found_index}, last title: {last_title}"
+        "Studio recovery stalled during {stage}, editor online {editor_online}, listed {found_index}, title {last_title}"
     );
     returned.close().await;
+    if let Some(editor) = editor {
+        editor.close().await;
+    }
     let member_row = member.row.clone();
     member.close().await;
-    for (path, row) in [("reader", reader_row), ("member", member_row)] {
+    for (path, row) in [
+        ("reader", reader_row),
+        ("member", member_row),
+        ("founder", founder_row),
+    ] {
         let cold = Desktop::reopen(&root.path().join(path), None, &row).await;
         let held = cold
             .member_command("studio_read", membership::BUSY, read(&cold))
