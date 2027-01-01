@@ -563,6 +563,7 @@ impl PendingPull {
 /// displace an existing turn or use the index page as an object grant.
 /// The scan still selects the object's own frontier and checks the peer.
 fn fill_object_turn(
+    sweep: &mut PeerScan,
     turns: &mut [Option<StudioTarget>; 2],
     index: StudioTarget,
     candidate: Option<StudioTarget>,
@@ -571,6 +572,12 @@ fn fill_object_turn(
         turns[1] = candidate.filter(|target| {
             !matches!(target, StudioTarget::Index { .. }) && target.channel() == index.channel()
         });
+        if turns[1].is_some() {
+            // The hint is always the first visible entry. Count its page
+            // toward the same quantum as a normal round-robin selection.
+            sweep.object_slot = 1;
+            sweep.consecutive = 1;
+        }
     }
 }
 
@@ -657,7 +664,7 @@ async fn scan<R: tauri::Runtime>(
             let pass = sweep.take(frontier);
             let first_object = pull(app, source, state, founder, peer, pass, sweep).await;
             if slot == 0 {
-                fill_object_turn(&mut turns, index, first_object);
+                fill_object_turn(sweep, &mut turns, index, first_object);
             }
         }
         if objects.is_empty() {
@@ -978,17 +985,24 @@ mod tests {
             channel,
             object: [6; 16],
         };
-        let mut turns = PeerScan::default().pull_order(index, &[], index);
+        let mut sweep = PeerScan::default();
+        let mut turns = sweep.pull_order(index, &[], index);
         for invalid in [None, Some(index), Some(other)] {
-            fill_object_turn(&mut turns, index, invalid);
+            fill_object_turn(&mut sweep, &mut turns, index, invalid);
             assert_eq!(turns, [Some(index), None]);
+            assert_eq!((sweep.object_slot, sweep.consecutive), (0, 0));
         }
-        fill_object_turn(&mut turns, index, Some(score));
-        fill_object_turn(&mut turns, index, Some(drawing));
+        fill_object_turn(&mut sweep, &mut turns, index, Some(score));
+        fill_object_turn(&mut sweep, &mut turns, index, Some(drawing));
         assert_eq!(turns, [Some(index), Some(score)]);
         let mut object_first = [Some(drawing), Some(index)];
-        fill_object_turn(&mut object_first, index, Some(score));
+        fill_object_turn(&mut sweep, &mut object_first, index, Some(score));
         assert_eq!(object_first, [Some(drawing), Some(index)]);
+        assert_eq!((sweep.object_slot, sweep.consecutive), (1, 1));
+        assert_eq!(
+            sweep.pull_order(index, &[score, drawing], index),
+            [Some(drawing), Some(index)]
+        );
     }
 
     #[test]
