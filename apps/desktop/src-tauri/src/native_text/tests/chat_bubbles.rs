@@ -2917,3 +2917,54 @@ async fn native_text_offline_bubbles_merge_through_the_only_remaining_tcp_bridge
     require_union(&solo, &left, &right, (base_id, base)).await;
     solo.close().await;
 }
+
+/// Both sides must derive the same ordered endpoints from their own
+/// selected MLS membership, without installing a legacy server actor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_voice_pair_matches_across_two_vaults() {
+    let root = tempfile::tempdir().unwrap();
+    let group = "Native call";
+    let mut founder = Desktop::unlock(&root.path().join("founder"), None).await;
+    let found = found_request(&founder.window, 1, group);
+    run(&founder.queue).await;
+    founder.row = found_value(found.await.unwrap());
+    let member = governing::join_desktop(&founder, &root.path().join("member"), group).await;
+    for desktop in [&founder, &member] {
+        let state = desktop.app.state::<AppState>();
+        let id = desktop.row["server"].as_u64().unwrap();
+        assert!(state.servers.lock().await.legacy(&id).is_none());
+    }
+    let state = founder.app.state::<AppState>();
+    let source = founder
+        .installed_source(&state, state.ui_session_generation.load(Ordering::SeqCst))
+        .await;
+    let scope = source.negative();
+    let turn = source
+        .member_work()
+        .foreground(scope.clone())
+        .await
+        .unwrap();
+    let (turn, prepared) = source.foreground_founder(&state, turn).await.unwrap();
+    let left = tauri::async_runtime::spawn_blocking(move || {
+        let _turn = turn;
+        prepared.governed_roster(&scope).unwrap()
+    })
+    .await
+    .unwrap();
+    let room = source.channel();
+    let right = member
+        .inspect_joined(move |prepared, selection, channel, caller| {
+            assert_eq!(channel, room);
+            prepared.governed_roster(&selection, &caller).unwrap()
+        })
+        .await;
+    let a = left.members().iter().find(|m| m.you).unwrap();
+    let b = right.members().iter().find(|m| m.you).unwrap();
+    let pair = left.voice_pair(b.device_id(), b.admission).unwrap();
+    assert_eq!(pair, right.voice_pair(a.device_id(), a.admission).unwrap());
+    assert!(left.voice_pair(b.device_id(), a.admission).is_none());
+    assert!(right.voice_pair(b.device_id(), b.admission).is_none());
+    drop((left, right, source));
+    member.close().await;
+    founder.close().await;
+}
