@@ -1049,11 +1049,26 @@ async fn native_server_profiles_save_solo_and_relay_the_latest_after_both_author
             .await,
         solo
     );
-    let member = governing::join_desktop(&founder, &root.path().join("member"), group).await;
-    let reader = governing::join_desktop(&founder, &root.path().join("reader"), group).await;
+    // Both joins and the writer's subsequent catch-up use one recovered
+    // founder. Defer redundant at-tip polls until the reader has its Welcome,
+    // then give the writer a chance to request the missing Add. Inbound
+    // handlers and the real Join, governing and publication paths stay live.
+    let join = async |name: &str| {
+        let invite = founder
+            .member_command("mint_invite_fresh", invite_mint::BUSY, json!({}))
+            .await;
+        let mut desktop = Desktop::unlock(&root.path().join(name), None).await;
+        let start = park_governing_start(&desktop.app);
+        desktop.row = desktop.join_founder(&invite, group).await;
+        (desktop, start)
+    };
+    let (member, writer_start) = join("member").await;
+    let (reader, reader_start) = join("reader").await;
+    writer_start.release.notify_one();
     member
         .await_epoch("profile writer sees the reader", 2)
         .await;
+    reader_start.release.notify_one();
     reader
         .await_epoch("profile reader sees the writer", 2)
         .await;
@@ -1330,6 +1345,21 @@ async fn native_server_profiles_save_solo_and_relay_the_latest_after_both_author
         .unwrap() = None;
     member.close().await;
     let founder = Desktop::reopen(&founder_path, None, &founder_row).await;
+    // A recovered founder rebuilds its view under the same row permit as
+    // incoming profiles. Observe invalidations before connecting instead
+    // of constantly competing with the relay. Keep a missed-event fallback.
+    let changed = Arc::new(Notify::new());
+    let listener = founder.app.listen_any("chat-v2-workspace-document", {
+        let changed = changed.clone();
+        let context = founder.row["context"].clone();
+        move |event| {
+            if serde_json::from_str::<Value>(event.payload())
+                .is_ok_and(|event| event["document"] == "profiles" && event["context"] == context)
+            {
+                changed.notify_one();
+            }
+        }
+    });
     reader.connect_once(&founder.share().await).await;
     timeout(Duration::from_secs(150), async {
         loop {
@@ -1339,11 +1369,15 @@ async fn native_server_profiles_save_solo_and_relay_the_latest_after_both_author
             if relayed == latest {
                 break;
             }
-            SystemClock.sleep(Duration::from_millis(500)).await;
+            tokio::select! {
+                _ = changed.notified() => {}
+                _ = SystemClock.sleep(Duration::from_secs(10)) => {}
+            }
         }
     })
     .await
     .expect("a current holder forwards the writer's last profile after the writer goes offline");
+    founder.app.unlisten(listener);
     reader.close().await;
     founder.close().await;
 }
