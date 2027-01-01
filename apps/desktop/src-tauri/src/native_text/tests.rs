@@ -4149,6 +4149,19 @@ impl ReconnectProbe {
     }
 }
 
+/// Observe the real local FIFO empty without inserting a probe ahead of
+/// work already waiting. The caller bounds the wait and owns the permit.
+async fn idle_fixture_row(
+    work: &server_table::NativeMemberWork,
+) -> tokio::sync::OwnedMutexGuard<()> {
+    loop {
+        if let Some(turn) = work.try_background() {
+            return turn;
+        }
+        SystemClock.sleep(Duration::from_millis(10)).await;
+    }
+}
+
 async fn reconnect_rejoin_fixture(
     window: &tauri::WebviewWindow<MockRuntime>,
     queue: &Queue,
@@ -4205,13 +4218,11 @@ async fn reconnect_rejoin_fixture(
         // turn without reserving a place, then release it before routing
         // one new invocation. New arrivals are unrestricted throughout.
         let released = SystemClock.monotonic_ms();
-        timeout(Duration::from_secs(30), async {
-            while work.try_background().is_none() {
-                SystemClock.sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the live backlog drains");
+        drop(
+            timeout(Duration::from_secs(30), idle_fixture_row(&work))
+                .await
+                .expect("the live backlog drains"),
+        );
         eprintln!(
             "live reconnect backlog drained after {} ms",
             SystemClock.monotonic_ms().saturating_sub(released)
@@ -4229,28 +4240,23 @@ async fn reconnect_rejoin_fixture(
     // Exercise the real reconnect first, under the original startup load.
     // Neither refusal case retries a worker or supplies the successful reply.
     for retire_at in [None, Some(0), Some(1)] {
-        // Linked review replay can continuously refill the FIFO. First
-        // queue our predecessor normally, then hold only *new* arrivals
-        // until Join queues. The two direct replacement cases always run
-        // with unrestricted startup contention.
-        let mut history = Box::pin(work.foreground(scope.clone()));
-        let mut release = None;
-        let history = if scenario.linked_review() && retire_at.is_none() {
-            let first =
-                std::future::poll_fn(|cx| std::task::Poll::Ready(history.as_mut().poll(cx))).await;
-            match first {
-                std::task::Poll::Ready(guard) => guard.unwrap(),
-                std::task::Poll::Pending => {
-                    let (send, wait) = tokio::sync::watch::channel(());
-                    *work.stage_history.lock().unwrap() = Some(wait);
-                    release = Some(send);
-                    let guard = history.await.unwrap();
-                    work.stage_history.lock().unwrap().take();
-                    guard
-                }
-            }
+        // Only the staged linked case holds new history arrivals. Even
+        // an immediately free row can refill during router admission.
+        // Drain older waiters first and keep the actual row permit as
+        // Join's predecessor. The live-backlog case above, direct
+        // replacements and the cancellation cuts stay unrestricted.
+        let release = (scenario.linked_review() && retire_at.is_none()).then(|| {
+            let (send, wait) = tokio::sync::watch::channel(());
+            let mut slot = work.stage_history.lock().unwrap();
+            assert!(slot.replace(wait).is_none());
+            send
+        });
+        let history = if release.is_some() {
+            timeout(Duration::from_secs(30), idle_fixture_row(&work))
+                .await
+                .expect("older linked review turns drain before staging Join")
         } else {
-            history.await.unwrap()
+            work.foreground(scope.clone()).await.unwrap()
         };
         let (queued, admitted) = oneshot::channel();
         let probe = Arc::new(ReconnectProbe {
@@ -4270,6 +4276,11 @@ async fn reconnect_rejoin_fixture(
         }
         let (reply, mut task) =
             unpolled_request(window, queue, "join_server", &input, JOIN_BUSY).await;
+        // Admit the first scheduled Join to the real FIFO. Workers
+        // already parked on the watch stay there until Join queues.
+        if release.is_some() {
+            work.stage_history.lock().unwrap().take().unwrap();
+        }
         tokio::select! {
             result = admitted => result.expect("actual FIFO registration"),
             _ = &mut task => panic!("Join finished without queuing on the installed row"),
@@ -9184,13 +9195,20 @@ async fn retry_first_transfer_over_tcp(
         .unwrap();
     original.validate_first_join_delivery_data(&reply).unwrap();
     assert_eq!(std::fs::read(&head).unwrap(), selected);
-    assert_eq!(
-        timeout(Duration::from_secs(20), send())
-            .await
-            .unwrap()
-            .unwrap(),
-        reply
-    );
+    // A delivered Welcome can precede the end of the founder's local
+    // turn and the resulting publication work. Let those turns drain
+    // before spending the duplicate's transport deadline. This still
+    // sends exactly one replay on the original connection, within the
+    // same overall deadline, and requires the identical covered bytes.
+    let replay = timeout(Duration::from_secs(20), async {
+        let work = joined_work(&state, found["server"].as_u64().unwrap()).await;
+        drop(idle_fixture_row(&work).await);
+        send().await
+    })
+    .await
+    .expect("the founder drains and answers the original first Join replay")
+    .expect("the original TCP connection returns the covered Welcome");
+    assert_eq!(replay, reply);
     let close = register_vault_close(&state).await.unwrap();
     sources::close_server_rows(&state, &SystemClock)
         .await

@@ -2834,11 +2834,27 @@ async fn native_text_offline_bubbles_merge_through_the_only_remaining_tcp_bridge
     );
     // The independent groups could obtain the common parent while the
     // founder lived. Neither holder has selected an action from the other.
-    for (holder, absent) in [(&holder_left, &right), (&holder_right, &left)] {
-        for (id, _) in absent.originals {
-            assert_eq!(holder.selected(id).await.unwrap(), None);
+    // A busy archive gives no evidence of absence. Retry only that case
+    // while both groups are still isolated, before closing either author.
+    timeout(LOCAL_SELECTION, async {
+        for (holder, absent) in [(&holder_left, &right), (&holder_right, &left)] {
+            for (id, _) in absent.originals {
+                loop {
+                    match holder.selected(id).await {
+                        Err(V2MemberSaveRefusal::Busy) => {
+                            SystemClock.sleep(Duration::from_millis(25)).await;
+                        }
+                        result => {
+                            assert_eq!(result, Ok(None), "unexpected original {}", id_hex(id));
+                            break;
+                        }
+                    }
+                }
+            }
         }
-    }
+    })
+    .await
+    .expect("both isolated holders prove absence before the bridge opens");
     author_left.close().await;
     author_right.close().await;
 
