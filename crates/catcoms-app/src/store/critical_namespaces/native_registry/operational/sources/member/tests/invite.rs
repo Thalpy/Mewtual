@@ -7,6 +7,10 @@ use crate::store::critical_namespaces::{
     current_layout::set_after_original_source_hook_for_test, governance_layout::GOVERNANCE_MARKER,
     ARCHIVE_BOOTSTRAP_ROOT,
 };
+use crate::store::persistence::governance_layout::joined::{
+    shared_history::{with_ancestor_fault_for_test, AncestorFault},
+    with_history_mount_fault_for_test, HistoryMountFault,
+};
 use crate::store::persistence::v2_member_transport::with_spent_archive_account_for_test;
 use crate::store::NativeTextInviteRecovery;
 use catcoms_replication::chat::ActionId;
@@ -19,6 +23,16 @@ mod indexed_relay;
 mod review_projection;
 mod warm_review_authority;
 mod warm_review_mutation;
+
+/// What a receiving caller is told about each state of the archive mount.
+/// Busy repeats the frame for two seconds, so a broken mount must not say it.
+const HISTORY_MOUNT_ANSWERS: [(HistoryMountFault, V2MemberSaveRefusal); 2] = [
+    (HistoryMountFault::Held, V2MemberSaveRefusal::Busy),
+    (
+        HistoryMountFault::Poisoned,
+        V2MemberSaveRefusal::Unavailable,
+    ),
+];
 
 struct TestArchiveAdmission;
 
@@ -1817,6 +1831,15 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
             .prepare_founder_member_publication(fresh.clone())
             .unwrap()
             .is_none());
+        if successor.is_none() {
+            for (fault, expected) in HISTORY_MOUNT_ANSWERS {
+                let (refused, reached) = with_history_mount_fault_for_test(fault, 0, || {
+                    inspect().archive_received_member(&ledger, &original, &fresh, &mut rng)
+                });
+                assert!(reached);
+                assert_eq!(refused.err(), Some(expected), "{fault:?}");
+            }
+        }
         assert!(inspect()
             .archive_received_member(&ledger, &original, &fresh, &mut rng)
             .unwrap()
@@ -2054,6 +2077,43 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
             parents: std::slice::from_ref(&parent),
             dependencies: &[],
         };
+        if successor.is_none() {
+            // The parent is a received message. A reader or writer that holds
+            // its archive for a moment asks for a retry. Damage does not.
+            for (fault, expected) in [
+                (AncestorFault::Mount, V2MemberSaveRefusal::Busy),
+                (AncestorFault::Gate, V2MemberSaveRefusal::Busy),
+                (AncestorFault::Account, V2MemberSaveRefusal::Busy),
+                (AncestorFault::Damaged, V2MemberSaveRefusal::Failed),
+            ] {
+                let (refused, reached) = with_ancestor_fault_for_test(fault, || {
+                    inspect().prepare_member_save(&view, reply_request(), &fresh, &mut rng)
+                });
+                assert!(reached, "{fault:?}");
+                assert_eq!(refused, Err(expected), "{fault:?}");
+            }
+            let missing = ActionId::from_bytes([0xb1; 32]);
+            let unknown = catcoms_replication::chat::Body::Create {
+                text: "Reply to a message this device does not have".into(),
+                reply_to: Some(missing),
+            };
+            assert_eq!(
+                inspect().prepare_member_save(
+                    &view,
+                    V2MemberSignRequest {
+                        token: [0xb1; 32],
+                        channel,
+                        body: &unknown,
+                        parents: std::slice::from_ref(&missing),
+                        dependencies: &[],
+                    },
+                    &fresh,
+                    &mut rng,
+                ),
+                Err(V2MemberSaveRefusal::Signing),
+                "a missing parent is not worth another try"
+            );
+        }
         assert_eq!(
             inspect()
                 .prepare_member_save(&view, reply_request(), &fresh, &mut rng)
@@ -2072,12 +2132,15 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
         )
         .unwrap();
         assert_eq!(job.run(), MemberSaveJobReport::SavedLocal);
-        let Some((reply_id, _)) = inspect()
+        let Some((reply_id, reply_ordinal)) = inspect()
             .lookup_saved_member(&view, &reply_request(), &fresh, &mut rng)
             .unwrap()
         else {
             panic!("the original joined reply must be saved");
         };
+        if successor.is_none() {
+            assert_eq!(reply_ordinal, 0, "the refused tries saved nothing");
+        }
         drop(original);
         let mut founder_receiver = founder_capture()
             .prepare_founder_member_ingress(channel, fresh.clone())
@@ -2117,6 +2180,38 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
             else {
                 panic!("expected the original joined reply at the founder");
             };
+            // The first mount check opens the projection and the second reads
+            // the saved parent. Each must tell a held mount from a broken one.
+            // The steps below then receive this same frame.
+            if successor.is_none() {
+                for earlier in [0, 1] {
+                    for (fault, expected) in HISTORY_MOUNT_ANSWERS {
+                        let (refused, reached) =
+                            with_history_mount_fault_for_test(fault, earlier, || {
+                                founder_capture().receive_founder_member(
+                                    &founder_receiver,
+                                    &frame,
+                                    &TestArchiveAdmission,
+                                )
+                            });
+                        assert!(reached, "{fault:?} after {earlier} checks");
+                        assert_eq!(
+                            refused.err(),
+                            Some(expected),
+                            "{fault:?} after {earlier} checks"
+                        );
+                    }
+                }
+                for (fault, expected) in HISTORY_MOUNT_ANSWERS {
+                    let (refused, reached) = with_history_mount_fault_for_test(fault, 0, || {
+                        founder_capture().archived_founder_message_projection(
+                            channel, parent, &fresh,
+                        )
+                    });
+                    assert!(reached);
+                    assert_eq!(refused.err(), Some(expected), "{fault:?}");
+                }
+            }
             // A short archive account passes in a moment. The answer must say
             // so, and the same frame must then reach the archive write again.
             let (busy, reached) = with_spent_archive_account_for_test(|| {
@@ -7034,6 +7129,24 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                 parents: &[],
                 dependencies: &[],
             };
+            if successor.is_none() {
+                // The lookup selects its founder twice before it reads the
+                // outbox, twice around that read and twice after it. A registry
+                // that is held at any of them asks for a retry.
+                use crate::store::critical_namespaces::native_registry::operational::upgrade_source::owning::SourceWork;
+                for earlier in 0..6 {
+                    let (refused, reached) =
+                        SourceWork::with_held_founder_registry_for_test(earlier, || {
+                            original.lookup_saved_member(&retry, &fresh, &mut founder_rng)
+                        });
+                    assert!(reached, "selection {earlier}");
+                    assert_eq!(
+                        refused,
+                        Err(V2MemberSaveRefusal::Busy),
+                        "selection {earlier}"
+                    );
+                }
+            }
             assert_eq!(
                 original
                     .lookup_saved_member(&retry, &fresh, &mut founder_rng)

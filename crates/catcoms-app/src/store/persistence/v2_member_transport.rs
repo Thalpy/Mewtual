@@ -351,9 +351,10 @@ pub(in crate::store) fn project_founder_member(
     mut require_current: impl FnMut() -> Result<(), Refusal>,
 ) -> Result<V2OrdinaryReceiveStatus, Refusal> {
     require_current()?;
+    // Only a held mount is worth another try. A poisoned one stays refused.
     let mounted = store
         .has_mounted_shared_history()
-        .map_err(|_| Refusal::Busy)?;
+        .map_err(|error| Refusal::from_store(&error, Refusal::Unavailable))?;
     let action = original.action_data();
     let target = action
         .spec()
@@ -759,7 +760,7 @@ fn replay_local_member_original(
     // An archive error cannot establish a miss or recover a pending writer.
     if store
         .has_mounted_shared_history()
-        .map_err(|_| Refusal::Busy)?
+        .map_err(|error| Refusal::from_store(&error, Refusal::Unavailable))?
     {
         let archived = store
             .read_selected_shared_history_ancestor(scope, id)

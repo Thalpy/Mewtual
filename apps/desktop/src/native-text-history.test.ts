@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { decodeNativeOriginalPage, decodeNativeOwnMessage, decodeNativeReceived, decodeNativeReceivedNotice, readNativeAudit, readNativeHeldPosts, readNativeOriginals, readNativeOwnMessage, readNativeReviewedArchive, updateNativeReceived } from "./native-text-history.ts";
+import { decodeNativeOriginalPage, decodeNativeOwnMessage, decodeNativeReceived, decodeNativeReceivedNotice, readNativeAudit, readNativeHeldPosts, readNativeOriginals, readNativeOwnMessage, readNativeReviewedArchive, removeNativeReceived } from "./native-text-history.ts";
 import { checkNativeRemovedPosts, decodeNativeReviewRemovals, nativeLeaveHistoryDisclosure, openNativeDepartedArchive, readNativeDepartedArchive } from "./native-text-history.ts";
 import { readNativeCreateExtension, mergeNativeOriginalWindow, nativeInboxEntries, type NativeOriginal, type NativeOriginalPage, type NativeReceived } from "./native-text-history.ts";
 import { keepNewestReceived, mergeNativeArchive, NATIVE_CLOCK_GRACE_MS, NATIVE_RECEIVED_LIMIT, NativeTimelineOrder, type NativeReceivedClaims } from "./native-text-history.ts";
@@ -224,10 +224,12 @@ test("a live received projection binds its action and remains within the native 
     text: "received",
     certainty: "provisional" as const,
   }));
-  const inserted = updateNativeReceived(current, item.action, decodeNativeReceived(reply, item.action));
+  const inserted = keepNewestReceived([...current, decodeNativeReceived(reply, item.action)!]);
   assert.equal(inserted.length, 64);
   assert.deepEqual(inserted.at(-1), first);
-  assert.equal(updateNativeReceived(inserted, item.action, null).some(row => row.action === item.action), false);
+  const removed = removeNativeReceived(inserted, item.action);
+  assert.deepEqual(removed, inserted.slice(0, -1));
+  assert.equal(removeNativeReceived(removed, item.action), removed, "nothing to remove changes nothing on screen");
 });
 
 test("a full received window evicts by presentation time, not by arrival or ActionId order", () => {
@@ -235,12 +237,12 @@ test("a full received window evicts by presentation time, not by arrival or Acti
     ...(ms !== undefined && { presentation: { signer: item.signer, presented_ms: String(ms), reply_to: null } }) });
   const newest = at(0, 9_000);
   const full = [newest, ...Array.from({ length: 63 }, (_, n) => at(n + 1, 100 + n))];
-  const kept = updateNativeReceived(full, at(99, 500).action, at(99, 500));
+  const kept = keepNewestReceived([...full, at(99, 500)]);
   assert.equal(kept.length, 64);
   assert.ok(kept.includes(newest));
   assert.ok(!kept.some(row => row.presentation?.presented_ms === "100"));
   // Without a signed time a row cannot claim to be recent.
-  assert.ok(!updateNativeReceived(full, at(98).action, at(98)).some(row => !row.presentation));
+  assert.ok(!keepNewestReceived([...full, at(98)]).some(row => !row.presentation));
 });
 
 const NOW = 1_800_000_000_000;
@@ -283,6 +285,19 @@ test("an author with a slow clock keeps their newest messages, and so does every
   assert.ok(late.includes(busy[0]) && late.includes(slow[0]));
 });
 
+test("a reader whose clock is a day behind still keeps the newest messages, and rows that are not ahead come first", () => {
+  const behind = NOW - 86_400_000;
+  // Every row looks dated ahead here. ActionIds say nothing about the times.
+  const recent = posts(0, honest, range(200, n => NOW - (n * 7919) % 200));
+  const times = (rows: NativeReceived[]) => rows.map(row => Number(row.presentation!.presented_ms)).sort((a, b) => b - a);
+  assert.deepEqual(times(keepNewestReceived(recent, 64, behind)), range(64, n => NOW - n));
+  // The rows that this clock can believe rank above the unshared rest of the others.
+  const older = posts(1_000, other, range(40, n => behind - n));
+  const kept = keepNewestReceived([...recent, ...older], 64, behind);
+  assert.deepEqual(by(kept, other), older);
+  assert.deepEqual(times(by(kept, honest)), range(24, n => NOW - n));
+});
+
 test("a flood of honest times cannot take the other authors' share, and ties are settled the same way every time", () => {
   const flood = posts(0, other, range(500, () => NOW));
   const quiet = posts(1_000, honest, range(30, n => NOW - 60_000 - n));
@@ -315,7 +330,7 @@ test("merging one body at a time ends at the window that all of the signed times
 
 test("a body that changes nothing on screen leaves the same archive object behind", () => {
   const start = { items: [] as NativeReceived[], reviewed: [] as NativeReceived[], known: new Map() as NativeReceivedClaims,
-    wanted: [] as string[], truncated: false };
+    wanted: [] as string[], truncated: false, fill: false };
   const recent = posts(100, honest, range(64, n => NOW - n));
   const full = mergeNativeArchive(start, recent, [], NOW);
   const [first, second] = posts(0, honest, [5, 6]);
@@ -326,6 +341,8 @@ test("a body that changes nothing on screen leaves the same archive object behin
   const less = mergeNativeArchive(offered, [], [recent[0].action], NOW);
   assert.equal(less.items.length, 63);
   assert.deepEqual(less.wanted, [second.action], "a deletion names the next row and does not invent its text");
+  assert.deepEqual([offered.fill, less.fill], [false, true], "a named row is always asked for");
+  assert.equal(mergeNativeArchive(less, [], [second.action, first.action], NOW).fill, false, "with nothing left to name, the reads end");
   // Memory follows the native record limit.
   const huge = mergeNativeArchive(start, posts(10_000, honest, range(NATIVE_RECEIVED_LIMIT + 10, n => NOW - n)), [], NOW);
   assert.equal(huge.known.size, NATIVE_RECEIVED_LIMIT);

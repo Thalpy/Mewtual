@@ -69,9 +69,10 @@ const SEND_CREDITS: usize = 8;
 const CONTENTION_WINDOW_MS: u64 = 2_000;
 /// The pause between two tries doubles between these. A lock is usually free
 /// within the first one, but another send's parked message can take the whole
-/// window, and every try prepares this message again.
-const CONTENTION_PAUSE: Duration = Duration::from_millis(25);
-const CONTENTION_PAUSE_LONGEST: Duration = Duration::from_millis(250);
+/// window, and every try prepares this message again. Receiving waits out the
+/// same locks with the same pauses.
+pub(super) const CONTENTION_PAUSE: Duration = Duration::from_millis(25);
+pub(super) const CONTENTION_PAUSE_LONGEST: Duration = Duration::from_millis(250);
 
 struct Payment {
     _permit: OwnedSemaphorePermit,
@@ -332,7 +333,7 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
                     Ok(reply) => {
                         resolver.resolve(InvokeResponseBody::Json(reply.body));
                         original_row
-                            .filter(|_| reply.saved_local)
+                            .filter(|_| reply.wake_publisher)
                             .map(|row| row.data().member_work.clone())
                     }
                     Err(error) => {
@@ -815,7 +816,9 @@ fn admit(
 }
 struct Reply {
     body: String,
-    saved_local: bool,
+    /// The message was saved by an earlier command, so nobody has told the
+    /// publisher about it in this one. A save made here wakes it at once.
+    wake_publisher: bool,
 }
 
 async fn execute(state: &AppState, invocation: &Invocation) -> Result<Reply, String> {
@@ -849,6 +852,7 @@ async fn execute(state: &AppState, invocation: &Invocation) -> Result<Reply, Str
         },
     )
     .await?;
+    let wake_publisher = admitted.is_none();
     if let Some((job, turn)) = admitted {
         let token = invocation.intent.token;
         #[cfg(test)]
@@ -872,9 +876,13 @@ async fn execute(state: &AppState, invocation: &Invocation) -> Result<Reply, Str
         if report == MemberSaveJobReport::Uncertain {
             return Ok(Reply {
                 body: serde_json::json!({"backend":"text-v2","disposition":"uncertain","retry_token":hex::encode(token)}).to_string(),
-                saved_local: false,
+                wake_publisher,
             });
         }
+        // The message is in the outbox now, whatever becomes of its receipt
+        // below. Without this wake it could wait for the publisher's own timer.
+        // The publisher still queues for the row behind this send.
+        invocation.member_work.publication_wake.notify_one();
         // Read the exact saved receipt. The first try still has the turn that
         // saved it. A later try has given that turn up and queues for its own.
         let mut kept = Some(turn);
@@ -900,7 +908,7 @@ async fn execute(state: &AppState, invocation: &Invocation) -> Result<Reply, Str
         V2MemberSaveOutcome::Saved{action,ordinal}=>Ok(Reply {
             body: serde_json::json!({"backend":"text-v2","disposition":"saved-local",
                 "message_id":hex::encode(action.as_bytes()),"ordinal":ordinal.to_string(),"retry_token":hex::encode(invocation.intent.token)}).to_string(),
-            saved_local: true,
+            wake_publisher,
         }),
         V2MemberSaveOutcome::Ready=>Err("The message outcome is still being checked. Retry with the same message token.".into()),
     }

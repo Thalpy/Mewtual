@@ -4,7 +4,7 @@ import { mount,unmount,flushSync,tick } from "svelte";
 import { fromStore, writable } from "svelte/store";
 import DOMPurify from "dompurify";
 import NativeSavedChat from "./NativeSavedChat.svelte";
-import type { NativeOriginal, NativeOwnMessage, NativeReceived } from "./native-text-history.ts";
+import { NativeTimelineOrder, type NativeArchiveGaps, type NativeOriginal, type NativeOwnMessage, type NativeReceived } from "./native-text-history.ts";
 const w=window as Window & typeof globalThis;
 Object.assign(globalThis,{HTMLMediaElement:w.HTMLMediaElement,HTMLInputElement:w.HTMLInputElement,HTMLTextAreaElement:w.HTMLTextAreaElement,Event:w.Event});
 test("native local history renders absence only after a complete successful empty read",async()=>{
@@ -573,7 +573,7 @@ test("a press during a scan reads the next page of own history between two scan 
 
 test("messages dated years ahead do not cover the newest one, and say that their clock is wrong", async () => {
   const target = document.createElement("div");
-  const now = Date.now(), ahead = Date.UTC(2099, 0, 1);
+  const now = Date.now(), ahead = Date.UTC(2099, 5, 15);
   const row = (n: number, signer: string, ms: number, text: string): NativeReceived => ({ action: n.toString(16).padStart(64, "0"),
     text, certainty: "proven", presentation: { signer: signer.repeat(32), presented_ms: String(ms), reply_to: null } });
   const dated = Array.from({ length: 12 }, (_, n) => row(n + 1, "a1", ahead + n, `ahead ${n}`));
@@ -597,8 +597,9 @@ test("messages dated years ahead do not cover the newest one, and say that their
       const marks = [...node.querySelectorAll(".clock-mark")];
       assert.equal(marks.length, text === "current" ? 0 : 1, `${text}`);
       for (const mark of marks) {
-        assert.equal(mark.getAttribute("title"), "This sender's clock looks wrong");
-        assert.equal(mark.getAttribute("aria-label"), "This sender's clock looks wrong");
+        // The row itself shows only a time of day, so the mark has to name the date.
+        assert.match(mark.getAttribute("title") ?? "", /^This sender's clock looks wrong\. It says .*2099/);
+        assert.equal(mark.getAttribute("aria-label"), mark.getAttribute("title"));
         assert.equal(mark.getAttribute("role"), "img");
       }
     }
@@ -610,6 +611,108 @@ test("messages dated years ahead do not cover the newest one, and say that their
     show(archive([current, dated[7]], true), [next]);
     show(archive([current, ...dated]), [next]);
     assert.deepEqual(texts(), [...opened, "next"], "a rescan moves nothing");
+  } finally { await unmount(app); }
+});
+
+const post = (n: number, presented_ms: string, text: string): NativeReceived => ({ action: n.toString(16).padStart(64, "0"),
+  text, certainty: "proven", presentation: { signer: "a1".repeat(32), presented_ms, reply_to: null } });
+
+test("a time that no calendar can show falls back to the plain clock mark", async () => {
+  const target = document.createElement("div");
+  const app = mount(NativeSavedChat, { target, props: {
+    rows: [], received: [post(1, "18446744073709551615", "wild")],
+    loaded: true, loading: false, failure: null, more: false, text: "", busy: false,
+    change() {}, send() {}, refresh() {}, loadMore() {},
+  } });
+  try {
+    flushSync();
+    const mark = target.querySelector(".clock-mark")!;
+    assert.equal(mark.getAttribute("title"), "This sender's clock looks wrong");
+    assert.equal(mark.getAttribute("aria-label"), "This sender's clock looks wrong");
+  } finally { await unmount(app); }
+});
+
+test("leaving the chat and coming back keeps a message that is dated ahead in its place", async () => {
+  const now = Date.now(), order = new NativeTimelineOrder();
+  const ahead = post(1, String(now + 365 * 86_400_000), "ahead");
+  const [before, next, last] = ["before", "next", "last"].map((text, n) => post(n + 2, String(now - 60_000 + n * 10_000), text));
+  const visit = async (items: NativeReceived[], wanted: string[]) => {
+    const target = document.createElement("div");
+    const app = mount(NativeSavedChat, { target, props: {
+      rows: [], archive: { items, note: null, loading: false, more: false, after: "1", wanted }, order,
+      loaded: true, loading: false, failure: null, more: false, text: "", busy: false,
+      change() {}, send() {}, refresh() {}, loadMore() {},
+    } });
+    try {
+      flushSync();
+      return [...target.querySelectorAll("li[id] .text")].map(node => node.textContent);
+    } finally { await unmount(app); }
+  };
+  assert.deepEqual(await visit([ahead, before], []), ["ahead", "before"]);
+  assert.deepEqual(await visit([ahead, before, next], []), ["ahead", "before", "next"]);
+  // A deletion just named a row that still has to be read. That fixes no new
+  // places, and it must not move the ones that are fixed.
+  assert.deepEqual(await visit([ahead, before, next, last], ["0f".repeat(32)]), ["ahead", "before", "next", "last"]);
+});
+
+test("messages that the scan gave up on are announced, with a button to try again, and not before", async () => {
+  const target = document.createElement("div");
+  const gaps = writable<NativeArchiveGaps>({ stalls: 0, skipped: [], missing: false });
+  const state = fromStore(gaps);
+  const scans: boolean[] = [];
+  const app = mount(NativeSavedChat, { target, props: {
+    rows: [], get archive() { return { items: [post(1, "1", "readable")], note: null, loading: false, more: false, gaps: state.current }; },
+    readArchive: append => scans.push(append),
+    loaded: true, loading: false, failure: null, more: false, text: "", busy: false,
+    change() {}, send() {}, refresh() {}, loadMore() {},
+  } });
+  const note = () => [...target.querySelectorAll('[role="status"]')].map(node => node.textContent)
+    .filter(text => text === "Some received messages could not be loaded.").length;
+  const button = () => [...target.querySelectorAll("button")].find(node => node.textContent === "Refresh received messages");
+  try {
+    flushSync();
+    assert.deepEqual([note(), button()], [0, undefined], "a complete scan says nothing");
+    const again = [{ action: "0e".repeat(32), tries: 1 }];
+    for (const missing of [false, true]) {
+      gaps.set({ stalls: 0, skipped: again, missing }); flushSync();
+      assert.deepEqual([note(), button()], [0, undefined], "one of them is still tried again");
+    }
+    gaps.set({ stalls: 0, skipped: [], missing: true }); flushSync();
+    assert.equal(note(), 1);
+    assert.equal(target.querySelector("aside"), null, "the reader needs no diagnostics for this");
+    button()!.click();
+    assert.deepEqual(scans, [false], "the button asks for a new scan");
+  } finally { await unmount(app); }
+});
+
+test("a message with a queued change cannot be edited or deleted until that change has landed", async () => {
+  const target = document.createElement("div");
+  const action = "19".repeat(32), other = "1a".repeat(32);
+  const item = (revision: string, text: string) => ({ scanning: false, item: { revision, text, status: "submitted" as const } });
+  const view = writable({ changing: [action], own: { [action]: item(action, "Before"), [other]: item(other, "Another") } });
+  const state = fromStore(view);
+  const app = mount(NativeSavedChat, { target, props: {
+    rows: [ownRow(action), ownRow(other)], get own() { return state.current.own; }, get changing() { return state.current.changing; },
+    mutate: () => true, loaded: true, loading: false, failure: null, more: false, text: "", busy: false,
+    change() {}, send() {}, refresh() {}, loadMore() {},
+  } });
+  const controls = (id: string) => ["Edit", "Delete"].map(label =>
+    target.querySelector<HTMLButtonElement>(`#native-message-${id} [aria-label="${label}"]`)!);
+  try {
+    flushSync();
+    for (const control of controls(action)) {
+      assert.equal(control.disabled, true);
+      assert.equal(control.title, "Wait for the last change to be saved");
+      control.click(); flushSync();
+      assert.equal(target.querySelector(".msg-edit"), null, "no text can be typed that the first edit would throw away");
+    }
+    assert.ok(controls(other).every(control => !control.disabled), "other messages are not affected");
+    // The first edit has landed. A leftover request for the old revision is refused
+    // for good, so it must not keep the reader from changing the message again.
+    view.set({ changing: [action], own: { [action]: item("1b".repeat(32), "First edit"), [other]: item(other, "Another") } }); flushSync();
+    assert.ok(controls(action).every(control => !control.disabled));
+    controls(action)[0].click(); flushSync();
+    assert.equal(target.querySelector<HTMLTextAreaElement>(".msg-edit textarea")?.value, "First edit");
   } finally { await unmount(app); }
 });
 

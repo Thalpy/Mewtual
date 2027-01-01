@@ -291,6 +291,13 @@ direct connectivity restricted. Exercise full archives and cold recovery at
 There is no always-online mailbox. Peers still need overlapping connectivity
 with an eligible holder.
 
+Two limits of the chat window are known and left for later:
+
+- The place on screen can move when only received history grows after "Earlier
+  messages".
+- The first opening of a long chat reads every archived message in the
+  background to learn its time.
+
 ## V2 server profiles
 
 The bottom-left avatar opens the per-server profile editor. Save keeps the full

@@ -6,7 +6,7 @@
   import { MAX_NATIVE_TEXT_INTENTS, nativeTextTooLong } from "./native-text-intents.ts";
   import { deliveryClass, deliveryGlyph } from "./delivery.ts";
   import { currentOtherAdmissions, NATIVE_ORIGINAL_PAGE_SIZE, NATIVE_RECEIVED_LIMIT, NativeTimelineOrder, signedReplyCounts } from "./native-text-history.ts";
-  import type { NativeOriginal, NativeOwnMessage, NativeReceived } from "./native-text-history";
+  import type { NativeArchiveGaps, NativeOriginal, NativeOwnMessage, NativeReceived } from "./native-text-history";
 
   // Outgoing status describes the selected revision's local outbox entry.
   // The blue double tick belongs to authenticated full-roster delivery evidence.
@@ -19,8 +19,14 @@
     provisional: { g: "?", cls: "d-part", tip: "Received on this device. Verification is provisional." },
     proven: { g: "✓", cls: "d-ok", tip: "Received and verified on this device." },
   } as const;
-  const clockNote = "This sender's clock looks wrong";
-  let { controls, journalFull = false, onEmojiReply, openReference, rows, roster, profileFor, face, displayAuthor, frameFor, layers, openAuthor, own = {}, readOwn, mutate, received = [], archive = null, readArchive, loading, loaded, failure, more, text, busy, composerBusy, send, refresh, loadMore, change, replyTo = null, reply, debug = false, ownCursor, author = "You", mentionName = "", openLink, openFile, channel = "general", formatTime = () => "", earlier = false, ownStart, ownEnd, readEarlier, retryFailed, diagnostic = "", pending = [], inboxJump = null, saveFailed = false, saveIssues = {}, documentVisible = true }: {
+  /** The row itself shows only hours and minutes, which would hide a wrong date. */
+  function clockNote(stamp: string | undefined) {
+    const note = "This sender's clock looks wrong", ms = Number(stamp);
+    // The wire allows times that no calendar can show.
+    if (!(ms <= 8640000000000000)) return note;
+    return `${note}. It says ${new Date(ms).toLocaleString(undefined, { dateStyle: "full", timeStyle: "short" })}.`;
+  }
+  let { controls, journalFull = false, onEmojiReply, openReference, rows, roster, profileFor, face, displayAuthor, frameFor, layers, openAuthor, own = {}, readOwn, mutate, received = [], archive = null, readArchive, loading, loaded, failure, more, text, busy, composerBusy, send, refresh, loadMore, change, replyTo = null, reply, debug = false, ownCursor, author = "You", mentionName = "", openLink, openFile, channel = "general", formatTime = () => "", earlier = false, ownStart, ownEnd, readEarlier, retryFailed, diagnostic = "", pending = [], inboxJump = null, saveFailed = false, saveIssues = {}, documentVisible = true, changing = [], order = new NativeTimelineOrder() }: {
     controls?: Snippet;
     journalFull?: boolean;
     onEmojiReply?: (action: string, emoji: string) => void;
@@ -39,6 +45,10 @@
     earlier?: boolean; ownStart?: string; ownEnd?: string; readEarlier?: (background?: boolean) => void; retryFailed?: () => void;
     documentVisible?: boolean;
     diagnostic?: string; pending?: string[];
+    /** Revisions that a queued edit or deletion is about to replace. */
+    changing?: string[];
+    /** The places of rows dated ahead. App keeps them while this pane is unmounted. */
+    order?: NativeTimelineOrder;
     saveIssues?: Record<string, import("./native-text-driver").NativeSaveIssue>;
     inboxJump?: string | null;
     composerBusy?: boolean;
@@ -52,7 +62,9 @@
       /** Set once the reader has widened the window. */
       limit?: number;
       /** Rows still waiting for a body. The first one shows the scan's progress after the index ends. */
-      wanted?: string[] } | null;
+      wanted?: string[];
+      /** What the scan could not read, and whether it stopped trying for any of it. */
+      gaps?: NativeArchiveGaps } | null;
     readArchive?: (append: boolean) => void;
     send: () => void; refresh: () => void; loadMore: () => void; change: (value: string) => void;
     replyTo?: string | null; reply?: (action: string | null) => void;
@@ -161,9 +173,6 @@
   // permissions and reply targets. Historical replies with no clock sort last.
   // Sort only when the underlying window changes. Resolving one visible
   // revision can hide a row, but cannot change any Create's position.
-  // This pane lives as long as its conversation is open, so the places of rows
-  // with an impossible time live here too.
-  const order = new NativeTimelineOrder();
   const settled = $derived(!archive || (!archive.loading && !archive.more && !archive.wanted?.length));
   const liveActions = $derived(new Set(received.map(item => item.action)));
   const ordered = $derived(order.arrange([
@@ -194,6 +203,10 @@
   // the button when the scan stops trying, so the reader can ask again.
   const loadingOlder = $derived(!!archive?.more && (earlier || !!archive.limit)
     && (archive.loading || (archiveBudget > 0 && (attempts.get(archiveKey) ?? 0) < 3)));
+  // The scan gave up on a message that is in the archive. While any of them still
+  // has a turn left, nothing is said. A deleted or hidden message is read without
+  // an error, so it is never counted here.
+  const unreadable = $derived(!!archive?.gaps?.missing && !archive.gaps.skipped.length);
   // Retain the previous 16 × 128 ordinal search reach for sparse own history.
   // Each smaller visit releases the native lane before scheduling another.
   const sparseSearchLimit = Number(2048n / NATIVE_ORIGINAL_PAGE_SIZE);
@@ -637,7 +650,7 @@
           {#if frame?.bubble && layers}{@render layers(profile)}{/if}
           <span class="author"><strong title={signer}>{#if displayAuthor}{@render displayAuthor(profile,name)}{:else}{name}{/if}</strong>
             {#if stamp && Number(stamp) <= 8640000000000000}<span class="time">{formatTime(Number(stamp))}</span>{/if}
-            {#if row.misdated}<span class="clock-mark" role="img" aria-label={clockNote} title={clockNote}>◷</span>{/if}
+            {#if row.misdated}{@const note = clockNote(stamp)}<span class="clock-mark" role="img" aria-label={note} title={note}>◷</span>{/if}
             {#if mark}<span class={"dtick " + mark.cls} role="img" aria-label={mark.tip} title={mark.tip}>{mark.g}</span>{/if}
           </span>
           {#if quote !== null}<span class="reply-quote">↰ {quote ? nativeMessagePreview(quote, 80) : "Empty message"}</span>{/if}
@@ -660,8 +673,11 @@
                 aria-pressed={pins.includes(row.action)} disabled={!pins.includes(row.action) && pins.length >= 64}
                 onclick={() => pins = pins.includes(row.action) ? pins.filter(id => id !== row.action) : [...pins, row.action]}>⚑</button>
               {#if mutate && view}
-                <button class="msg-action" title="Edit" aria-label="Edit" onclick={() => begin(row.action, view.revision, view.text)} disabled={busy}>✎</button>
-                <button class="msg-action" title="Delete" aria-label="Delete" onclick={() => begin(row.action, view.revision, null)} disabled={busy}>×</button>
+                <!-- A second change would name the revision that the queued one is
+                     about to replace, and its typed text would be lost. -->
+                {@const queued = changing.includes(view.revision)}
+                <button class="msg-action" title={queued ? "Wait for the last change to be saved" : "Edit"} aria-label="Edit" onclick={() => begin(row.action, view.revision, view.text)} disabled={busy || queued}>✎</button>
+                <button class="msg-action" title={queued ? "Wait for the last change to be saved" : "Delete"} aria-label="Delete" onclick={() => begin(row.action, view.revision, null)} disabled={busy || queued}>×</button>
               {/if}
             </div>
           {:else if readOwn}<small>Loading message…</small>{/if}
@@ -691,7 +707,10 @@
   {#if archive?.atCapacity}<small role="status">Received history is full on this device. New messages and edits may be missing.</small>
   {:else if archive?.unsettled}
     <small role="status">Received changes are waiting to be saved. Some messages may be missing.</small>
-    {#if readArchive}<button class="ghost small" disabled={busy || archive.loading} onclick={() => { resume(); readArchive?.(false); }}>Refresh received messages</button>{/if}
+  {/if}
+  {#if unreadable}<small class="muted" role="status">Some received messages could not be loaded.</small>{/if}
+  {#if (unreadable || (archive?.unsettled && !archive.atCapacity)) && readArchive}
+    <button class="ghost small" disabled={busy || archive?.loading} onclick={() => { resume(); readArchive?.(false); }}>Refresh received messages</button>
   {/if}
   {#if saveFailed}<small class="muted" role="status">Couldn’t update the message queue on this device. Retrying automatically.</small>
   {:else if issues.includes("capacity")}<small role="status">The local outbox has reached a storage or queue limit. Your changes are queued for retry.</small>

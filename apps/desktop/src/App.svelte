@@ -229,7 +229,7 @@
     mergeNativeArchive, mergeNativeOriginalWindow, NATIVE_ARCHIVE_REREADS, NATIVE_ORIGINAL_PAGE_SIZE, NATIVE_RECEIVED_LIMIT,
     NATIVE_RECEIVED_WINDOW, nativeArchiveGaps, nativeInboxEntries, nativeLeaveHistoryDisclosure, openNativeDepartedArchive,
     readNativeArchivedActions, readNativeCreateExtension, readNativeOriginals, readNativeOwnMessage, readNativeReceivedArchive,
-    readNativeReceivedIndex, readNativeReviewedArchive, updateNativeReceived,
+    readNativeReceivedIndex, readNativeReviewedArchive, NativeTimelineOrder, removeNativeReceived,
     type NativeArchiveGaps, type NativeDepartedArchive, type NativeHeldPost, type NativeHistoryTarget, type NativeOriginal,
     type NativeOwnMessage, type NativeReceived, type NativeReceivedClaims, type NativeReviewRemoval,
   } from "./native-text-history.ts";
@@ -464,6 +464,9 @@
     // native, and `fill` keeps the scan going until they have one.
     known: NativeReceivedClaims; wanted: string[]; fill: boolean;
   } | null>(null);
+  // The fixed places of rows dated ahead, for the one conversation that is open.
+  // The Inbox, files and wiki unmount the chat pane, so they are kept here.
+  let nativeOrder: { scope: string; order: NativeTimelineOrder } | null = null;
   let nativeArchiveRevision = 0;
   let nativeArchiveFirstPage = $state(false);
   let nativeArchiveReading = $state(false);
@@ -7808,6 +7811,14 @@
       createSaved: (intent, action) => {
         if (current()) nativeChatPane?.finishEcho(intent.token, action);
       },
+      // The text on screen is out of date from here on. It goes before the journal
+      // cleanup and before the next queued change, which can each take seconds.
+      // Without a selection left, a notice has nothing to put back. A row that is
+      // already known to be deleted has no text and stays hidden.
+      mutationSaved: intent => {
+        if (current() && nativeOwnMessages[intent.messageId]?.item)
+          invalidateNativeOwnMessages({ server: intent.server, channel: intent.channel, context: intent.expectedContext }, [intent.messageId]);
+      },
       createSealFailed: intent => { nativeUnsealedCreates[intent.token] = true; },
       saveIssue: (token, issue) => {
         if (!current()) return;
@@ -8169,6 +8180,15 @@
     }
   }
 
+  /** The revisions that an edit or deletion queued on this device will replace.
+   * Native refuses a change for good once its message has moved on to another
+   * revision. Naming revisions, not messages, keeps such a leftover request from
+   * blocking every later edit or deletion of its message. */
+  function nativeChangingRevisions(context: string | undefined): string[] {
+    return Object.values(nativeTextIntents).flatMap(intent =>
+      (intent.kind === "edit" || intent.kind === "delete") && intent.expectedContext === context ? [intent.expectedRevision] : []);
+  }
+
   function nativeChangeRetained(context: string, action: string, revision: string, text: string | null) {
     return Object.values(nativeTextIntents).some(intent => (intent.kind === "edit" || intent.kind === "delete")
       && (intent.kind === "edit" ? intent.text : null) === text
@@ -8262,11 +8282,10 @@
       // A finished selection therefore stays while it is read again: text stays
       // readable, and a deleted row stays hidden. Only this device can change
       // the text. While such a change is still queued, the old text may already
-      // be out of date, so that text goes at once.
+      // be out of date, so that text goes at once. A saved change has already
+      // taken its row's selection away, so there is nothing left to put back.
       // The notice itself never says that anyone received the message.
-      const changing = Object.values(nativeTextIntents).some(intent => (intent.kind === "edit" || intent.kind === "delete")
-        && intent.expectedContext === context && intent.messageId === action);
-      if (shown && !shown.scanning && (!shown.item || !changing))
+      if (shown && !shown.scanning && (!shown.item || !nativeChangingRevisions(context).includes(shown.item.revision)))
         nativeOwnMessages = { ...nativeOwnMessages, [action]: { ...shown, refreshPending: true } };
       nativeOwnReceiptReads.set(action, current);
     }
@@ -8289,7 +8308,7 @@
       nativeArchive = mergeNativeArchive(nativeArchive, [], [action]);
     }
     if (nativeReceivedScope?.server === server && nativeReceivedScope.channel === channel && nativeReceivedScope.context === context) {
-      nativeReceived = updateNativeReceived(nativeReceived, action, null);
+      nativeReceived = removeNativeReceived(nativeReceived, action);
     }
     // An own row is reselected above. A received read could only find a copy that
     // this view does not hold.
@@ -8444,9 +8463,22 @@
     nativeCapacityTimer = undefined;
     unsettledActions.clear();
     nativeArchive = null;
+    nativeOrder = null;
     nativeCapacityPending = null;
     nativeArchiveReadChanges = null;
     nativeArchiveFirstPage = false;
+  }
+
+  /** The timeline order of one conversation. A single order is kept, and never
+   * for another conversation, also if a switch had no archive to reset. */
+  function nativeTimelineOrder(server: number | null, channel: string, context: string | undefined) {
+    // Choosing the open group again resets the archive under a pane that stays
+    // mounted. Without this it would keep the old order until something unrelated
+    // ran this again, and rows would change places in front of the reader.
+    void nativeArchive;
+    const scope = `${server}:${channel}:${context}`;
+    if (nativeOrder?.scope !== scope) nativeOrder = { scope, order: new NativeTimelineOrder() };
+    return nativeOrder.order;
   }
 
   function requestNativeArchive() {
@@ -8480,14 +8512,13 @@
   function extendNativeArchive() {
     const page = nativeArchive;
     if (!page?.truncated || page.loading || page.more || page.fill || nativeArchiveFirstPage) return;
-    const wider = mergeNativeArchive({ ...page, truncated: false,
+    nativeArchive = mergeNativeArchive({ ...page, truncated: false,
       limit: Math.min((page.limit ?? NATIVE_RECEIVED_WINDOW) + NATIVE_RECEIVED_WINDOW, NATIVE_RECEIVED_LIMIT),
       // Approved posts have no index of their own. Only another pass over their
       // list can bring back one that the narrower window had dropped.
       ...(page.reviewedCut ? { reviewedAfter: null, reviewedCut: false } : {}),
       // Only the index can name a record that an earlier scan gave up on.
       ...(page.gaps?.missing ? { after: null, more: true, gaps: undefined } : {}) }, []);
-    nativeArchive = { ...wider, fill: wider.wanted.length > 0 };
   }
 
   function loadRequestedNativeArchive() {
@@ -8550,7 +8581,7 @@
         // page cursor advances only after the full bounded page settles.
         nativeReceivedReads.delete(action);
         if (nativeReceivedScope?.server === server && nativeReceivedScope.channel === channel && nativeReceivedScope.context === context) {
-          nativeReceived = updateNativeReceived(nativeReceived, action, null);
+          nativeReceived = removeNativeReceived(nativeReceived, action);
         }
         // Most bodies of a long archive are older than the window. Those leave
         // the same object behind, so the timeline is not rebuilt for them.
@@ -8621,7 +8652,7 @@
       nativeArchive = {
         ...previous,
         items: visible.items, reviewed: keptApproved, gaps,
-        wanted: visible.wanted, fill: visible.wanted.length > 0,
+        wanted: visible.wanted, fill: visible.fill,
         truncated: !!visible.truncated || keptApproved.length < approved.length,
         reviewedCut: !!previous.reviewedCut || keptApproved.length < approved.length,
         atCapacity: page ? page.atCapacity : previous.atCapacity, unsettled: unsettledActions.size > 0,
@@ -31403,6 +31434,7 @@
               saveIssues={nativeSaveIssues}
               saveFailed={Object.keys(nativeUnsealedCreates).some(token => { const i=nativeTextIntents[token]; return i?.kind==="create" && i.server===activeServerId && i.channel===cur?.active && i.expectedContext===cur?.context; })}
               pending={Object.values(nativeTextIntents).filter(intent => (intent.kind === "create" || intent.kind === "edit" || intent.kind === "delete") && intent.server === activeServerId && intent.expectedContext === cur?.context && intent.channel === cur?.active).map(intent => intent.token)}
+              changing={nativeChangingRevisions(cur.context)} order={nativeTimelineOrder(activeServerId, cur.active, cur.context)}
               earlier={!!archive?.truncated || (!!nativeCursor && nativeCursor.start !== "0")} ownStart={nativeCursor?.start} ownEnd={nativeCursor?.end}
               documentVisible={documentVisible}
               readEarlier={async (background = false) => {

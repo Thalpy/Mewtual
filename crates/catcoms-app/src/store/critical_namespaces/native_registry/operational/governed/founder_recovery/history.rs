@@ -236,8 +236,10 @@ impl NativeTextColdFounderSource {
             Ok(())
         };
         require_caller()?;
+        // Every step here is a read, so a registry or mount that another job
+        // holds for a moment asks for a retry instead of ending the send.
         self.require_recovered_checkpoint(caller)
-            .map_err(|_| Refusal::Stale)?;
+            .map_err(|error| Refusal::from_store(&error, Refusal::Stale))?;
         let context = self.outbox_context().map_err(|_| Refusal::Stale)?;
         let original = &self.source;
         let founder = original
@@ -263,10 +265,10 @@ impl NativeTextColdFounderSource {
                     rng,
                 ))
             })
-            .map_err(|_| Refusal::Failed)?;
+            .map_err(|error| Refusal::from_store(&error, Refusal::Failed))?;
         require_caller()?;
         self.require_recovered_checkpoint(caller)
-            .map_err(|_| Refusal::Stale)?;
+            .map_err(|error| Refusal::from_store(&error, Refusal::Stale))?;
         let receipt = receipt.map_err(|error| Refusal::from(&error))?;
         if receipt
             .as_ref()
