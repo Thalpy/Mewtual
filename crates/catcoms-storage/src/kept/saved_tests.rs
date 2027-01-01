@@ -725,6 +725,13 @@ fn second_save(name: &str) -> Replace {
     let dir = downloads(&root);
     let (old_path, old) = published(&dir, "report.pdf", &CONTENT);
     let (new_path, new) = published(&dir, name, &CONTENT);
+    // Exercise replacement of a private original regardless of the account's
+    // umask. The shared-file refusal case sets its own mode explicitly.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&old_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
     let content = CONTENT.concat();
     let request = ReplaceRequest {
         old: SavedFile {

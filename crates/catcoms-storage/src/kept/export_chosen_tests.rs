@@ -292,7 +292,8 @@ fn with_swap_before_create<T>(folder: &Path, run: impl FnOnce() -> T) -> (T, Pat
         *hook.borrow_mut() = Some(Box::new(move |_| {
             if std::mem::take(&mut armed) {
                 fs::rename(&path, &target).unwrap();
-                fs::create_dir(&path).unwrap();
+                // Match the original non-shared folder even under umask 0002.
+                create_folder(&path).unwrap();
             }
         }))
     });

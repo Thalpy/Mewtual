@@ -1190,6 +1190,19 @@ fn a_folder_swapped_right_after_the_link_does_not_unsay_the_publication() {
     drop(file);
 }
 
+// A group-writable temp directory may legitimately prevent removal before
+// the identity or filesystem checks under test. Never change process umask
+// in a parallel test runner.
+fn private_staging_dir() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    dir
+}
+
 /// A native writer's staging file without a journal: created exclusively and held open, as the
 /// non-resumable writer and the GIF export do.
 fn unjournaled_staging(folder: &Path, bytes: &[u8]) -> (File, PathBuf, PathBuf) {
@@ -1334,7 +1347,7 @@ fn a_native_staging_name_is_removed_only_while_it_holds_our_open_file() {
     // and the delete survives byte-identical (Windows: the swap is refused; Unix: ours was renamed
     // aside first), also when it is read-only.
     for read_only in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_staging_dir();
         let (file, staging, _final_path) = unjournaled_staging(dir.path(), b"partial plaintext");
         let id = session_id(&file).unwrap();
         let elsewhere = dir.path().join("moved by someone");
@@ -1449,7 +1462,7 @@ fn unix_a_name_that_cannot_be_put_back_is_never_reported_as_left_in_place() {
 fn unix_never_deletes_automatically_on_a_network_or_fuse_filesystem() {
     // Review M-3: mode bits say who may change a folder only on a local filesystem this kernel
     // enforces. A network or FUSE mount (modelled by an Unknown class) counts as shared.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_staging_dir();
     let (file, staging, _final_path) = unjournaled_staging(dir.path(), b"partial plaintext");
     let id = session_id(&file).unwrap();
     let removal = injected(Effect::FsClass, io::ErrorKind::Other, || {
