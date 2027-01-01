@@ -474,6 +474,19 @@ impl Page {
             self.next += 1;
         }
     }
+
+    /// Ask for the entry of the running walk once more when that walk ends.
+    /// If it was saved after all, this costs one local check.
+    fn offer_again(&mut self) {
+        self.next = self.next.saturating_sub(1);
+    }
+}
+
+/// An edit can expire while its missing parent is fetched and saved. Without a
+/// second offer in this page it would wait for another sweep. Every repeat
+/// needs a newly written record, so a refused entry cannot keep the page.
+fn may_offer_again(child_waits: bool, new_record: bool, offered_again: bool) -> bool {
+    child_waits && new_record && !offered_again
 }
 
 /// Whether an offered entry may get a turn. While the archive is full, only a
@@ -494,6 +507,8 @@ struct Walk {
     wire: JoinSet<Option<NativeTextFounderDependencyResponse>>,
     remaining: usize,
     deadline: u64,
+    // The page already has this walk's entry as its next one again.
+    offered_again: bool,
 }
 
 impl Walk {
@@ -504,6 +519,7 @@ impl Walk {
             wire: JoinSet::new(),
             remaining: DEPENDENCIES_PER_FRAME,
             deadline: page_deadline.min(SystemClock.monotonic_ms().saturating_add(WALK_MS)),
+            offered_again: false,
         };
         walk.request(exchange);
         walk
@@ -1014,7 +1030,14 @@ impl Recovery {
                     "founder archive retained {:?}: {:?}",
                     receipt.action, receipt.archived
                 );
-                if !walk.replies.is_empty() {
+                let child_waits = !walk.replies.is_empty();
+                if may_offer_again(child_waits, receipt.archive_new_record, walk.offered_again) {
+                    if let Some(page) = &mut self.active {
+                        page.offer_again();
+                        walk.offered_again = true;
+                    }
+                }
+                if child_waits {
                     self.walk = Some(walk);
                 }
                 source
@@ -1178,6 +1201,19 @@ fn repeated_quiet_archive_sweeps_back_off_without_delaying_a_new_holder() {
         next_inventory(0, [(None, false), (None, true)].into_iter()),
         Some(1)
     );
+}
+
+#[cfg(test)]
+#[test]
+fn an_edit_is_offered_again_once_for_each_walk_that_saved_a_parent() {
+    // The first saved parent buys the repeat. A second one in the same walk
+    // must not move the page back to an earlier entry.
+    assert!(may_offer_again(true, true, false));
+    assert!(!may_offer_again(true, true, true));
+    // The repeat finds its parent saved already, so a refusal ends it there.
+    assert!(!may_offer_again(true, false, false));
+    // The entry itself was saved, so nothing is left to ask for.
+    assert!(!may_offer_again(false, true, false));
 }
 
 #[cfg(test)]

@@ -340,7 +340,7 @@ wire operation to release custody.
 The founder can also learn unknown ordinary action IDs from an approved
 holder. A newly created or reopened founder automatically looks for reachable holders. The holder independently approves access to its archive on that connection. Current signed Discovery binds the holder to
 the exact Noise connection. The holder independently checks its own
-approval whenever the founder asks for a page or original. Optional
+approval whenever the founder asks for a page or an archived original. Optional
 archive pages and exact replies alternate on one existing outbound
 slot. Live ancestry keeps its own slot. The original receiver checks
 one paid archive response per local turn, validates the signed author
@@ -356,7 +356,10 @@ member who only joined by invite has not done so and still refuses both lists.
 accepted the post. They do not show that the founder received it, and the author
 does not send it again. If the offered post is the holder's own edit or deletion
 and its original post is missing too, the founder asks the same outbox for that
-post. Any other missing parent is requested from the holder's archive.
+post. Any other missing parent is requested from the holder's archive. A fetched
+edit can expire while its parent is fetched and saved. The founder then asks for
+that edit once more in the same page, and again only after another new record was
+saved for it.
 
 Each founder own-outbox sweep looks at up to three of the newest pages first and
 then walks the outbox from its oldest entry. Entries that the founder already has
