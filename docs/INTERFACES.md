@@ -10235,3 +10235,39 @@ Add or Remove. The restored path uses the actual original Source and MLS
 key, the original policy and TCP reservation, and the same selected-Head
 journal. It returns the same covered packet on a cold retry. A fresh Join
 still needs a cold Add writer. [Current contract](communication-recovery/CHAT-V2-INVITE-ISSUER.md).
+
+## Native Chat V2 call transport
+
+Connected request kind 37 reserves a separate slot on a native mesh for
+ephemeral call control. A request carries its one-byte kind and at most
+48 KiB of payload. The reply is bounded to 48 KiB. Call senders must use
+`NativeCallExchange`. This typed exchange cannot dial and shares one
+outgoing slot per mesh. Its lease covers sibling connections to the same
+authenticated peer and expires when the last connection closes. Generic
+mesh requests do not enforce these outbound guarantees. Inbound call requests have a separate
+budget of one per mesh and eight per process. A dropped waiter does not
+make the underlying work disappear.
+
+The transport carries opaque bytes. It cannot establish room membership,
+consent, freshness or media readiness. No production call receiver is
+attached yet. An application consumer must authenticate both participants,
+check the selected room and admissions and reject stale call generations.
+Call messages must stay out of persistent chat and workspace replay.
+
+Two limits must be settled before any sender is added:
+
+- **Older peers.** Builds up to 0.3.0-alpha.26 do not know kind 37. They put
+  it on their ordinary request queue, which a native row does not read. Each
+  envelope then waits out the ten-second timeout and keeps one of the
+  sender's two ordinary request credits on that peer. After two, the peer
+  refuses that sender's join, dependency and governing requests until its
+  mesh is rebuilt. A sender must first learn from an authenticated capability
+  that the peer supports kind 37. It must never probe with the kind itself.
+- **One slot for everyone.** The outgoing slot is shared by every peer, and
+  cancelling a request does not free it. One stalled participant makes every
+  other call request return `Busy` for about ten seconds. A hostile one can
+  hold it for about twenty, which outlasts a Voice V2 packet. The incoming
+  slot is taken before any membership check, so any connected peer that keeps
+  sending can occupy it, and a real participant's signals are then dropped.
+  This affects two-person calls as well. A sender needs one bounded slot per
+  peer, a small incoming queue and a rate limit for each sender first.
