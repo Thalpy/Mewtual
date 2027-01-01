@@ -38,7 +38,7 @@ pub(in crate::store) const CLAIM_STAGE_NAME: &str = "chat-critical-namespaces.sh
 pub(in crate::store) use crate::store::persistence::v2_shared_history::disk::fail_next_history_wal_write_for_test;
 const _: () = assert!(history::MAX_SEED_FRAME <= governance::codec::MAX_SEED_FRAME);
 
-/// Test only: what stands in the way of the next ancestor read.
+/// Test only: what stands in the way of the next ancestor read or save.
 #[cfg(all(test, any(windows, target_os = "linux")))]
 #[derive(Clone, Copy, Debug)]
 pub(in crate::store) enum AncestorFault {
@@ -56,6 +56,8 @@ pub(in crate::store) enum AncestorFault {
 std::thread_local! {
     static ANCESTOR_FAULT: std::cell::Cell<Option<AncestorFault>> =
         const { std::cell::Cell::new(None) };
+    static SAVE_FAULT: std::cell::Cell<Option<AncestorFault>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Test only: let the first ancestor read inside `run` meet `fault`, which
@@ -68,6 +70,18 @@ pub(in crate::store) fn with_ancestor_fault_for_test<T>(
     ANCESTOR_FAULT.set(Some(fault));
     let result = run();
     (result, ANCESTOR_FAULT.take().is_none())
+}
+
+/// Test only: the same for the first archive save inside `run`. Every check
+/// before that save still meets a free archive.
+#[cfg(all(test, any(windows, target_os = "linux")))]
+pub(in crate::store) fn with_save_fault_for_test<T>(
+    fault: AncestorFault,
+    run: impl FnOnce() -> T,
+) -> (T, bool) {
+    SAVE_FAULT.set(Some(fault));
+    let result = run();
+    (result, SAVE_FAULT.take().is_none())
 }
 
 /// Selected catalog marker custody retained through the common opener.
@@ -308,6 +322,12 @@ impl ServerStore {
         bundle: &[u8],
         rng: &mut impl CryptoRngCore,
     ) -> Result<PrivateChatPageId, AppError> {
+        #[cfg(all(test, any(windows, target_os = "linux")))]
+        if let Some(fault) = SAVE_FAULT.take() {
+            return self.with_archive_fault_for_test(fault, || {
+                self.save_shared_history_record(scope, action, manifest, bundle, rng)
+            });
+        }
         self.with_shared_history(scope, |disk, pending, relay, key, payment| {
             let prepared = disk.prepare_save(
                 key,
@@ -390,7 +410,9 @@ impl ServerStore {
     ) -> Result<Option<SavedSharedOriginal>, AppError> {
         #[cfg(all(test, any(windows, target_os = "linux")))]
         if let Some(fault) = ANCESTOR_FAULT.take() {
-            return self.read_ancestor_with_fault_for_test(fault, scope, action);
+            return self.with_archive_fault_for_test(fault, || {
+                self.read_selected_shared_history_ancestor(scope, action)
+            });
         }
         self.with_selected_shared_history(scope, Some(action), |disk, _, key, pool| {
             let payment =
@@ -399,19 +421,18 @@ impl ServerStore {
         })
     }
 
-    /// Hold the real lock or account of `fault` for one ancestor read, so that
-    /// the read itself names the error its callers see.
+    /// Hold the real lock or account of `fault` for one archive step, so that
+    /// the step itself names the error its callers see.
     #[cfg(all(test, any(windows, target_os = "linux")))]
-    fn read_ancestor_with_fault_for_test(
+    fn with_archive_fault_for_test<T>(
         &self,
         fault: AncestorFault,
-        scope: SharedHistoryScope,
-        action: ActionId,
-    ) -> Result<Option<SavedSharedOriginal>, AppError> {
+        step: impl FnOnce() -> Result<T, AppError>,
+    ) -> Result<T, AppError> {
         match fault {
             AncestorFault::Mount => {
                 let _held = self.shared_history_mount.try_lock().map_err(|_| denied())?;
-                self.read_selected_shared_history_ancestor(scope, action)
+                step()
             }
             AncestorFault::Gate => {
                 let slot = self.shared_history_mount.try_lock().map_err(|_| denied())?;
@@ -422,13 +443,13 @@ impl ServerStore {
                     .gate_for_test();
                 drop(slot);
                 let _held = gate.try_lock().map_err(|_| denied())?;
-                self.read_selected_shared_history_ancestor(scope, action)
+                step()
             }
             AncestorFault::Account => {
                 let policy = self.governance_layout_policy.as_ref().ok_or_else(denied)?;
                 let pool = &policy.current.archive.pending.pool;
                 let _spent = pool.try_reserve(pool.capacity() - pool.charged_for_test())?;
-                self.read_selected_shared_history_ancestor(scope, action)
+                step()
             }
             AncestorFault::Damaged => Err(denied()),
         }

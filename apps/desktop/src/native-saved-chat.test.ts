@@ -685,6 +685,26 @@ test("messages that the scan gave up on are announced, with a button to try agai
   } finally { await unmount(app); }
 });
 
+test("a chat in which no saved message could be loaded does not say that there are none", async () => {
+  const target = document.createElement("div");
+  const gaps = writable<NativeArchiveGaps>({ stalls: 0, skipped: [], missing: true });
+  const state = fromStore(gaps);
+  const app = mount(NativeSavedChat, { target, props: {
+    rows: [], get archive() { return { items: [], note: null, loading: false, more: false, retry: false, gaps: state.current }; },
+    readArchive() {},
+    loaded: true, loading: false, failure: null, more: false, text: "", busy: false,
+    change() {}, send() {}, refresh() {}, loadMore() {},
+  } });
+  try {
+    flushSync();
+    assert.match(target.textContent ?? "", /Some received messages could not be loaded\./);
+    assert.match(target.textContent ?? "", /Refresh received messages/);
+    assert.doesNotMatch(target.textContent ?? "", /No messages on this device yet/);
+    gaps.set({ stalls: 0, skipped: [], missing: false }); flushSync();
+    assert.match(target.textContent ?? "", /No messages on this device yet/, "a chat that really is empty still says so");
+  } finally { await unmount(app); }
+});
+
 test("a message with a queued change cannot be edited or deleted until that change has landed", async () => {
   const target = document.createElement("div");
   const action = "19".repeat(32), other = "1a".repeat(32);
@@ -837,6 +857,101 @@ test("visible revisions finish the native single-target scan before switching ro
   assert.doesNotMatch(target.textContent ?? "", /superseded/);
   await unmount(app);
 });
+
+/** Two readable rows whose ticks are being read again. Native keeps one scan, so
+ * a read of the other row starts it over. `answer` gives what App then stores. */
+function recheckTwo(answer: (action: string, pages: number, shown: NativeOwnMessage) => NativeOwnMessage, paging = {}) {
+  const all = ["74", "75"].map(id => ownRow(id.repeat(32)));
+  const rows = writable(all), rowState = fromStore(rows);
+  const own = writable<Record<string, NativeOwnMessage>>(Object.fromEntries(all.map(row => [row.action,
+    { scanning: false, item: { revision: row.action, text: "Readable", status: "pending" }, refreshPending: true }])));
+  const ownState = fromStore(own);
+  const reads: string[] = [];
+  let scan = { action: "", pages: 0 };
+  const target = document.createElement("div");
+  const app = mount(NativeSavedChat, { target, props: {
+    get rows() { return rowState.current; }, get own() { return ownState.current; },
+    readOwn(action) {
+      reads.push(action);
+      scan = { action, pages: scan.action === action ? scan.pages + 1 : 1 };
+      own.update(old => ({ ...old, [action]: answer(action, scan.pages, old[action]) }));
+    },
+    loading: false, loaded: true, failure: null, more: false, busy: false, text: "",
+    send() {}, refresh() {}, loadMore() {}, change() {}, ...paging,
+  } });
+  flushSync();
+  const texts = () => [...target.querySelectorAll(".own-message .text")].map(node => node.textContent);
+  const ticks = () => [...target.querySelectorAll(".own-message .dtick")].map(node => node.getAttribute("title"));
+  return { a: all[0].action, b: all[1].action, rows, reads, texts, ticks, target, app };
+}
+const sent = (action: string): NativeOwnMessage =>
+  ({ scanning: false, item: { revision: action, text: "Readable", status: "submitted" } });
+const unfinishedScan = (shown: NativeOwnMessage): NativeOwnMessage => ({ ...shown, refreshPending: true, partial: true });
+
+test("readable rows finish one native scan before the next one starts, and never lose their text", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { a, b, reads, texts, ticks, app } = recheckTwo((action, pages, shown) =>
+    pages < 4 ? unfinishedScan(shown) : sent(action));
+  try {
+    for (let turn = 0; turn < 10; turn++) {
+      t.mock.timers.tick(4000); await settleTimers();
+      assert.deepEqual(texts(), ["Readable", "Readable"]);
+    }
+    assert.deepEqual(reads, [a, a, a, a, b, b, b, b]);
+    assert.ok(ticks().every(tip => tip === "Sent from this device. Peer receipt is unconfirmed."), "both ticks settle");
+  } finally { await unmount(app); }
+});
+
+test("a page of older messages between two turns does not end a native scan", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let pages = 0;
+  const { a, b, reads, target, app } = recheckTwo((action, turns, shown) => turns < 6 ? unfinishedScan(shown) : sent(action),
+    { earlier: true, readEarlier() { pages++; } });
+  const turns = async (count: number) => {
+    for (let n = 0; n < count; n++) { t.mock.timers.tick(4000); await settleTimers(); }
+  };
+  try {
+    await turns(3);
+    assert.deepEqual(reads, [a, a, a]);
+    target.querySelector(".native-saved-rows")!.dispatchEvent(new w.WheelEvent("wheel", { deltaY: -24, bubbles: true }));
+    flushSync();
+    await turns(14);
+    assert.equal(pages, 1);
+    assert.deepEqual(reads, [...Array(6).fill(a), ...Array(6).fill(b)]);
+  } finally { await unmount(app); }
+});
+
+for (const end of ["fails", "is removed", "leaves the screen", "never ends"]) {
+  test(`a readable row whose scan ${end} gives the next row its turn`, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const globals = globalThis as { IntersectionObserver?: unknown };
+    const previous = globals.IntersectionObserver;
+    type Report = (entries: { isIntersecting: boolean }[]) => void;
+    const observers = new Map<string, Report>();
+    globals.IntersectionObserver = class {
+      #report: Report;
+      constructor(report: Report) { this.#report = report; }
+      observe(node: Element) { observers.set(node.id, this.#report); this.#report([{ isIntersecting: true }]); }
+      disconnect() {}
+    };
+    const { a, b, rows, reads, app } = recheckTwo((action, pages, shown) => {
+      if (reads[0] !== action) return sent(action);
+      // App keeps a row that failed marked for another read, but takes its precedence away.
+      return end === "fails" && pages === 2 ? { scanning: false, item: shown.item, refreshPending: true } : unfinishedScan(shown);
+    });
+    const turn = async () => { t.mock.timers.tick(4000); await settleTimers(); };
+    try {
+      await turn();
+      assert.deepEqual(reads, [a]);
+      if (end === "is removed") rows.update(all => all.filter(row => row.action !== a));
+      if (end === "leaves the screen") observers.get("native-message-" + a)!([{ isIntersecting: false }]);
+      flushSync();
+      for (let turns = 0; turns < 40 && !reads.includes(b); turns++) await turn();
+      const own = end === "never ends" ? 32 : end === "fails" ? 2 : 1;
+      assert.deepEqual(reads, [...Array(own).fill(a), b]);
+    } finally { globals.IntersectionObserver = previous; await unmount(app); }
+  });
+}
 
 test("signed timestamps interleave local and received posts and Enter respects Shift and IME", async () => {
   const target = document.createElement("div");

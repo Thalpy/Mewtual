@@ -489,8 +489,8 @@ def run() -> None:
         # The original19 save-module cases plus the native whole-warm-Host
         # integration that now traverses the same real member-save boundary,
         # plus the full-outbox drain and the checkpoint beside a presealed row,
-        # plus the two checks on which store errors ask for a retry.
-        cohorts.append(("member-save-host", "member_save", 24))
+        # plus the three checks on which store errors ask for a retry.
+        cohorts.append(("member-save-host", "member_save", 25))
     else:
         print("Windows-only member-save host cases are not claimed on this platform.")
     results: list[dict] = []

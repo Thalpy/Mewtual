@@ -117,6 +117,67 @@ async fn native_text_contended_send_gives_the_row_to_its_next_user() {
     assert_eq!(saved["ordinal"], "0");
 }
 
+/// A message that was sealed but never saved blocks every other message until
+/// it is sent again. Nobody can do that while this send holds the one command
+/// permit, so this send answers at once instead of using up its two seconds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_send_behind_a_parked_message_is_busy_at_once() {
+    let root = tempfile::tempdir().unwrap();
+    let (app, main, queue, found) = founded(root.path().join("vault")).await;
+    let state = app.state::<AppState>();
+    let is_busy = |reply: tauri::ipc::InvokeResponse| match reply {
+        tauri::ipc::InvokeResponse::Err(error) => error.0.as_str() == Some(sending::BUSY),
+        tauri::ipc::InvokeResponse::Ok(_) => false,
+    };
+
+    // Seal the first message, then refuse its admission for its whole window.
+    let edge = AdmissionBarrier::new();
+    *state.native_text.send_final_edge.lock().unwrap() = Some(edge.clone());
+    let parked = native_send_args(&found, 4, "Sealed but not saved");
+    let (reply, work) =
+        unpolled_request(&main, &queue, "send_message", &parked, sending::BUSY).await;
+    let send = tokio::spawn(work);
+    timeout(Duration::from_secs(60), edge.arrived.notified())
+        .await
+        .expect("the send prepared its final admission");
+    let persist = persist_lock_for(&state, found["server"].as_u64().unwrap());
+    let saving = persist.lock().await;
+    edge.release.notify_one();
+    timeout(Duration::from_secs(60), send)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(is_busy(reply.await.unwrap()));
+    drop(saving);
+    *state.native_text.send_final_edge.lock().unwrap() = None;
+
+    // Every pause signals here. A background worker can hold a lock for a
+    // moment, so allow a few sends until one meets only the parked message.
+    let busy = &state.native_text.send_preparation_busy;
+    let next = native_send_args(&found, 5, "Next message");
+    let mut answered_at_once = false;
+    for _ in 0..10 {
+        let (reply, work) =
+            unpolled_request(&main, &queue, "send_message", &next, sending::BUSY).await;
+        let _ = timeout(Duration::ZERO, busy.notified()).await;
+        timeout(Duration::from_secs(60), work).await.unwrap();
+        assert!(is_busy(reply.await.unwrap()));
+        if timeout(Duration::ZERO, busy.notified()).await.is_err() {
+            answered_at_once = true;
+            break;
+        }
+    }
+    assert!(answered_at_once, "the send waited for a message it blocks");
+
+    // Sending the first message again clears the way, in the written order.
+    for (args, ordinal) in [(parked, "0"), (next, "1")] {
+        let saved =
+            command_value_after_busy(&main, &queue, "send_message", sending::BUSY, args).await;
+        assert_eq!(saved["disposition"], "saved-local");
+        assert_eq!(saved["ordinal"], ordinal);
+    }
+}
+
 /// The message is saved before its receipt is read back. If that read stays
 /// blocked, the composer hears Busy, but the message must still be published.
 /// It must not wait for the publisher's fifteen second timer.

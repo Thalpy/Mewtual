@@ -68,9 +68,9 @@ const SEND_CREDITS: usize = 8;
 /// the same token after its own backoff.
 const CONTENTION_WINDOW_MS: u64 = 2_000;
 /// The pause between two tries doubles between these. A lock is usually free
-/// within the first one, but another send's parked message can take the whole
-/// window, and every try prepares this message again. Receiving waits out the
-/// same locks with the same pauses.
+/// within the first one, but one that is not can take the whole window, and
+/// every try prepares this message again. Receiving waits out the same locks
+/// with the same pauses.
 pub(super) const CONTENTION_PAUSE: Duration = Duration::from_millis(25);
 pub(super) const CONTENTION_PAUSE_LONGEST: Duration = Duration::from_millis(250);
 
@@ -365,10 +365,11 @@ enum SendRefusal {
 impl From<V2MemberSaveRefusal> for SendRefusal {
     fn from(reason: V2MemberSaveRefusal) -> Self {
         match reason {
-            // `Retained` names another request that is presealed but not saved.
-            // It usually belongs to a send that is pausing between its own
-            // tries, and that send finishes as soon as its turn comes round.
-            V2MemberSaveRefusal::Busy | V2MemberSaveRefusal::Retained { .. } => Self::Again,
+            V2MemberSaveRefusal::Busy => Self::Again,
+            // `Retained` names another message that is sealed but not saved.
+            // Only a repeat of that message can finish it, and it needs the one
+            // command permit that this send holds. So the composer is told BUSY
+            // at once, which lets the older message go first.
             _ => Self::Stopped(refusal(reason).into()),
         }
     }
@@ -650,7 +651,8 @@ async fn prepare_job(
 }
 fn refusal(reason: V2MemberSaveRefusal) -> String {
     match reason {
-        // Another request's parked original clears like any other contention.
+        // Another message's parked original clears once that message is sent
+        // again. This one keeps its token and can be repeated after it.
         V2MemberSaveRefusal::Busy | V2MemberSaveRefusal::Retained { .. } => BUSY.into(),
         V2MemberSaveRefusal::Pressure => PRESSURE.into(),
         V2MemberSaveRefusal::Unavailable => UNAVAILABLE.into(),
@@ -965,21 +967,25 @@ mod tests {
                 SendRefusal::Stopped(error.into())
             );
         }
-        // Another send's parked original clears by itself. A store refusal
-        // about this request does not.
+        assert_eq!(
+            SendRefusal::from(V2MemberSaveRefusal::Busy),
+            SendRefusal::Again
+        );
+        // Another send's parked original cannot clear while this send holds the
+        // command permit, and a store refusal does not clear by itself.
         let parked = V2MemberSaveRefusal::Retained { token: [9; 32] };
-        assert_eq!(SendRefusal::from(parked), SendRefusal::Again);
+        assert_eq!(SendRefusal::from(parked), SendRefusal::Stopped(BUSY.into()));
         assert_eq!(
             SendRefusal::from(V2MemberSaveRefusal::Pressure),
             SendRefusal::Stopped(PRESSURE.into())
         );
     }
 
-    /// Another send's parked original can outlast the whole window. The
-    /// composer repeats only a send whose answer it recognises, and each try
-    /// prepares the message again, so there must not be many.
+    /// The composer repeats only a send whose answer it recognises, so both
+    /// cases end as BUSY. Each try prepares the message again. Waiting behind
+    /// a parked message is useless, and waiting for a lock must stay cheap.
     #[test]
-    fn a_send_behind_a_parked_message_ends_busy_after_a_few_prepares() {
+    fn a_contended_send_ends_busy_at_once_or_after_a_few_prepares() {
         use std::cell::Cell;
         use std::future::ready;
         use std::task::{Context, Poll, Waker};
@@ -987,9 +993,10 @@ mod tests {
         let mut cx = Context::from_waker(Waker::noop());
         let clock = catcoms_rt::ManualClock::new(0);
         let (_cancel, signal) = watch::channel(false);
+        let scope = RequestCancellation::new(signal, None);
         let prepares = Cell::new(0);
-        let mut send = std::pin::pin!(retry_contended(
-            RequestCancellation::new(signal, None),
+        let mut behind = std::pin::pin!(retry_contended(
+            scope.clone(),
             &clock,
             CONTENTION_WINDOW_MS,
             || {},
@@ -997,6 +1004,19 @@ mod tests {
                 prepares.set(prepares.get() + 1);
                 let parked = V2MemberSaveRefusal::Retained { token: [9; 32] };
                 ready(Err::<(), _>(SendRefusal::from(parked)))
+            },
+        ));
+        assert_eq!(behind.as_mut().poll(&mut cx), Poll::Ready(Err(BUSY.into())));
+        assert_eq!(prepares.replace(0), 1);
+
+        let mut send = std::pin::pin!(retry_contended(
+            scope,
+            &clock,
+            CONTENTION_WINDOW_MS,
+            || {},
+            || {
+                prepares.set(prepares.get() + 1);
+                ready(Err::<(), _>(SendRefusal::from(V2MemberSaveRefusal::Busy)))
             },
         ));
         for elapsed in 0..CONTENTION_WINDOW_MS {
