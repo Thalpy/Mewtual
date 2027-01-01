@@ -309,25 +309,52 @@ impl HistoryLossHints {
             .is_some()
     }
 
-    /// Make room in a full queue and answer an unnamed loss. The current
-    /// contacts' own-outbox sweeps then start within the ordinary retry delay.
-    /// This changes only when they run, not which contacts may be asked.
+    /// Make room in a full queue and answer the noted losses. The resting
+    /// own-outbox sweep of a named publisher, or of every contact after an
+    /// unnamed loss, then starts within the ordinary retry delay. This changes
+    /// only when sweeps run, not which contacts may be asked.
+    ///
+    /// `in_flight` names the own-outbox sweeps that a task holds, which are
+    /// missing from `peers`.
     ///
     /// A publisher that is not a contact yet normally keeps its hint for a
     /// while, since its approval may be on the way. In a full queue it would
     /// instead keep out a contact that is already approved.
-    fn relieve(&mut self, peers: &mut VecDeque<PeerSweep>, now: u64, candidates: &[PeerId]) {
+    fn relieve(
+        &mut self,
+        peers: &mut VecDeque<PeerSweep>,
+        now: u64,
+        candidates: &[PeerId],
+        in_flight: impl IntoIterator<Item = PeerId>,
+    ) {
         if self.pending.len() == MAX_NATIVE_HISTORY_PEERS {
             self.pending.retain(|(peer, _)| candidates.contains(peer));
         }
-        if !self.unnamed.take_due(now) {
-            return;
-        }
         let soon = now.saturating_add(RETRY_MS);
+        if self.unnamed.take_due(now) {
+            for sweep in peers.iter_mut().filter(|sweep| !sweep.archive) {
+                if sweep.page.is_none() {
+                    sweep.due = sweep.due.min(soon);
+                } else {
+                    self.observe(sweep.peer, now);
+                }
+            }
+            // A running sweep may already be past the lost message. A named
+            // hint waits for that sweep to end.
+            for peer in in_flight {
+                self.observe(peer, now);
+            }
+        }
         for sweep in peers.iter_mut() {
-            // A sweep that holds a page is already running on its own pacing.
-            if !sweep.archive && sweep.page.is_none() {
-                sweep.due = sweep.due.min(soon);
+            let hinted = !sweep.archive
+                && sweep.page.is_none()
+                && candidates.contains(&sweep.peer)
+                && self.pending.iter().any(|(peer, _)| *peer == sweep.peer);
+            // One contact can sign endless losses. Beyond this limit its hint
+            // only gives its next ordinary sweep a better place in the queue.
+            if hinted && soon < sweep.due && now >= sweep.next_early {
+                sweep.due = soon;
+                sweep.next_early = now.saturating_add(RESCAN_MS);
             }
         }
     }
@@ -724,6 +751,8 @@ struct OwnSlice {
 struct PeerSweep {
     peer: PeerId,
     archive: bool,
+    /// From this time a named loss may again bring this sweep forward.
+    next_early: u64,
     page: Option<Arc<NativeTextJoinedHistoryPage>>,
     next_entry: usize,
     deferred: bool,
@@ -757,6 +786,7 @@ impl PeerSweep {
         Self {
             peer,
             archive,
+            next_early: 0,
             page: None,
             next_entry: 0,
             deferred: false,
@@ -1310,7 +1340,11 @@ pub(super) async fn recover<R: tauri::Runtime>(
             }
         }
         if let Ok(mut hints) = source.history_loss.lock() {
-            hints.relieve(&mut peers, now, &hint_candidates);
+            let in_flight = [inventory_peer, exact_peer]
+                .into_iter()
+                .flatten()
+                .filter_map(|(peer, archive): (PeerId, bool)| (!archive).then_some(peer));
+            hints.relieve(&mut peers, now, &hint_candidates, in_flight);
         }
         let can_open_page = peers.iter().filter(|sweep| sweep.page.is_some()).count()
             + usize::from(exact_peer.is_some())
@@ -3467,21 +3501,23 @@ mod tests {
             hints.observe(PeerId::from_u64(seed), 0);
         }
         hints.observe(real, 0);
-        hints.relieve(&mut peers, 0, &candidates);
+        hints.relieve(&mut peers, 0, &candidates, None);
         // The own outbox comes forward. The archive list keeps its own pace.
         assert_eq!((peers[0].due, peers[1].due), (RETRY_MS, RESCAN_MS));
         // The invented keys are gone, so the next loss has its own hint.
         assert!(hints.pending.is_empty());
         hints.observe(real, 1);
         assert_eq!(hints.pending.front(), Some(&(real, 1)));
+        // That named hint has its own schedule, so take it out of the way.
+        hints.pending.clear();
 
         // A lasting flood cannot ask for sweeps faster than one per interval,
         // and a loss inside that interval is still answered afterwards.
         peers[0].due = 90_000;
         hints.observe_unnamed();
-        hints.relieve(&mut peers, RESCAN_MS - 1, &candidates);
+        hints.relieve(&mut peers, RESCAN_MS - 1, &candidates, None);
         assert_eq!(peers[0].due, 90_000);
-        hints.relieve(&mut peers, RESCAN_MS, &candidates);
+        hints.relieve(&mut peers, RESCAN_MS, &candidates, None);
         assert_eq!(peers[0].due, RESCAN_MS + RETRY_MS);
 
         // A queue full of real contacts keeps every one of them.
@@ -3492,8 +3528,75 @@ mod tests {
         for peer in &known {
             hints.observe(*peer, 0);
         }
-        hints.relieve(&mut peers, 0, &known);
+        hints.relieve(&mut peers, 0, &known, None);
         assert_eq!(hints.pending.len(), known.len());
+    }
+
+    /// A lost frame with a known publisher must not wait longer than one that
+    /// named nobody, and one contact cannot use it to ask for endless sweeps.
+    #[test]
+    fn a_named_loss_brings_one_resting_outbox_forward_once_per_interval() {
+        let peer = PeerId::from_u64;
+        let candidates = [peer(1), peer(2)];
+        let mut peers = VecDeque::from([
+            PeerSweep::new(peer(1), false),
+            PeerSweep::new(peer(1), true),
+            PeerSweep::new(peer(2), false),
+        ]);
+        for sweep in &mut peers {
+            sweep.due = RESCAN_MS;
+        }
+        let dues = |peers: &VecDeque<PeerSweep>| [0, 1, 2].map(|index: usize| peers[index].due);
+        let mut hints = HistoryLossHints::default();
+        // A publisher that is no contact changes nothing.
+        hints.observe(peer(9), 0);
+        hints.relieve(&mut peers, 0, &candidates, None);
+        assert_eq!(dues(&peers), [RESCAN_MS; 3]);
+
+        hints.observe(peer(1), 0);
+        // The hint stays queued until its turn, and later ticks do not move it.
+        for now in [0, 1_000] {
+            hints.relieve(&mut peers, now, &candidates, None);
+            assert_eq!(dues(&peers), [RETRY_MS, RESCAN_MS, RESCAN_MS]);
+        }
+
+        // That sweep ran and rests again while more frames are lost.
+        hints.pending.clear();
+        peers[0].due = 90_000;
+        hints.observe(peer(1), RETRY_MS);
+        for now in [RETRY_MS, RESCAN_MS - 1] {
+            hints.relieve(&mut peers, now, &candidates, None);
+            assert_eq!(peers[0].due, 90_000);
+        }
+        hints.relieve(&mut peers, RESCAN_MS, &candidates, None);
+        assert_eq!(peers[0].due, RESCAN_MS + RETRY_MS);
+    }
+
+    /// The page on its way back may be older than the lost message.
+    #[test]
+    fn an_unnamed_loss_is_remembered_for_a_contact_whose_inventory_is_in_flight() {
+        let peer = PeerId::from_u64;
+        let candidates = [peer(1), peer(2)];
+        let mut peers = VecDeque::from([PeerSweep::new(peer(2), false)]);
+        peers[0].due = RESCAN_MS;
+        let mut hints = HistoryLossHints::default();
+        // A whole queue of frames can lose its carrier at once. One answer
+        // covers them all.
+        for _ in 0..8 {
+            hints.observe_unnamed();
+        }
+        hints.relieve(&mut peers, 0, &candidates, Some(peer(1)));
+        assert_eq!(peers[0].due, RETRY_MS);
+        assert_eq!(hints.pending, [(peer(1), 0)]);
+
+        // Its request returned after a second and the sweep went to rest.
+        let mut returned = PeerSweep::new(peer(1), false);
+        returned.due = 1_000 + RESCAN_MS;
+        peers.push_back(returned);
+        hints.relieve(&mut peers, 1_000, &candidates, None);
+        assert_eq!(peers[1].due, 1_000 + RETRY_MS);
+        // The other contact was already answered.
+        assert_eq!(peers[0].due, RETRY_MS);
     }
 
     #[test]

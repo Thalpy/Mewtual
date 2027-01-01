@@ -950,11 +950,16 @@ impl ServerStore {
             .require(self)
     }
 
+    /// `ChatV2ArchiveBusy` means another reader holds the mount for a moment,
+    /// not that there is no archive.
     pub(in crate::store) fn has_mounted_shared_history(&self) -> Result<bool, AppError> {
         Ok(self
             .shared_history_mount
             .try_lock()
-            .map_err(|_| denied())?
+            .map_err(|error| match error {
+                std::sync::TryLockError::WouldBlock => AppError::ChatV2ArchiveBusy,
+                std::sync::TryLockError::Poisoned(_) => denied(),
+            })?
             .is_some())
     }
 

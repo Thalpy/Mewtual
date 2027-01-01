@@ -258,19 +258,22 @@ impl MemberOutboxMount {
     }
 
     /// The cell of `context`, creating it (bounded by the policy, paid first) if this mount
-    /// has none yet. Cells are never removed during the mount's life.
+    /// has none yet. Cells are never removed during the mount's life. A short account is
+    /// reported as `Payment`, so a caller can tell it from a lasting refusal.
     pub(in crate::store) fn cell(
         &self,
         context: MemberOutboxContextId,
-    ) -> Result<Arc<MemberContextCell>, AppError> {
+    ) -> Result<Arc<MemberContextCell>, MemberOutboxError> {
         let mut cells = self.cells.lock().map_err(|_| refused())?;
         if let Some(cell) = cells.iter().find(|cell| cell.context == context) {
             return Ok(cell.clone());
         }
         if cells.len() >= self.max_contexts {
-            return Err(refused());
+            return Err(refused().into());
         }
-        let slot = self.pay(MEMBER_OUTBOX_SLOT_FEE)?;
+        let slot = self
+            .pay(MEMBER_OUTBOX_SLOT_FEE)
+            .map_err(|_| MemberOutboxRefusal::Payment)?;
         let cell = Arc::new(MemberContextCell {
             context,
             state: Mutex::new(MemberContextState::default()),
@@ -727,7 +730,11 @@ impl ServerStore {
             return Ok(mount.clone());
         }
         policy.require_capacity()?;
-        let fee = policy.pool.try_reserve(MEMBER_OUTBOX_MOUNT_FEE)?;
+        // Nothing is installed yet, so a short account is worth another try. This is not
+        // `ChatV2RegistryBusy`: a recovered founder's checkpoint keeps that for a kept receipt.
+        let fee = policy
+            .pool
+            .try_reserve_classified(MEMBER_OUTBOX_MOUNT_FEE, || AppError::ChatV2ArchiveBusy)?;
         fee.validate(&policy.pool, MEMBER_OUTBOX_MOUNT_FEE)?;
         let capability = self
             .member_outbox_layout

@@ -194,7 +194,7 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
                 |_, store| {
                     let mount = store
                         .member_outbox_mount()
-                        .map_err(|_| Refusal::Unavailable)?;
+                        .map_err(|error| Refusal::from_store(&error, Refusal::Unavailable))?;
                     let context = data
                         .member_outbox_context_data()
                         .map_err(|_| Refusal::Failed)?;
@@ -208,7 +208,9 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
                     let (_, admission, _) = selected;
                     let Some(batch) = mount
                         .read_publication_debt(store, context, &key, admission, rng)
-                        .map_err(|_| Refusal::Failed)?
+                        // Nothing has been sent, so a locked outbox or a short
+                        // account may be tried again.
+                        .map_err(|error| Refusal::from(&error).busy_or(Refusal::Failed))?
                     else {
                         return Ok(None);
                     };

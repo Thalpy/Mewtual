@@ -33,6 +33,18 @@ pub(super) enum JoinedCaptureRefusal {
     Stale,
 }
 
+/// What a `chat-v2-received` notice is about.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChatNotice {
+    Received,
+    /// Also wakes the local sound policy.
+    LiveCreate,
+    /// The user's own message moved on in the outbox. Marked `own`, so that a
+    /// window which has not loaded that row need not look for it among the
+    /// received messages.
+    OwnCheckpoint,
+}
+
 pub(super) struct Source {
     generation: u64,
     target: Arc<NativeTextVaultAuthenticationCheck>,
@@ -506,6 +518,21 @@ impl Source {
         action: Option<catcoms_replication::chat::ActionId>,
         live_create: bool,
     ) {
+        let kind = if live_create {
+            ChatNotice::LiveCreate
+        } else {
+            ChatNotice::Received
+        };
+        self.emit_chat_notice(app, state, action, kind).await;
+    }
+
+    async fn emit_chat_notice<R: tauri::Runtime>(
+        &self,
+        app: &tauri::AppHandle<R>,
+        state: &AppState,
+        action: Option<catcoms_replication::chat::ActionId>,
+        kind: ChatNotice,
+    ) {
         let Ok(_commit) = require_ui_session_generation(state, self.generation).await else {
             return;
         };
@@ -516,14 +543,17 @@ impl Source {
         }
         let server = self.selection.id_data();
         if let Some(row) = table.native(&server) {
-            let notice = serde_json::json!({
+            let mut notice = serde_json::json!({
                     "server": server,
                     "channel": self.channel.to_string(),
                     "context": hex::encode(row.data().request),
                     "action": action.map(|action| hex::encode(action.as_bytes())),
             });
+            if kind == ChatNotice::OwnCheckpoint {
+                notice["own"] = true.into();
+            }
             let _ = app.emit_to("main", "chat-v2-received", &notice);
-            if live_create && action.is_some() {
+            if kind == ChatNotice::LiveCreate && action.is_some() {
                 let _ = app.emit_to("main", "chat-v2-live-create", &notice);
             }
         }
@@ -665,7 +695,12 @@ impl Source {
         }
     }
 
-    async fn try_capture_founder(&self, state: &AppState) -> Result<Preparation, AttachFounder> {
+    /// `Contended` is worth another try. Every other refusal means that this
+    /// row retired, so another try could never succeed.
+    pub(super) async fn try_capture_founder(
+        &self,
+        state: &AppState,
+    ) -> Result<Preparation, AttachFounder> {
         if self.scope.is_cancelled() {
             return Err(AttachFounder::Revoked);
         }
@@ -2365,7 +2400,9 @@ pub(super) async fn finish_checkpoint<R: tauri::Runtime>(
     // Every attempt has returned its row permit by now, so waiting for the UI
     // guards inside this notice blocks nobody.
     if message.is_some() {
-        source.notify_received(app, state, message).await;
+        source
+            .emit_chat_notice(app, state, message, ChatNotice::OwnCheckpoint)
+            .await;
     }
     PublicationTurn::Checkpointed
 }

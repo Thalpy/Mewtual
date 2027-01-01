@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { decodeNativeOriginalPage, decodeNativeOwnMessage, decodeNativeReceived, decodeNativeReceivedNotice, readNativeAudit, readNativeHeldPosts, readNativeOriginals, readNativeOwnMessage, readNativeReviewedArchive, updateNativeReceived } from "./native-text-history.ts";
 import { checkNativeRemovedPosts, decodeNativeReviewRemovals, nativeLeaveHistoryDisclosure, openNativeDepartedArchive, readNativeDepartedArchive } from "./native-text-history.ts";
 import { readNativeCreateExtension, mergeNativeOriginalWindow, nativeInboxEntries, type NativeOriginal, type NativeOriginalPage, type NativeReceived } from "./native-text-history.ts";
-import { keepNewestReceived, mergeNativeArchive, NATIVE_CLOCK_GRACE_MS, NATIVE_RECEIVED_LIMIT, type NativeReceivedClaims } from "./native-text-history.ts";
+import { keepNewestReceived, mergeNativeArchive, NATIVE_CLOCK_GRACE_MS, NATIVE_RECEIVED_LIMIT, NativeTimelineOrder, type NativeReceivedClaims } from "./native-text-history.ts";
 
 test("Leave discloses member history access even when the roster is unavailable", () => {
   assert.match(nativeLeaveHistoryDisclosure(true), /reopen saved messages as the founder/);
@@ -210,6 +210,10 @@ test("a live received projection binds its action and remains within the native 
   const notice = { server: 7, channel: "9", context: "03".repeat(32), action: item.action };
   assert.deepEqual(decodeNativeReceivedNotice(notice), notice);
   assert.throws(() => decodeNativeReceivedNotice({ ...notice, text: "unsolicited plaintext" }));
+  // A checkpoint of the user's own message is marked, and always names it.
+  assert.deepEqual(decodeNativeReceivedNotice({ ...notice, own: true }), { ...notice, own: true });
+  for (const invalid of [{ own: false }, { own: "true" }, { own: true, action: null }])
+    assert.throws(() => decodeNativeReceivedNotice({ ...notice, ...invalid }));
   const first = { action: item.action, text: "received", certainty: "provisional" };
   const reply = { backend: "text-v2", scope: "received-live", item: first };
   assert.deepEqual(decodeNativeReceived(reply, item.action), first);
@@ -325,6 +329,67 @@ test("a body that changes nothing on screen leaves the same archive object behin
   // Memory follows the native record limit.
   const huge = mergeNativeArchive(start, posts(10_000, honest, range(NATIVE_RECEIVED_LIMIT + 10, n => NOW - n)), [], NOW);
   assert.equal(huge.known.size, NATIVE_RECEIVED_LIMIT);
+});
+
+const YEAR = 365 * 86_400_000;
+/** Rows as the pane gives them to the timeline. */
+const shown = (rows: NativeReceived[], live = false, received = true) => rows.map(row => ({
+  action: row.action, signer: row.presentation?.signer, stamp: row.presentation?.presented_ms, received, live }));
+const actions = (rows: { action: string }[]) => rows.map(row => row.action);
+
+test("a dozen messages dated years ahead stay above the newest one from somebody else", () => {
+  const order = new NativeTimelineOrder();
+  const future = shown(posts(0, other, range(12, n => NOW + YEAR + n)));
+  const current = shown(posts(100, honest, [NOW - 1_000]));
+  const all = [...future, ...current];
+  const first = order.arrange(all, true, NOW);
+  assert.deepEqual(actions(first), actions(all), "the current message is last");
+  assert.deepEqual(first.map(row => row.misdated), [...range(12, () => 1).map(() => true), false]);
+  assert.equal(first[0].stamp, future[0].stamp, "the signed time is left alone");
+  // Messages that arrive now go to the end, whatever their date says.
+  const next = shown(posts(200, honest, [NOW + 2_000]), true);
+  const late = shown(posts(300, other, [NOW + YEAR + 50]), true);
+  order.arrange([...all, ...next], true, NOW + 2_000);
+  const open = [...all, ...next, ...late];
+  assert.deepEqual(actions(order.arrange(open, true, NOW + 3_000)), actions(open));
+  // A rescan drops the rows and brings them back in another order, from the archive.
+  order.arrange([], false, NOW + 4_000);
+  order.arrange([...late, ...current].map(row => ({ ...row, live: false })), false, NOW + 5_000);
+  assert.deepEqual(actions(order.arrange([...open].reverse(), true, NOW + 6_000)), actions(open));
+  // The date being reached at last moves nothing either.
+  assert.deepEqual(actions(order.arrange(open, true, NOW + 2 * YEAR)), actions(open));
+});
+
+test("stored messages with an impossible time alternate with the newest others, and a wider window keeps them in place", () => {
+  const order = new NativeTimelineOrder();
+  const [h4, h3, h2, h1] = shown(posts(100, honest, [NOW - 4_000, NOW - 3_000, NOW - 2_000, NOW - 1_000]));
+  const [f1, f2] = shown(posts(0, other, [NOW + YEAR + 1, NOW + YEAR + 2]));
+  // The opening scan can still bring in newer messages, so nothing is fixed yet.
+  assert.deepEqual(actions(order.arrange([f1, f2, h4, h3], false, NOW)), actions([f1, h4, f2, h3]));
+  const settled = [h4, h3, f1, h2, f2, h1];
+  assert.deepEqual(actions(order.arrange([f1, f2, h4, h3, h2, h1], true, NOW)), actions(settled));
+  const [old] = shown(posts(200, honest, [NOW - 9_000]));
+  const [f0] = shown(posts(300, other, [NOW + YEAR]));
+  const wider = [old, h4, f0, h3, f1, h2, f2, h1];
+  for (const ready of [false, true])
+    assert.deepEqual(actions(order.arrange([f0, old, ...settled], ready, NOW + 60_000)), actions(wider));
+  // Without the message it was placed above, a row still does not move.
+  assert.deepEqual(actions(order.arrange(wider.filter(row => row !== h2), true, NOW + 60_000)), actions(wider.filter(row => row !== h2)));
+});
+
+test("own messages and ordinary times keep the signed order exactly", () => {
+  const order = new NativeTimelineOrder();
+  const fast = shown(posts(0, other, [NOW + NATIVE_CLOCK_GRACE_MS]));
+  const mine = shown(posts(10, "d0".repeat(32), [NOW - 5, NOW + YEAR]), false, false);
+  const plain = shown(posts(20, honest, [NOW - 5, NOW]));
+  const undated = shown([{ action: "ff".repeat(32), text: "Old reply", certainty: "proven" }]);
+  const arranged = order.arrange([...undated, ...mine, ...fast, ...plain], true, NOW);
+  // Equal times go by ActionId, and a row without a time is last.
+  assert.deepEqual(actions(arranged), actions([mine[0], ...plain, ...fast, mine[1], ...undated]));
+  assert.ok(arranged.every(row => !row.misdated));
+  // With nothing else to stand above, a dated-ahead row is simply shown.
+  const alone = shown(posts(30, other, [NOW + YEAR, NOW + YEAR + 1]));
+  assert.deepEqual(actions(new NativeTimelineOrder().arrange(alone, true, NOW)), actions(alone));
 });
 
 test("an authenticated empty edit is a readable received body", () => {

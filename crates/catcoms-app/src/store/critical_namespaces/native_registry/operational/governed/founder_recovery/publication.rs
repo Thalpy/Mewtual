@@ -4,12 +4,14 @@ catcoms_rt::redacted_debug! {
     NativeTextColdFounderPublicationReceipt;
 }
 
+use super::receiving::receive_refusal;
 use super::*;
 use crate::store::persistence::native_registry::network::NetworkDependency;
 use crate::store::persistence::v2_member_outbox::{
     member_outbox_key, MemberDebtBatch, MemberDebtClass, MemberOutboxError, MemberOutboxRefusal,
 };
 use crate::store::persistence::v2_member_transport::{FounderDebtOperation, FounderDebtOutcome};
+use crate::store::V2MemberSaveRefusal;
 use catcoms_rt::{PublishOnceError, PublishSubmission};
 use catcoms_sync::owner_v2::{PreparedV2MemberSubmission, MAX_V2_MEMBER_TRANSPORT_BYTES};
 
@@ -145,7 +147,9 @@ impl NativeTextColdFounderSource {
                 let key = member_outbox_key(store)?;
                 let Some(batch) = mount
                     .read_publication_debt(store, self.outbox_context()?, &key, founder, rng)
-                    .map_err(|_| refused())?
+                    // Nothing has been sent, so a locked outbox or a short
+                    // account may be tried again.
+                    .map_err(|error| receive_refusal(V2MemberSaveRefusal::from(&error)))?
                 else {
                     return Ok(FounderDebtOutcome::Idle);
                 };

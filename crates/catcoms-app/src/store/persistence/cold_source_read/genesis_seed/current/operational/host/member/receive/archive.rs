@@ -87,17 +87,25 @@ impl<'a> FounderHistory<'a> {
             original,
             (ledger, self.verifier),
             rng,
-            |dependency, rng| {
-                let mount = self
-                    .store
-                    .member_outbox_mount()
-                    .map_err(|_| V2MemberSaveRefusal::Unavailable)?;
-                let key =
-                    member_outbox_key(self.store).map_err(|_| V2MemberSaveRefusal::Unavailable)?;
-                self.saved(&mount, &key, dependency, rng)
-            },
+            |dependency, rng| self.saved_local(dependency, rng),
             require_current,
         )
+    }
+
+    /// Read one of this vault's own sent originals. Busy means only that the
+    /// outbox was locked or its account short, so the caller may try again.
+    pub(super) fn saved_local(
+        &self,
+        action: ActionId,
+        rng: &mut dyn CryptoRngCore,
+    ) -> Result<Option<MemberSavedOriginal>, V2MemberSaveRefusal> {
+        use V2MemberSaveRefusal as Refusal;
+        let mount = self
+            .store
+            .member_outbox_mount()
+            .map_err(|error| Refusal::from_store(&error, Refusal::Unavailable))?;
+        let key = member_outbox_key(self.store).map_err(|_| Refusal::Unavailable)?;
+        self.saved(&mount, &key, action, rng)
     }
 
     pub(super) fn message(
@@ -132,7 +140,7 @@ impl<'a> FounderHistory<'a> {
         let mount = self
             .store
             .member_outbox_mount()
-            .map_err(|_| Refusal::Unavailable)?;
+            .map_err(|error| Refusal::from_store(&error, Refusal::Unavailable))?;
         let key = member_outbox_key(self.store).map_err(|_| Refusal::Unavailable)?;
         let selected = SharedHistoryReplay {
             store: self.store,
@@ -186,7 +194,7 @@ impl<'a> FounderHistory<'a> {
         }
         let saved = mount
             .lookup_existing_action(self.store, context, key, action, rng)
-            .map_err(|_| Refusal::Failed)?;
+            .map_err(|error| Refusal::from(&error).busy_or(Refusal::Failed))?;
         if saved.as_ref().is_some_and(|saved| {
             let realm = &saved.action().spec().realm;
             saved.receipt().admission != self.admission

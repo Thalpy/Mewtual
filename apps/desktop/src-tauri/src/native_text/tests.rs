@@ -3365,6 +3365,8 @@ async fn native_text_membership_dispatch_uses_the_original_founder_row() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_text_founder_frame_capture_survives_transient_row_contention() {
+    use catcoms_app::store::{NativeTextFounderFrameOutcome, V2MemberSaveRefusal};
+
     let root = tempfile::tempdir().unwrap();
     let (app, window, queue) = app(root.path().join("vault"), None, true);
     unlock_current(&app, &window, &queue).await;
@@ -3390,6 +3392,7 @@ async fn native_text_founder_frame_capture_survives_transient_row_contention() {
     let (permit, prepared) = timeout(Duration::from_secs(5), capture)
         .await
         .expect("capture retained the original receiver while the table was busy")
+        .expect("the original row is still installed")
         .unwrap();
     let caller = source.negative();
     let roster = tauri::async_runtime::spawn_blocking(move || {
@@ -3400,6 +3403,37 @@ async fn native_text_founder_frame_capture_survives_transient_row_contention() {
     .unwrap()
     .unwrap();
     assert_eq!(roster.members().len(), 1);
+
+    // One round of tries lasts about 0.2 seconds, but a frame may wait for
+    // two. A row held for a whole second must still get to receive it.
+    let receive = || {
+        receiving::run_founder_receive(&state, &source, (), (), |_, _, _, _| {
+            Ok(NativeTextFounderFrameOutcome::Unresolved)
+        })
+    };
+    let table = state.servers.lock().await;
+    {
+        let mut received = Box::pin(receive());
+        let early = timeout(Duration::from_secs(1), received.as_mut()).await;
+        assert!(
+            early.is_err(),
+            "the frame was given up while the row was busy"
+        );
+        drop(table);
+        let (_, _, outcome) = timeout(Duration::from_secs(10), received)
+            .await
+            .expect("the frame was received once the row was free")
+            .expect("the row's scope is still open");
+        assert!(matches!(
+            outcome,
+            Ok(NativeTextFounderFrameOutcome::Unresolved)
+        ));
+    }
+
+    // A retired row refuses at once. `Busy` would mean that it was waited for.
+    state.ui_session_generation.fetch_add(1, Ordering::SeqCst);
+    let (_, _, outcome) = receive().await.expect("the row's scope is still open");
+    assert!(matches!(outcome, Err(V2MemberSaveRefusal::Stale)));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

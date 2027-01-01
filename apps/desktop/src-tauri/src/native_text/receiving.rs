@@ -11,7 +11,10 @@ use catcoms_app::store::{
     NativeTextJoinedSelectionPreparation, NativeTextMemberPreparation, NativeUiInvocationMetadata,
     V2MemberSaveRefusal,
 };
-use catcoms_net::{NativeChatMemberFrame, NativeChatMemberGossipEvent};
+use catcoms_net::{
+    NativeChatIngressAttachRefusal as AttachFounder, NativeChatMemberFrame,
+    NativeChatMemberGossipEvent,
+};
 use catcoms_replication::chat::{ActionId, ActionState, V2OrdinaryReceiveStatus};
 use catcoms_rt::RequestCancellation;
 use std::time::Duration;
@@ -31,8 +34,9 @@ const ROW_RETRY_DELAY: Duration = Duration::from_millis(25);
 const ROW_CAPTURE_ATTEMPTS: usize = 8;
 const FRAME_RETRY_MS: u64 = 2_000;
 const FOUNDER_ARCHIVE_RECONCILE_MS: u64 = 1_000;
-// One ordinary rescan interval, so answering unnamed losses can at most double
-// how often a contact is asked.
+// One ordinary rescan interval. Each answer adds at most one early sweep per
+// contact, and a contact's own back-off continues, so a lasting stream of
+// unnamed losses never asks for more than one extra sweep per interval.
 const UNNAMED_LOSS_INTERVAL_MS: u64 = 30_000;
 
 /// Lost gossip that names no usable publisher.
@@ -69,27 +73,27 @@ type FounderPreparation = NativeTextMemberPreparation<catcoms_net::MeshService, 
 type FounderReceiver = NativeTextFounderMemberReceiver<OsCryptoRng>;
 type FounderReceiveResult = Result<NativeTextFounderFrameOutcome, V2MemberSaveRefusal>;
 
+/// One round of tries at the founder's row, as `capture_while_busy` describes.
+/// `None` means the row retired. `Busy` leaves the caller to wait longer.
 pub(super) async fn capture_founder_frame(
     state: &AppState,
     source: &Source,
-) -> Option<(tokio::sync::OwnedMutexGuard<()>, FounderPreparation)> {
-    let mut scope = source.negative();
-    for attempt in 0..ROW_CAPTURE_ATTEMPTS {
-        let permit = source.member_work().foreground(scope.clone()).await?;
-        if let Some(prepared) = source.capture(state).await {
-            return Some((permit, prepared));
-        }
-        drop(permit);
-        if attempt + 1 == ROW_CAPTURE_ATTEMPTS {
-            break;
-        }
-        tokio::select! {
-            biased;
-            _ = scope.cancelled() => return None,
-            _ = SystemClock.sleep(ROW_RETRY_DELAY) => {}
-        }
-    }
-    None
+) -> Option<Result<(tokio::sync::OwnedMutexGuard<()>, FounderPreparation), V2MemberSaveRefusal>> {
+    capture_while_busy(
+        &SystemClock,
+        source.member_work(),
+        source.negative(),
+        move || async move {
+            source
+                .try_capture_founder(state)
+                .await
+                .map_err(|refusal| match refusal {
+                    AttachFounder::Contended => JoinedCaptureRefusal::Busy,
+                    _ => JoinedCaptureRefusal::Stale,
+                })
+        },
+    )
+    .await
 }
 
 /// Local contention or a retired carrier says nothing about the sender, so a
@@ -334,41 +338,46 @@ async fn reconcile_founder_archive_change(
     .flatten()
 }
 
-async fn run_founder_receive<I: Send + 'static>(
+/// Run one receive step on the founder's row with its original input. `None`
+/// means the row's scope ended, or the step itself panicked.
+pub(super) async fn run_founder_receive<O: Send + 'static, I: Send + 'static>(
     state: &AppState,
     source: &Source,
-    mut receiver: FounderReceiver,
-    mut input: I,
-    run: impl Fn(
-            FounderPreparation,
-            &FounderReceiver,
-            &I,
-            &server_table::NativeMemberWork,
-        ) -> FounderReceiveResult
+    receiver: O,
+    input: I,
+    run: impl Fn(FounderPreparation, &O, &I, &server_table::NativeMemberWork) -> FounderReceiveResult
         + Copy
         + Send
         + 'static,
-) -> Option<(FounderReceiver, I, FounderReceiveResult)> {
-    let deadline = SystemClock.monotonic_ms().saturating_add(FRAME_RETRY_MS);
-    let mut scope = source.negative();
+) -> Option<(O, I, FounderReceiveResult)> {
+    let held = (receiver, input);
+    let attempt = move |held: (O, I)| attempt_founder_receive(state, source, held, run);
+    let ((receiver, input), result) =
+        retry_founder_receive(&SystemClock, source.negative(), held, attempt).await?;
+    #[cfg(test)]
+    if let Err(ref refusal) = result {
+        eprintln!("native founder receive stopped: {refusal:?}");
+    }
+    Some((receiver, input, result))
+}
+
+/// Repeat one founder frame or response until the frame's one deadline, while
+/// only a busy row, store or archive refuses it. `held` is the original input,
+/// so it keeps its carrier scope and nothing is fetched twice. Only the last
+/// result leaves this loop, so the caller reports one frame once.
+async fn retry_founder_receive<T, F: Future<Output = Option<(T, FounderReceiveResult)>>>(
+    clock: &impl Clock,
+    mut scope: RequestCancellation,
+    mut held: T,
+    mut attempt: impl FnMut(T) -> F,
+) -> Option<(T, FounderReceiveResult)> {
+    use NativeTextFounderFrameOutcome::{Retained, Unresolved};
+    let deadline = clock.monotonic_ms().saturating_add(FRAME_RETRY_MS);
     let mut rotated = false;
+    let mut unsaved = None;
     loop {
-        let Some((permit, preparation)) = capture_founder_frame(state, source).await else {
-            return Some((receiver, input, Err(V2MemberSaveRefusal::Busy)));
-        };
-        let local = source.member_work().clone();
-        let (next_receiver, next_input, result) = tauri::async_runtime::spawn_blocking(move || {
-            let _permit = permit;
-            let result = run(preparation, &receiver, &input, &local);
-            if let Ok(NativeTextFounderFrameOutcome::Retained(receipt)) = &result {
-                note_founder_archive_change(&local, receipt);
-            }
-            (receiver, input, result)
-        })
-        .await
-        .ok()?;
-        receiver = next_receiver;
-        input = next_input;
+        let (returned, result) = attempt(held).await?;
+        held = returned;
         // App retires only a mounted cache at exact import capacity. The
         // original frame or response and its carrier stay with this task.
         if matches!(result, Err(V2MemberSaveRefusal::ReceiveCapacity))
@@ -378,25 +387,67 @@ async fn run_founder_receive<I: Send + 'static>(
             rotated = true;
             continue;
         }
-        if !matches!(result, Err(V2MemberSaveRefusal::Busy))
-            || SystemClock.monotonic_ms() >= deadline
-        {
-            #[cfg(test)]
-            if let Err(ref refusal) = result {
-                eprintln!("native founder receive stopped: {refusal:?}");
+        let result = match result {
+            // Verified, but another user of the archive kept it from being
+            // written. A sweep may not find this message again, because a
+            // holder does not list its own messages in its archive.
+            Ok(Retained(receipt)) if receipt.archive_busy => {
+                unsaved = Some(receipt);
+                Err(V2MemberSaveRefusal::Busy)
             }
-            return Some((receiver, input, result));
+            result => result,
+        };
+        if !matches!(result, Err(V2MemberSaveRefusal::Busy)) || clock.monotonic_ms() >= deadline {
+            let result = match (result, unsaved) {
+                // An earlier try did verify this message. Its target still
+                // needs a refresh, and its publisher a recovery hint.
+                (Err(_) | Ok(Unresolved), Some(receipt)) => Ok(Retained(receipt)),
+                (result, _) => result,
+            };
+            return Some((held, result));
         }
-        // The original input still owns its carrier scope. The local permit
-        // and the refused physical preparation have both returned.
-        #[cfg(test)]
-        state.native_text.founder_receive_busy.notify_one();
+        // The local permit and the refused physical preparation have both
+        // returned.
         tokio::select! {
             biased;
             _ = scope.cancelled() => return None,
-            _ = SystemClock.sleep(ROW_RETRY_DELAY) => {},
+            _ = clock.sleep(ROW_RETRY_DELAY) => {},
         }
     }
+}
+
+/// One try. A row that stayed busy or has retired returns the input unused.
+async fn attempt_founder_receive<O: Send + 'static, I: Send + 'static>(
+    state: &AppState,
+    source: &Source,
+    (receiver, input): (O, I),
+    run: impl Fn(FounderPreparation, &O, &I, &server_table::NativeMemberWork) -> FounderReceiveResult
+        + Send
+        + 'static,
+) -> Option<((O, I), FounderReceiveResult)> {
+    let captured = capture_founder_frame(state, source)
+        .await
+        .unwrap_or(Err(V2MemberSaveRefusal::Stale));
+    let (permit, preparation) = match captured {
+        Ok(captured) => captured,
+        Err(refusal) => return Some(((receiver, input), Err(refusal))),
+    };
+    let local = source.member_work().clone();
+    let (held, result) = tauri::async_runtime::spawn_blocking(move || {
+        let _permit = permit;
+        let result = run(preparation, &receiver, &input, &local);
+        if let Ok(NativeTextFounderFrameOutcome::Retained(receipt)) = &result {
+            note_founder_archive_change(&local, receipt);
+        }
+        ((receiver, input), result)
+    })
+    .await
+    .ok()?;
+    #[cfg(test)]
+    if matches!(result, Err(V2MemberSaveRefusal::Busy)) {
+        state.native_text.founder_receive_busy.notify_one();
+    }
+    Some((held, result))
 }
 
 async fn receive_founder_frame<R: tauri::Runtime>(
@@ -820,6 +871,9 @@ async fn run_attachment<R: tauri::Runtime>(
                 }
             };
             let Some((_, publisher, _)) = frame.current_data() else {
+                // The carrier retired while this frame was queued. That hides
+                // the publisher too, but the message may still be missing.
+                source.note_unnamed_history_loss();
                 continue;
             };
             let Some((mut child, status)) = receive(state, source, frame, publisher).await else {
@@ -942,20 +996,25 @@ async fn receive(
         Some(Ok((child, status)))
     })
     .await;
-    let (child, status) = match admission {
-        // Contention that outlasted every retry may lose a valid frame. This
-        // only reorders independently authorized history work. An
-        // authentication failure below never nominates a publisher or
-        // allocates a queue entry.
-        None | Some(Err(V2MemberSaveRefusal::Busy)) => {
-            source.note_history_loss(publisher);
-            return None;
-        }
-        Some(Err(_)) => return None,
-        Some(Ok((child, status))) => (child, status?),
-    };
-    let status = finish_apply(state, source, &child.original, status).await?;
+    if refused_open_may_be_lost(&admission) {
+        // This only reorders independently authorized history work.
+        source.note_history_loss(publisher);
+        return None;
+    }
+    let (child, status) = admission?.ok()?;
+    let status = finish_apply(state, source, &child.original, status?).await?;
     Some((child, status))
+}
+
+/// Whether a frame that never opened may still have been valid. `None` means
+/// that the row could not run the open at all. An authentication failure must
+/// never nominate a publisher or allocate a queue entry.
+fn refused_open_may_be_lost<T>(admission: &Option<Result<T, V2MemberSaveRefusal>>) -> bool {
+    match admission {
+        None => true,
+        Some(Err(refusal)) => was_refused_locally(refusal),
+        Some(Ok(_)) => false,
+    }
 }
 
 async fn repair_child<R: tauri::Runtime>(
@@ -1663,6 +1722,23 @@ mod live_alert_tests {
         }
     }
 
+    /// A carrier that retires while its frame is being opened refuses it as
+    /// `Stale`. The message may be sound, so its publisher keeps a hint.
+    #[test]
+    fn a_joined_frame_refused_for_a_local_reason_keeps_its_publisher_hint() {
+        use V2MemberSaveRefusal as Refusal;
+        let refused = |refusal| refused_open_may_be_lost(&Some(Err::<(), _>(refusal)));
+        for local in [Refusal::Busy, Refusal::Stale, Refusal::Cancelled] {
+            assert!(refused(local), "{local:?}");
+        }
+        assert!(refused_open_may_be_lost::<()>(&None));
+        // A sender that failed authentication must nominate nobody.
+        for refusal in [Refusal::Failed, Refusal::Conflict] {
+            assert!(!refused(refusal), "{refusal:?}");
+        }
+        assert!(!refused_open_may_be_lost(&Some(Ok(()))));
+    }
+
     /// The archive-backed view cannot show a message that was only verified in
     /// memory. Treating it as delivered hid it, along with every reply to it.
     #[test]
@@ -1689,6 +1765,7 @@ mod live_alert_tests {
                     projection_target: target,
                     archived,
                     archive_full: false,
+                    archive_busy: false,
                 },
                 publisher,
             )
@@ -1721,6 +1798,7 @@ mod live_alert_tests {
             projection_target: target,
             archived: Some(!archive_full),
             archive_full,
+            archive_busy: false,
         };
         assert!(matches!(
             FounderFrame::received(&receipt(true), None),
@@ -1943,6 +2021,84 @@ mod contention_tests {
             wait_out_busy_archive(&clock, scope, JoinedApply::ArchiveBusy, || ready(None)).await,
             Some(JoinedApply::ArchiveUnconfirmed)
         );
+    }
+
+    /// The founder's own copy of the wait above. A sweep of the author cannot
+    /// return a message that the author wrote, so the first refusal must not
+    /// end this frame.
+    #[tokio::test]
+    async fn a_founder_repeats_a_verified_frame_while_its_archive_is_busy() {
+        use NativeTextFounderFrameOutcome::{Retained, Unresolved};
+        let action = ActionId::from_bytes([1; 32]);
+        let publisher = Some(catcoms_rt::PeerId::from_u64(7));
+        let receipt = |archived, archive_busy| {
+            Retained(NativeTextFounderReceived {
+                action,
+                projection_target: action,
+                archived: Some(archived),
+                archive_full: false,
+                archive_busy,
+            })
+        };
+        let (_, _owner, scope) = row();
+        let clock = ManualClock::new(0);
+        let frame = Arc::new(());
+        let tries = Cell::new(0);
+        {
+            let received = retry_founder_receive(&clock, scope.clone(), frame.clone(), |held| {
+                tries.set(tries.get() + 1);
+                let saved = tries.get() == 2;
+                ready(Some((held, Ok(receipt(saved, !saved)))))
+            });
+            tokio::pin!(received);
+            assert!(poll_once(received.as_mut()).await.is_none());
+            clock.advance_ms(25);
+            let (held, result) = poll_once(received.as_mut()).await.flatten().unwrap();
+            assert!(Arc::ptr_eq(&held, &frame));
+            assert!(matches!(result, Ok(Retained(saved)) if saved.archived == Some(true)));
+        }
+
+        // Lasting contention, a lost carrier and a replaced ledger can end the
+        // wait. The message was verified before, so each still leaves one
+        // refresh of its target and one hint for its publisher.
+        let endings: [fn() -> Option<FounderReceiveResult>; 3] = [
+            || None,
+            || Some(Err(V2MemberSaveRefusal::Stale)),
+            || Some(Ok(Unresolved)),
+        ];
+        for ending in endings {
+            tries.set(0);
+            let received = retry_founder_receive(&clock, scope.clone(), (), |()| {
+                tries.set(tries.get() + 1);
+                let last = if tries.get() == 1 { None } else { ending() };
+                ready(Some(((), last.unwrap_or_else(|| Ok(receipt(false, true))))))
+            });
+            tokio::pin!(received);
+            assert!(poll_once(received.as_mut()).await.is_none());
+            clock.advance_ms(FRAME_RETRY_MS);
+            let (_, result) = poll_once(received.as_mut()).await.flatten().unwrap();
+            let Ok(Retained(receipt)) = result else {
+                panic!("a verified message was reported as never received");
+            };
+            assert!(matches!(
+                FounderFrame::received(&receipt, publisher),
+                FounderFrame::Unsaved(target, peer) if target == action && peer == publisher
+            ));
+            assert_eq!(tries.get(), 2);
+        }
+
+        // Nothing was verified here, so an unauthenticated frame stays refused.
+        tries.set(0);
+        let refused = retry_founder_receive(&clock, scope, (), |()| {
+            tries.set(tries.get() + 1);
+            ready(Some(((), Err(V2MemberSaveRefusal::Failed))))
+        })
+        .await;
+        assert!(matches!(
+            refused,
+            Some(((), Err(V2MemberSaveRefusal::Failed)))
+        ));
+        assert_eq!(tries.get(), 1);
     }
 
     #[tokio::test]

@@ -124,46 +124,53 @@ async fn native_text_send_retries_capture_when_ui_credits_are_briefly_spent() {
     let root = tempfile::tempdir().unwrap();
     let (app, main, queue, found) = founded(root.path().join("vault")).await;
     let state = app.state::<AppState>();
-    let (reply, work) = unpolled_request(
-        &main,
-        &queue,
-        "send_message",
-        &native_send_args(&found, 6, "Saved after a full budget"),
-        sending::BUSY,
-    )
-    .await;
-    // The command has paid for itself. Only its capture still needs a credit.
-    let mut held = Vec::new();
-    let mut drain = || {
-        while let Ok(credit) = state.native_text.ui_budget.prepare() {
-            held.push(credit);
-        }
-    };
     let busy = &state.native_text.send_preparation_busy;
-    let _ = timeout(Duration::ZERO, busy.notified()).await;
-    drain();
-    let send = tokio::spawn(work);
-    timeout(Duration::from_secs(10), async {
-        // Background workers return their own credits. Keep the budget spent
-        // until the send itself has met it.
-        loop {
-            drain();
-            if timeout(Duration::from_millis(5), busy.notified())
-                .await
-                .is_ok()
-            {
-                break;
+    // A background worker can return a credit at the moment the send asks for
+    // one. That send succeeds at once and proves nothing, so send another.
+    for ordinal in 0..10_u8 {
+        let (reply, work) = unpolled_request(
+            &main,
+            &queue,
+            "send_message",
+            &native_send_args(&found, 60 + ordinal, "Saved after a full budget"),
+            sending::BUSY,
+        )
+        .await;
+        // The command has paid for itself. Only its capture still needs a credit.
+        let mut held = Vec::new();
+        let mut drain = || {
+            while let Ok(credit) = state.native_text.ui_budget.prepare() {
+                held.push(credit);
             }
-        }
-    })
-    .await
-    .expect("contended capture retries instead of returning the founding text");
-    drop(held);
-    timeout(Duration::from_secs(60), send)
+        };
+        let _ = timeout(Duration::ZERO, busy.notified()).await;
+        drain();
+        let send = tokio::spawn(work);
+        let contended = timeout(Duration::from_secs(60), async {
+            while !send.is_finished() {
+                drain();
+                if timeout(Duration::from_millis(5), busy.notified())
+                    .await
+                    .is_ok()
+                {
+                    return true;
+                }
+            }
+            false
+        })
         .await
-        .unwrap()
-        .unwrap();
-    let saved = found_value(reply.await.unwrap());
-    assert_eq!(saved["disposition"], "saved-local");
-    assert_eq!(saved["ordinal"], "0");
+        .expect("the send neither finished nor met the spent budget");
+        drop(held);
+        timeout(Duration::from_secs(60), send)
+            .await
+            .unwrap()
+            .unwrap();
+        let saved = found_value(reply.await.unwrap());
+        assert_eq!(saved["disposition"], "saved-local");
+        assert_eq!(saved["ordinal"], ordinal.to_string());
+        if contended {
+            return;
+        }
+    }
+    panic!("no send met the spent budget");
 }

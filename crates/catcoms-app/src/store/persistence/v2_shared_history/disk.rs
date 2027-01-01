@@ -845,6 +845,16 @@ impl SharedHistoryObservation {
     }
 }
 
+/// Another reader can hold the disk gate for a moment. This attempt has not
+/// written anything yet, so its caller may repeat it. A poisoned gate stays a
+/// lasting refusal.
+fn save_gate_refusal<T>(error: std::sync::TryLockError<T>) -> AppError {
+    match error {
+        std::sync::TryLockError::WouldBlock => AppError::ChatV2ArchiveBusy,
+        std::sync::TryLockError::Poisoned(_) => refused(),
+    }
+}
+
 fn advance_revision(revision: &mut u64) -> Result<(), AppError> {
     *revision = revision.checked_add(1).ok_or_else(refused)?;
     Ok(())
@@ -891,7 +901,7 @@ impl PreparedSharedHistorySave {
         if disk.indexed.is_some() {
             return self.commit_indexed(disk, key);
         }
-        let mut gate = disk.gate.try_lock().map_err(|_| refused())?;
+        let mut gate = disk.gate.try_lock().map_err(save_gate_refusal)?;
         disk.directory.require()?;
         advance_revision(&mut gate)?;
         let path = disk.directory.child(WAL_NAME);

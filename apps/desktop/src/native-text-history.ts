@@ -45,7 +45,9 @@ export function mergeNativeOriginalWindow(previous: OriginalWindow | null, page:
 }
 type CreateReceipt = { action: string; ordinal: string };
 const CREATE_EXTENSION_PAGES = 4;
-export type NativeReceivedTarget = { server: number; channel: string; context: string; action: string | null };
+export type NativeReceivedTarget = { server: number; channel: string; context: string; action: string | null;
+  /** Native recorded a checkpoint of the user's own message. Nothing was received. */
+  own?: true };
 export type NativeReceived = { action: string; text: string; certainty: "provisional" | "proven"; replyAllowed?: false;
   presentation?: { signer: string; presented_ms: string; reply_to: string | null; reply_admission?: string; author_admission?: string } };
 /** A signed ordinary reply depends on its exact parent Create. Count each current
@@ -149,13 +151,16 @@ function decodeBody(raw: unknown): NativeOriginal["body"] {
 
 export function decodeNativeReceivedNotice(value: unknown): NativeReceivedTarget {
   const notice = object(value);
-  fields(notice, ["server", "channel", "context", "action"]);
+  const own = Object.hasOwn(notice, "own");
+  fields(notice, ["server", "channel", "context", "action", ...(own ? ["own"] : [])]);
+  if (own && (notice.own !== true || notice.action === null)) return fail();
   if (typeof notice.server !== "number" || !Number.isSafeInteger(notice.server) || notice.server < 1) return fail();
   return {
     server: notice.server,
     channel: decimal(notice.channel, 128),
     context: hex(notice.context),
     action: notice.action === null ? null : hex(notice.action),
+    ...(own && { own: true as const }),
   };
 }
 
@@ -648,6 +653,87 @@ export function keepNewestReceived(rows: NativeReceived[], limit = NATIVE_RECEIV
   if (rows.length <= limit) return rows;
   const kept = new Set(rankReceived(rows.map(row => [row.action, claimOf(row)] as const), limit, now).slice(0, limit));
   return rows.filter(row => kept.has(row.action));
+}
+
+/** One message as the timeline orders it. `stamp` is the signed time, and `live`
+ * says that a notice brought the row rather than a scan of the archive. */
+type TimelineRow = { action: string; signer: string | undefined; stamp: string | undefined; received: boolean; live: boolean };
+
+/** Orders the messages of one open conversation.
+ *
+ * Rows go by their signed time. Nothing checks that time, so a received row that
+ * is dated past our clock plus the grace would sit at the end for as long as its
+ * date is ahead, with every new message above it. Such a row keeps a place of
+ * its own instead:
+ * - One that arrives while the conversation is open goes where it arrived.
+ * - For one that was already stored, nobody here knows when it arrived. These
+ *   rows alternate with the newest other messages, one above each. A dozen of
+ *   them then neither cover what others wrote nor drop out of sight themselves.
+ *   Rows of one signer stay in the order in which they were signed.
+ *
+ * A place is settled once the opening scan is over and does not change after
+ * that, whatever is read again. Only the order is touched here: the row still
+ * shows its signed time, and `misdated` lets the view say why it sits there. */
+export class NativeTimelineOrder {
+  // The time that a misdated row sorts by. Null until the opening scan ends.
+  private readonly places = new Map<string, bigint | null>();
+  private opened = false;
+
+  arrange<T extends TimelineRow>(rows: readonly T[], settled: boolean, now = Date.now()): (T & { misdated: boolean })[] {
+    const limit = BigInt(now + NATIVE_CLOCK_GRACE_MS);
+    const entries = rows.map(row => {
+      const signed = row.stamp === undefined ? null : BigInt(row.stamp);
+      if (row.received && signed !== null && signed > limit && !this.places.has(row.action)) {
+        // Rows that are there when the view opens say nothing about their arrival.
+        this.places.set(row.action, row.live && this.opened ? BigInt(now) : null);
+      }
+      const place = row.received ? this.places.get(row.action) : undefined;
+      return { row: { ...row, misdated: place !== undefined }, signed, at: place === undefined ? signed : place, open: place === null };
+    });
+    this.opened = true;
+    this.fill(entries, limit, BigInt(now));
+    if (settled) for (const entry of entries) if (entry.open) this.places.set(entry.row.action, entry.at);
+    // One sender can date any number of rows ahead. Forget the oldest places
+    // long after native has let go of their rows.
+    for (const action of this.places.keys()) {
+      if (this.places.size <= 2 * NATIVE_RECEIVED_LIMIT) break;
+      this.places.delete(action);
+    }
+    return entries.sort((a, b) => {
+      // Historical replies without a signed time sort last.
+      if (a.at === null || b.at === null) {
+        if (a.at !== b.at) return a.at === null ? 1 : -1;
+      } else if (a.at !== b.at) return a.at < b.at ? -1 : 1;
+      // A place names the message that the row sits just above.
+      else if (a.row.misdated !== b.row.misdated) return a.row.misdated ? -1 : 1;
+      else if (a.signed !== b.signed) return a.signed! < b.signed! ? -1 : 1;
+      return a.row.action < b.row.action ? -1 : Number(a.row.action !== b.row.action);
+    }).map(entry => entry.row);
+  }
+
+  /** Give every row without a place the message that it sits above. */
+  private fill(entries: { row: TimelineRow & { misdated: boolean }; signed: bigint | null; at: bigint | null; open: boolean }[],
+    limit: bigint, now: bigint) {
+    const waiting = entries.filter(entry => entry.open);
+    if (!waiting.length) return;
+    const slots = entries.filter(entry => !entry.row.misdated && entry.at !== null && entry.at <= limit).map(entry => entry.at!)
+      .sort((a, b) => a < b ? -1 : Number(a > b));
+    // A wider window brings in rows that were signed before those on screen, so
+    // they must stay above them.
+    const first = new Map<string | undefined, bigint>();
+    for (const { row, at, open } of entries) {
+      if (!row.misdated || open || at === null) continue;
+      const known = first.get(row.signer);
+      if (known === undefined || at < known) first.set(row.signer, at);
+    }
+    let next = slots.length - 1;
+    for (const entry of waiting.sort((a, b) => a.signed === b.signed ? (a.row.action < b.row.action ? 1 : -1) : a.signed! < b.signed! ? 1 : -1)) {
+      const above = first.get(entry.row.signer);
+      while (next >= 0 && above !== undefined && slots[next] >= above) next--;
+      entry.at = next >= 0 ? slots[next--] : above ?? slots[0] ?? now;
+      first.set(entry.row.signer, entry.at);
+    }
+  }
 }
 
 const sameList = (a: readonly unknown[], b: readonly unknown[]) => a.length === b.length && a.every((value, at) => value === b[at]);

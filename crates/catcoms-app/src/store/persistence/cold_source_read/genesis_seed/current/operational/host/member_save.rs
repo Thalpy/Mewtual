@@ -204,6 +204,27 @@ impl From<&MemberOutboxError> for V2MemberSaveRefusal {
     }
 }
 
+impl V2MemberSaveRefusal {
+    /// Name a store error for a caller that may retry. Only errors that are typed as brief
+    /// where they arise become retryable. A generic refusal can also mean a bad signature or
+    /// lost membership, so the caller names what every other error means at its step.
+    pub(in crate::store) fn from_store(error: &AppError, otherwise: Self) -> Self {
+        match error {
+            AppError::ChatV2RegistryBusy | AppError::ChatV2ArchiveBusy => Self::Busy,
+            AppError::ChatV2ReceiveCapacity => Self::ReceiveCapacity,
+            _ => otherwise,
+        }
+    }
+
+    /// Keep a brief refusal and report every other one as `otherwise`.
+    pub(in crate::store) fn busy_or(self, otherwise: Self) -> Self {
+        match self {
+            Self::Busy => Self::Busy,
+            _ => otherwise,
+        }
+    }
+}
+
 /// The stable member-outbox context of this host's original owner, from historical DATA only:
 /// the mounted layout, the canonical identity of the EXACT authenticated original pin
 /// ciphertext, the Profile ID, its initial tenure, the Profile's creation nonce (never the local
@@ -1884,5 +1905,52 @@ impl<T, R> PreparedV2TextHost<T, R> {
     #[cfg(windows)]
     pub(in crate::store) fn drop_member_lane_for_test(&mut self) {
         drop(self.member.take());
+    }
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+
+    #[test]
+    fn only_typed_brief_store_errors_ask_for_a_retry() {
+        use V2MemberSaveRefusal as Refusal;
+        for otherwise in [Refusal::Failed, Refusal::Unavailable, Refusal::Stale] {
+            for (error, expected) in [
+                (AppError::ChatV2RegistryBusy, Refusal::Busy),
+                (AppError::ChatV2ArchiveBusy, Refusal::Busy),
+                (AppError::ChatV2ReceiveCapacity, Refusal::ReceiveCapacity),
+                // A generic refusal can hide a bad signature or lost
+                // membership, so it must never look worth repeating.
+                (refused(), otherwise),
+                (AppError::ChatV2MemberRequestConflict, otherwise),
+                (AppError::ChatV2MembershipRemoved, otherwise),
+                (AppError::ChatV2LocalDeparture, otherwise),
+            ] {
+                assert_eq!(Refusal::from_store(&error, otherwise), expected, "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_short_outbox_payment_stays_busy_and_other_refusals_do_not() {
+        use V2MemberSaveRefusal as Refusal;
+        for brief in [MemberOutboxRefusal::Busy, MemberOutboxRefusal::Payment] {
+            let error = MemberOutboxError::from(brief);
+            assert_eq!(
+                Refusal::from(&error).busy_or(Refusal::Failed),
+                Refusal::Busy
+            );
+        }
+        for lasting in [
+            MemberOutboxRefusal::Incomplete,
+            MemberOutboxRefusal::Foreign,
+        ] {
+            let error = MemberOutboxError::from(lasting);
+            assert_eq!(
+                Refusal::from(&error).busy_or(Refusal::Failed),
+                Refusal::Failed
+            );
+        }
     }
 }

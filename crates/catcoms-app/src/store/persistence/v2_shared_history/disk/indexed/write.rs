@@ -20,7 +20,7 @@ impl SharedHistoryDisk {
         original: &AssembledActionOriginal,
         rng: &mut impl CryptoRngCore,
     ) -> Result<(Zeroizing<Vec<u8>>, Option<PreparedIndexedSave>), AppError> {
-        let _gate = self.gate.try_lock().map_err(|_| refused())?;
+        let _gate = self.gate.try_lock().map_err(save_gate_refusal)?;
         self.indexed_clean()?;
         let (mut head_file, head) = self.indexed_head(key)?;
         if let Some((_, saved_admission, saved)) =
@@ -585,7 +585,7 @@ impl PreparedSharedHistorySave {
         disk: &SharedHistoryDisk,
         key: &[u8; 32],
     ) -> Result<SelectedHistoryRecord, AppError> {
-        let mut gate = disk.gate.try_lock().map_err(|_| refused())?;
+        let mut gate = disk.gate.try_lock().map_err(save_gate_refusal)?;
         advance_revision(&mut gate)?;
         if self.indexed_retiring {
             let retiring = disk
