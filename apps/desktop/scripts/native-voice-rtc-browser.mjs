@@ -1,6 +1,7 @@
 // Run with node scripts/native-voice-rtc-browser.mjs after npm ci.
 // Default mode uses a stub signalling transport and synthetic microphones.
 // Add --video for cameras. --group uses a fixed trio. --room exercises joining and leaving.
+// --lan runs one audio endpoint per host with --native-stdio and MEWTUAL_LAN_ROLE.
 // --native-stdio is reserved for the Rust vault harnesses. It passes private
 // SDP via the owned debugger and anonymous pipes. Never log descriptions.
 import { createInterface } from "node:readline";
@@ -14,11 +15,16 @@ import { build } from "esbuild";
 import { ownedDebuggerEndpoint } from "./flow-processes.mjs";
 import { ownedRtcBrowserCleanup, installRtcBrowserSignals } from "./voice-rtc-browser-process.mjs";
 
+const lan = process.argv.includes("--lan");
+const role = process.env.MEWTUAL_LAN_ROLE;
 const group = process.argv.includes("--group");
-const room = process.argv.includes("--room");
+const room = lan || process.argv.includes("--room");
 if (group && room) throw new Error("Choose either group or room");
 const native = process.argv.includes("--native-stdio");
 const video = process.argv.includes("--video");
+if (lan && (!native || video || !["founder", "joiner"].includes(role))) {
+  throw new Error("Expected an audio-only native LAN harness with an explicit role");
+}
 if (native && (process.stdin.isTTY || process.stdout.isTTY)) throw new Error("Expected vault harness");
 const lines = native ? createInterface({ input: process.stdin }) : null;
 const replies = lines?.[Symbol.asyncIterator]();
@@ -28,6 +34,7 @@ const desktop = fileURLToPath(new URL("..", import.meta.url));
 const target = fileURLToPath(new URL("../../../target/", import.meta.url));
 const sleep = ms => new Promise(yes => setTimeout(yes, ms));
 const browserPath = [process.env.EDGE_PATH, process.env.CHROME_PATH,
+  "/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/microsoft-edge",
   "C:/Program Files/Google/Chrome/Application/chrome.exe",
   "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe",
   "C:/Program Files/Microsoft/Edge/Application/msedge.exe",
@@ -91,7 +98,7 @@ async function relay({ payload, executionContextId }) {
   if (room) {
     const context = roomContexts.get(value.id);
     executionContextId = context?.executionContextId;
-    console.error("Room bridge", context?.index, context?.action, value.reply?.phase ?? (value.error === "Voice busy." ? "busy" : "other"), value.reply?.members?.length ?? "-");
+    if (!lan) console.error("Room bridge", context?.index, context?.action, value.reply?.phase ?? (value.error === "Voice busy." ? "busy" : "other"), value.reply?.members?.length ?? "-");
     if (!roomContexts.delete(value.id)) throw new Error("Unknown room response");
   } else {
     const { index, action } = JSON.parse(payload);
@@ -105,7 +112,11 @@ async function relay({ payload, executionContextId }) {
 }
 
 try {
-  browser = spawn(browserPath, ["--headless=new", "--mute-audio", "--no-first-run", "--no-default-browser-check",
+  // The LAN test needs the browser's ordinary microphone-authorized host
+  // gathering path. Use Chromium's synthetic devices in this isolated test
+  // profile only. The page also checks the fake input before opening it.
+  const fakeMedia = lan ? ["--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream"] : [];
+  browser = spawn(browserPath, [...fakeMedia, "--headless=new", "--mute-audio", "--no-first-run", "--no-default-browser-check",
     "--disable-extensions", "--disable-background-networking", "--disable-component-update", "--disable-background-timer-throttling", "--disable-renderer-backgrounding",
     "--disable-backgrounding-occluded-windows", "--remote-debugging-port=0", "--user-data-dir=" + profile, url,
   ], { windowsHide: true, stdio: "ignore" });
@@ -322,10 +333,21 @@ try {
     }
   }
 
-  const check = room ? (await import("./native-room-browser.mjs")).checkRoom
+  const check = lan ? (await import("./native-lan-browser.mjs")).checkLan
+    : room ? (await import("./native-room-browser.mjs")).checkRoom
     : group ? (await import("./native-group-browser.mjs")).checkGroup : checkMedia;
-  const result = await evaluate(`(${check.toString()})(${native},${video})`);
-  if (group || room) assert.equal(result, true);
+  const args = lan ? JSON.stringify(role) : `${native},${video}`;
+  const result = await evaluate(`(${check.toString()})(${args})`);
+  if (lan) {
+    // The only allowed diagnostics are locally generated counters, protocol
+    // names and fixed stages. Do not emit the underlying WebRTC stats.
+    console.error("LAN audio", role, result?.stage);
+    console.error("LAN RTP packets received", result?.received, "sent", result?.sent);
+    for (const field of ["dtlsState", "dtlsCipher", "srtpCipher"]) {
+      if (result?.[field]) console.error("LAN", field, result[field]);
+    }
+    assert.equal(result?.ok, true);
+  } else if (group || room) assert.equal(result, true);
   else assert.deepEqual(result, {
     tones: [440, 880], mutedAndResumed: true, failures: [], devicesStopped: true, playbackReleased: true, bothEnded: true,
     videoChecked: video, camerasStopped: true, screensReleased: true,
