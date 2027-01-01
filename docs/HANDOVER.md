@@ -620,7 +620,8 @@ member while it rests moves the own outbox forward, at most once for each comple
 archive sweep. A loss during the last pages of an own-outbox sweep still waits for
 the next whole archive. The author must have approved the founder's contact. Members who only joined by
 invite are still not covered and still refuse. Progress through a long outbox
-lasts only for one connection. A slice ends after about eight pages and leaves
+lasts until the connection or the group's selected governing head changes, so every
+admitted or removed member starts it over. A slice ends after about eight pages and leaves
 its open sweep to other holders, then continues from the same position. After 256
 pages in all, the holder's whole archive is swept again before the walk goes on.
 

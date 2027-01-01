@@ -125,7 +125,8 @@ struct Lists {
     own_failures: u8,
     own_step: OwnStep,
     // The walk has offered every position below this one. The holder keeps
-    // nothing for it, so it stays usable for as long as this connection does.
+    // nothing for it, so it stays usable for as long as this `Peer` does. A new
+    // connection or a changed governing head replaces that.
     own_resume: u64,
     // This sweep has already looked at the newest posts up to this position.
     own_newest: u64,

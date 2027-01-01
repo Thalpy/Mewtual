@@ -460,7 +460,8 @@ cost only a local check, and one turn can pass several of them. A slice ends aft
 eight pages. The founder then gives the open sweep to other holders and continues
 from the same position after five seconds. Each slice first asks for the current
 end, so posts added since are looked at before the walk goes on. The position
-lasts only for one connection. After 256 pages in all, the holder's archive has
+lasts until the connection or the group's selected governing head changes, for
+example when a member joins. After 256 pages in all, the holder's archive has
 its next turn. A brief refusal gets three short retries before the walk starts
 over. An own-outbox page never confirms a second copy.
 

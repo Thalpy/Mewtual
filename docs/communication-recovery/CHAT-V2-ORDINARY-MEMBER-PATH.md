@@ -334,8 +334,9 @@ finishes. One physical page read remains in flight across view changes.
 A Busy body leaves the cursor unchanged while earlier confirmed deletions
 in that page still retire their live copies.
 
-The worker scans one approved author's outbox at a time. It can resume a
-paused slice on the same lease and safely starts again after a restart.
+The worker interleaves the sweeps of its approved contacts. An own-outbox walk
+keeps its position when its page is released or expires, and the next first page
+repeats every check. A restart of the app safely starts it over.
 The semantic ledger still limits this traversal to 64 actions and 1 MiB.
 An absent local ancestor or a chain beyond the stage's capacity defers that
 action. Persisted frontiers, retry without a reachable author and bounded

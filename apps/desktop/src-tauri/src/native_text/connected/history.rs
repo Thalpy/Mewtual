@@ -943,8 +943,9 @@ impl PeerSweep {
                 }
             }
             // An expired page offers nothing, so it can have unread entries.
-            // Open that slice again. A page that was fully read or skipped
-            // stands at its last entry and keeps the position.
+            // Open that slice again. A full page that was read or skipped
+            // stands at its last entry and keeps the position. A short page
+            // looks unread here, which only reads that one slice again.
             OwnWalk::Ascending if (self.next_entry as u64) < OWN_PAGE_SPAN => {
                 self.resume = self.resume.saturating_sub(OWN_PAGE_SPAN);
             }

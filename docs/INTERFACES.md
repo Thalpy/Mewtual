@@ -38,7 +38,11 @@ These notices are ephemeral. The exact save receipt still controls success.
 
 `found_server` refuses `isDm: true` in Chat V2 with "Direct messages are not
 available in Chat V2 yet." It does so before it checks the request ID and before
-anything is saved. Other setup errors ask for a retry with the same request. An
+anything is saved. Two more refusals are final for that request: "Invalid server
+details." and "You can create one Chat V2 server in this vault." with its reason. "This
+group is saved. Close Mewtual and open it again to finish its setup." means that the
+server is active and only a new mount can open its review storage. The remaining
+setup errors ask for a retry with the same request. An
 error after the Pending row was saved, and before the server is active, adds "Keep
 Mewtual open until setup finishes. Closing it first can leave this vault unable to
 open." So does a failed save of that row, because the row may be saved already.

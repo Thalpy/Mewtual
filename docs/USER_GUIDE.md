@@ -138,7 +138,8 @@ for outstanding V2 requests. Retry only when the conversation is available.
 After an interrupted group creation, choose **Resume creating** on the start screen
 to continue with the saved group name. Keep Mewtual open until the group appears,
 because resuming works only while the app stays open. A line beside the button
-reminds you. If it closes or crashes after
+reminds you. The one exception is an error that says the group is saved and asks you
+to close Mewtual and open it again. Otherwise, if it closes or crashes after
 setup has begun to save the group, this version cannot open the vault again. It tells
 you that your vault secret is correct and that creating a server was interrupted. The
 vault stays locked and its files are kept. Unlocking alone won't create a group.
