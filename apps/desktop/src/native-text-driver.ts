@@ -25,6 +25,9 @@ export type NativeTextDriverDependencies = {
   createFinished?(intent: NativeTextCreateIntent, action: string | null): void;
   /** The exact native receipt proves local durability before retry cleanup. */
   createSaved?(intent: NativeTextCreateIntent, action: string): void;
+  /** The same receipt for an edit or deletion, also before the cleanup. From here
+   * on the text that was on screen is out of date. */
+  mutationSaved?(intent: NativeTextMutationIntent): void;
   /** Ephemeral only. Never persist a refusal or treat one as a receipt. */
   saveIssue?(token: string, issue: NativeSaveIssue | null): void;
   token(): string;
@@ -128,6 +131,7 @@ export function createNativeTextDriver(deps: NativeTextDriverDependencies) {
       throw new Error("The message reply could not be confirmed. Retry the same message.");
     }
     if (intent.kind === "create") deps.createSaved?.(intent, response.message_id);
+    else deps.mutationSaved?.(intent);
     const cleanupPending = await complete(intent);
     return deps.current() ? { disposition: "saved-local", action: response.message_id, ordinal: response.ordinal, cleanupPending } : null;
   }

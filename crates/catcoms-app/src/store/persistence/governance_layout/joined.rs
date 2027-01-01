@@ -55,6 +55,36 @@ fn retire_declaration_claim(claim: &Path) -> std::io::Result<()> {
     fs::remove_file(claim)
 }
 
+/// Test only: the state in which one caller finds the archive mount.
+#[cfg(all(test, any(windows, target_os = "linux")))]
+#[derive(Clone, Copy, Debug)]
+pub(in crate::store) enum HistoryMountFault {
+    /// Another reader holds it for a moment.
+    Held,
+    /// A reader panicked while it held the mount.
+    Poisoned,
+}
+
+// The second value counts the mount checks that still pass before the fault.
+#[cfg(all(test, any(windows, target_os = "linux")))]
+std::thread_local! {
+    static HISTORY_MOUNT_FAULT: std::cell::Cell<Option<(HistoryMountFault, usize)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Test only: let one mount check inside `run` meet `fault`, after `earlier`
+/// checks that pass. The flag says whether that check was reached.
+#[cfg(all(test, any(windows, target_os = "linux")))]
+pub(in crate::store) fn with_history_mount_fault_for_test<T>(
+    fault: HistoryMountFault,
+    earlier: usize,
+    run: impl FnOnce() -> T,
+) -> (T, bool) {
+    HISTORY_MOUNT_FAULT.set(Some((fault, earlier)));
+    let result = run();
+    (result, HISTORY_MOUNT_FAULT.take().is_none())
+}
+
 /// Kept by the unique native startup continuation before any Source is exposed.
 /// The existing governance seed name is the predecessor-visible first claim.
 pub(in crate::store) struct JoinedPinDeclaration {
@@ -953,6 +983,10 @@ impl ServerStore {
     /// `ChatV2ArchiveBusy` means another reader holds the mount for a moment,
     /// not that there is no archive.
     pub(in crate::store) fn has_mounted_shared_history(&self) -> Result<bool, AppError> {
+        #[cfg(all(test, any(windows, target_os = "linux")))]
+        if let Some(answer) = self.faulted_history_mount_for_test() {
+            return answer;
+        }
         Ok(self
             .shared_history_mount
             .try_lock()
@@ -961,6 +995,35 @@ impl ServerStore {
                 std::sync::TryLockError::Poisoned(_) => denied(),
             })?
             .is_some())
+    }
+
+    /// Put the real mount into the chosen state for one check, so that the
+    /// check itself names the error its callers see.
+    #[cfg(all(test, any(windows, target_os = "linux")))]
+    fn faulted_history_mount_for_test(&self) -> Option<Result<bool, AppError>> {
+        let (fault, earlier) = HISTORY_MOUNT_FAULT.take()?;
+        if earlier > 0 {
+            HISTORY_MOUNT_FAULT.set(Some((fault, earlier - 1)));
+            return None;
+        }
+        Some(match fault {
+            HistoryMountFault::Held => {
+                let _held = self.shared_history_mount.lock().unwrap();
+                self.has_mounted_shared_history()
+            }
+            HistoryMountFault::Poisoned => {
+                let poisoned: std::thread::Result<()> =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let _held = self.shared_history_mount.lock().unwrap();
+                        // Poisons like a panic, without its message in the log.
+                        std::panic::resume_unwind(Box::new(()))
+                    }));
+                assert!(poisoned.is_err());
+                let answer = self.has_mounted_shared_history();
+                self.shared_history_mount.clear_poison();
+                answer
+            }
+        })
     }
 
     pub(in crate::store) fn selected_joined_pin_context_data(

@@ -1371,7 +1371,7 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
             }
             let saved = saved.map_err(|error| match error {
                 AppError::ChatV2MemberRequestConflict => Refusal::Conflict,
-                _ => Refusal::Failed,
+                error => Refusal::from_store(&error, Refusal::Failed),
             })?;
             if let Some((action, ordinal)) = saved {
                 return Ok(V2MemberSaveOutcome::Saved { action, ordinal });

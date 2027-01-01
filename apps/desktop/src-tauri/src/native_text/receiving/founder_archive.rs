@@ -15,6 +15,8 @@ use catcoms_app::store::{
 use std::collections::VecDeque;
 use tokio::task::JoinSet;
 
+// How long one archive turn may hold its place while it captures the row.
+const ROW_CAPTURE_WINDOW: Duration = Duration::from_millis(25);
 const TURN_MS: u64 = 1_000;
 const RETRY_MS: u64 = 5_000;
 const MAX_QUIET_MS: u64 = 60_000;
@@ -504,6 +506,8 @@ struct Reply {
 struct Walk {
     copy: Option<crate::native_text::copy_receipts::Probe>,
     replies: Vec<NativeTextFounderDependencyResponse>,
+    /// The verified message on top of `replies` that a busy archive refused.
+    unsaved: Option<ActionId>,
     wire: JoinSet<Option<NativeTextFounderDependencyResponse>>,
     remaining: usize,
     deadline: u64,
@@ -511,11 +515,29 @@ struct Walk {
     offered_again: bool,
 }
 
+/// Put a verified reply back when only a busy archive kept it from being saved.
+/// Its next turn saves it before the child that waits below it, without asking
+/// the holder again. The reply's own window and the walk's deadline still end
+/// the wait. Returns the message that is still owed to the archive.
+fn keep_unsaved<T>(
+    replies: &mut Vec<T>,
+    response: T,
+    current: bool,
+    receipt: &NativeTextFounderReceived,
+) -> Option<ActionId> {
+    if !receipt.archive_busy || !current {
+        return None;
+    }
+    replies.push(response);
+    Some(receipt.action)
+}
+
 impl Walk {
     fn new(exchange: NativeTextFounderDependencyExchange, page_deadline: u64) -> Self {
         let mut walk = Self {
             copy: None,
             replies: Vec::with_capacity(DEPENDENCIES_PER_FRAME),
+            unsaved: None,
             wire: JoinSet::new(),
             remaining: DEPENDENCIES_PER_FRAME,
             deadline: page_deadline.min(SystemClock.monotonic_ms().saturating_add(WALK_MS)),
@@ -635,6 +657,11 @@ impl Recovery {
 
     pub(super) fn is_due(&self, now: u64) -> bool {
         now >= self.due
+    }
+
+    /// A verified message that this walk will try to save again.
+    pub(super) fn unsaved(&self) -> Option<ActionId> {
+        self.walk.as_ref()?.unsaved
     }
 
     pub(super) async fn turn<R: tauri::Runtime>(
@@ -1030,6 +1057,7 @@ impl Recovery {
                     "founder archive retained {:?}: {:?}",
                     receipt.action, receipt.archived
                 );
+                // Count the waiting child before this reply may go back above it.
                 let child_waits = !walk.replies.is_empty();
                 if may_offer_again(child_waits, receipt.archive_new_record, walk.offered_again) {
                     if let Some(page) = &mut self.active {
@@ -1037,12 +1065,18 @@ impl Recovery {
                         walk.offered_again = true;
                     }
                 }
-                if child_waits {
+                let current = response.is_current_cached();
+                walk.unsaved = keep_unsaved(&mut walk.replies, response, current, &receipt);
+                if !walk.replies.is_empty() {
                     self.walk = Some(walk);
                 }
-                source
-                    .notify_received(app, state, Some(receipt.projection_target))
-                    .await;
+                // The window hears of this message once: here when it is saved,
+                // or from the archive reconciliation when this walk ends first.
+                if !receipt.archive_busy {
+                    source
+                        .notify_received(app, state, Some(receipt.projection_target))
+                        .await;
+                }
             }
             Ok(NativeTextFounderFrameOutcome::NeedsDependency(exchange)) if may_follow => {
                 #[cfg(test)]
@@ -1248,6 +1282,52 @@ fn a_frame_lost_during_a_sweep_brings_its_holder_back_without_backoff() {
     assert!(!recovery.unnamed_during_sweep.take(holder));
     recovery.answer_unnamed_loss(UNNAMED_LOSS_INTERVAL_MS);
     assert!(recovery.unnamed_during_sweep.take(holder));
+}
+
+/// The fetched parent is verified but another reader holds the archive. It must
+/// be saved on a later turn, ahead of its child, and without a second request.
+#[cfg(test)]
+#[test]
+fn a_reply_that_met_a_busy_archive_is_saved_before_its_child() {
+    let parent = ActionId::from_bytes([1; 32]);
+    let other = ActionId::from_bytes([2; 32]);
+    let receipt = |archived, archive_busy| NativeTextFounderReceived {
+        action: parent,
+        projection_target: parent,
+        archived: Some(archived),
+        archive_new_record: archived,
+        archive_full: false,
+        archive_busy,
+    };
+    let work = server_table::NativeMemberWork::new();
+    assert_eq!(work.reserve_archive_change(parent, parent), Some(true));
+    let pending = work.pending_archive_changes();
+
+    let mut replies = vec!["child"];
+    let owed = keep_unsaved(&mut replies, "parent", true, &receipt(false, true));
+    assert_eq!(owed, Some(parent));
+    assert_eq!(replies, ["child", "parent"]);
+    // The window is told when this message is saved. Reconciling it between
+    // two tries would tell it once more for each of them.
+    assert_eq!(next_unsettled(&pending, 0, owed), None);
+    assert_eq!(work.reserve_archive_change(other, other), Some(true));
+    let both = work.pending_archive_changes();
+    assert_eq!(next_unsettled(&both, 0, owed), Some(1));
+
+    let reply = replies.pop().unwrap();
+    let owed = keep_unsaved(&mut replies, reply, true, &receipt(true, false));
+    assert_eq!(owed, None);
+    assert_eq!(replies, ["child"]);
+
+    // An expired reply is not kept, so the walk can end. Reconciliation then
+    // has the message again and tells the window.
+    let owed = keep_unsaved(&mut replies, "parent", false, &receipt(false, true));
+    assert_eq!(owed, None);
+    assert_eq!(replies, ["child"]);
+    assert_eq!(next_unsettled(&pending, 0, owed), Some(0));
+    // A write with an unknown result is not a brief refusal.
+    let owed = keep_unsaved(&mut replies, "parent", true, &receipt(false, false));
+    assert_eq!((owed, replies.len()), (None, 1));
 }
 
 /// Anyone on the topic can cause unnamed losses for as long as they like. An
@@ -1781,7 +1861,7 @@ impl Recovery {
         let mut negative = source.negative();
         let capture_window =
             Duration::from_millis(deadline.saturating_sub(SystemClock.monotonic_ms()))
-                .min(ROW_RETRY_DELAY);
+                .min(ROW_CAPTURE_WINDOW);
         let prepared = tokio::select! {
             biased;
             _ = negative.cancelled() => return None,

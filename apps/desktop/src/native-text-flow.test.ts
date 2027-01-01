@@ -343,6 +343,132 @@ test("a notice for a message with an edit under way does not keep its old text",
   app.done();
 });
 
+const turn = () => new Promise<void>(resolve => setImmediate(resolve));
+
+for (const [change, kind] of [["an edit", "edit"], ["a deletion", "delete"], ["a deletion that was already seen", "delete"]] as const) {
+  const seen = change.endsWith("seen");
+  test(`${change} that is saved leaves no old text on screen while the next change is still sending`, async () => {
+    const scope = { server: 7, channel: "9", expectedContext: context };
+    const app = await openChat({ version: 4, nativeTextIntents: {
+      [id(1)]: { kind, token: id(1), ...scope, messageId: own.action, expectedRevision: own.action,
+        ...(kind === "edit" && { text: "edited" }) },
+      [id(2)]: { kind: "create", token: id(2), ...scope, text: "next" },
+    } });
+    await openOwn(app);
+    const settled = kind === "edit" ? selected("pending", "edited") : { ...selected("pending"), item: null };
+    if (seen) {
+      app.nativeOwnHistory(settled);
+      await app.nativeReadOwn(own.action);
+    }
+    assert.deepEqual(app.nativeChanging(context), [own.action], "its controls wait while the change is queued");
+    assert.deepEqual(app.nativeChanging("06".repeat(32)), []);
+
+    const sending = deferred<unknown>();
+    app.answer(async args => args.messageId ? { ...savedReply(args), message_id: id(3), ordinal: "1" } : sending.promise);
+    const retry = app.nativeRetry();
+    await turn();
+    assert.equal(app.state().submissions.length, 2, "the second change holds the loop open");
+    assert.deepEqual(app.nativeChanging(context), []);
+    const gone = (when: string) => {
+      const shown = app.nativeOwn().messages[own.action];
+      if (seen) assert.equal(shown.item, null, `a deleted row stays hidden ${when}`);
+      else assert.equal(shown, undefined, `the old text is gone ${when}`);
+    };
+    gone("at once");
+    await app.receiveNotice(checkpoint);
+    gone("after native's own notice");
+
+    app.nativeHistory({ backend: "text-v2", scope: "own-saved-originals", next: "1", end_exclusive: "1", items: [own] });
+    app.nativeOwnHistory(settled, settled);
+    sending.resolve({ backend: "text-v2", retry_token: id(2), disposition: "uncertain" });
+    await retry;
+    await app.nativeReadOwn(own.action);
+    assert.equal(app.nativeOwn().messages[own.action].item?.text ?? null, kind === "edit" ? "edited" : null);
+    app.done();
+  });
+}
+
+for (const kind of ["edit", "delete"] as const) {
+  test(`a direct ${kind} takes the old text away before the journal cleanup is saved`, async () => {
+    const app = await openChat();
+    await openOwn(app);
+    app.answer(async args => ({ ...savedReply(args), message_id: id(3), ordinal: "1" }));
+    const cleanup = deferred();
+    app.holdSave(Promise.resolve());
+    app.holdSave(cleanup.promise);
+    const changing = app.nativeChange(own.action, own.action, kind === "edit" ? "edited" : null);
+    await turn();
+    assert.equal(app.state().submissions.length, 1);
+    assert.deepEqual(app.state().nativeTextIntents, {}, "the cleanup is under way");
+    assert.equal(app.nativeOwn().messages[own.action], undefined);
+    await app.receiveNotice(checkpoint);
+    assert.equal(app.nativeOwn().messages[own.action], undefined, "a notice does not put it back");
+    app.nativeOwnHistory(kind === "edit" ? selected("pending", "edited") : { ...selected("pending"), item: null });
+    cleanup.resolve();
+    await changing;
+    assert.equal(app.nativeOwn().messages[own.action].item?.text ?? null, kind === "edit" ? "edited" : null);
+    app.done();
+  });
+}
+
+for (const unreadable of [false, true]) {
+  test(`a deletion after the scan brings the next row into the window${unreadable ? ", also past one that cannot be read" : ""}`, async () => {
+    const app = await openChat();
+    const stored: Map<string, unknown> = records(80);
+    const at = (ms: number) => id(Array.from({ length: 80 }, (_, n) => n).find(n => (n * 7919) % 80 + 1 === ms)!);
+    serve(app, stored);
+    await app.nativeArchiveRefresh();
+    await finishScan(app);
+    assert.deepEqual(shownTimes(app), newestTimes(80, 64));
+    assert.equal(app.archive().fill, false);
+
+    stored.delete(at(80));
+    if (unreadable) stored.set(at(16), { malformed: true });
+    serve(app, stored);
+    app.nativeHistory({ backend: "text-v2", scope: "received-live", item: null });
+    await app.receiveNotice({ server: 7, channel: "9", context, action: at(80) });
+    assert.deepEqual(app.archive().wanted, [at(16)]);
+    assert.equal(app.archive().fill, true, "the pane is asked to read it");
+    const reads = await archiveReads(app, () => finishScan(app));
+    assert.deepEqual(app.archive().wanted, [], "nothing is left open, so places are fixed again");
+    if (!unreadable) {
+      assert.deepEqual(reads, { bodies: 1, pages: 0 });
+      assert.deepEqual(shownTimes(app), newestTimes(79, 64));
+      assert.equal(app.archive().gaps.missing, false, "a deleted message is not a missing one");
+    } else {
+      assert.deepEqual(shownTimes(app), [...newestTimes(79, 63), 15]);
+      let turns = 0;
+      for (; app.archive().retry && turns < 20; turns++) await app.nativeArchiveRefresh(true);
+      assert.ok(turns < 10, "the automatic reads end");
+      assert.equal(app.archive().gaps.missing, true);
+      assert.deepEqual(app.archive().gaps.skipped, []);
+      assert.equal(app.archive().fill, false);
+    }
+    app.done();
+  });
+}
+
+test("the timeline order of a conversation outlives its pane, and never reaches another conversation", async () => {
+  const source = readFileSync(new URL("./App.svelte", import.meta.url), "utf8");
+  assert.ok(source.includes("order={nativeTimelineOrder(activeServerId, cur.active, cur.context)}"), "App hands its order to the pane");
+  assert.match(source, /function nativeTimelineOrder\([^{]*\{[^}]*\n {4}void nativeArchive;/, "a reset also reaches a pane that stays mounted");
+  const app = await openChat();
+  const order = app.timelineOrder(7, "9", context);
+  assert.equal(app.timelineOrder(7, "9", context), order, "a pane that is mounted again finds its places");
+  serve(app, records(8));
+  await app.nativeArchiveRefresh();
+  await rescan(app);
+  assert.equal(app.timelineOrder(7, "9", context), order, "a rescan keeps them too");
+  // Without an archive there is nothing to reset, so the address decides alone.
+  const other = app.timelineOrder(8, "10", "06".repeat(32));
+  assert.notEqual(other, order);
+  assert.notEqual(app.timelineOrder(7, "9", context), order, "only one conversation is remembered");
+  const again = app.timelineOrder(7, "9", context);
+  app.lock();
+  assert.notEqual(app.timelineOrder(7, "9", context), again, "a lock drops the order with the archive");
+  app.done();
+});
+
 test("a draining outbox neither looks for received copies nor restarts the archive scan", async () => {
   const app = await openChat();
   await openOwn(app);

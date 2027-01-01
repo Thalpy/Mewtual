@@ -298,6 +298,13 @@ direct connectivity restricted. Exercise full archives and cold recovery at
 There is no always-online mailbox. Peers still need overlapping connectivity
 with an eligible holder.
 
+Two limits of the chat window are known and left for later:
+
+- The place on screen can move when only received history grows after "Earlier
+  messages".
+- The first opening of a long chat reads every archived message in the
+  background to learn its time.
+
 ## V2 server profiles
 
 The bottom-left avatar opens the per-server profile editor. Save keeps the full
@@ -2613,9 +2620,10 @@ Recovery is not implemented and needs an owner's decision:
 
 The tests written for this change cover a creation stopped after the Pending
 save, each permitted and refused network file, and an activated or restored
-index. They have not been run yet. A process stopped during `prepare_founder`,
-with partly written founder journals, has not been tried through the cold
-opener. It may still get the ordinary refusal.
+index. They pass on Windows, as do the desktop tests for the advice to keep the
+app open. A process stopped during `prepare_founder`, with partly written
+founder journals, has not been tried through the cold opener. It may still get
+the ordinary refusal.
 
 ## Native vaults with two Chat V2 founder rows
 

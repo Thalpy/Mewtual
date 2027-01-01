@@ -125,6 +125,12 @@ impl SharedHistoryDisk {
         })
     }
 
+    /// Test only: the lock a publication holds while it works outside the mount.
+    #[cfg(all(test, any(windows, target_os = "linux")))]
+    pub(in crate::store::persistence) fn gate_for_test(&self) -> Arc<Mutex<u64>> {
+        self.gate.clone()
+    }
+
     /// Seal the WAL once so a short write can resume on the same held file.
     pub(in crate::store::persistence) fn prepare_save(
         &self,

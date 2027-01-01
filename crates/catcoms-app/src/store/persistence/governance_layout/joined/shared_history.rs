@@ -39,6 +39,38 @@ pub(in crate::store) const CLAIM_STAGE_NAME: &str = "chat-critical-namespaces.sh
 pub(in crate::store) use crate::store::persistence::v2_shared_history::disk::fail_next_history_wal_write_for_test;
 const _: () = assert!(history::MAX_SEED_FRAME <= governance::codec::MAX_SEED_FRAME);
 
+/// Test only: what stands in the way of the next ancestor read.
+#[cfg(all(test, any(windows, target_os = "linux")))]
+#[derive(Clone, Copy, Debug)]
+pub(in crate::store) enum AncestorFault {
+    /// Another reader holds the archive mount.
+    Mount,
+    /// A publication holds the disk gate outside the mount.
+    Gate,
+    /// The shared account has no room left for one more read.
+    Account,
+    /// The stored original cannot be authenticated.
+    Damaged,
+}
+
+#[cfg(all(test, any(windows, target_os = "linux")))]
+std::thread_local! {
+    static ANCESTOR_FAULT: std::cell::Cell<Option<AncestorFault>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Test only: let the first ancestor read inside `run` meet `fault`, which
+/// passes again at once. The flag says whether such a read was reached.
+#[cfg(all(test, any(windows, target_os = "linux")))]
+pub(in crate::store) fn with_ancestor_fault_for_test<T>(
+    fault: AncestorFault,
+    run: impl FnOnce() -> T,
+) -> (T, bool) {
+    ANCESTOR_FAULT.set(Some(fault));
+    let result = run();
+    (result, ANCESTOR_FAULT.take().is_none())
+}
+
 /// Selected catalog marker custody retained through the common opener.
 pub(in crate::store) struct SelectedSharedHistory {
     marker: OpenedArchiveObject,
@@ -367,11 +399,50 @@ impl ServerStore {
         scope: SharedHistoryScope,
         action: ActionId,
     ) -> Result<Option<SavedSharedOriginal>, AppError> {
+        #[cfg(all(test, any(windows, target_os = "linux")))]
+        if let Some(fault) = ANCESTOR_FAULT.take() {
+            return self.read_ancestor_with_fault_for_test(fault, scope, action);
+        }
         self.with_selected_shared_history(scope, Some(action), |disk, _, key, pool| {
             let payment =
                 pool.try_reserve_classified(disk.disk_fee(), || AppError::ChatV2ArchiveBusy)?;
             disk.read_ancestor(key, action, &self._session, payment)
         })
+    }
+
+    /// Hold the real lock or account of `fault` for one ancestor read, so that
+    /// the read itself names the error its callers see.
+    #[cfg(all(test, any(windows, target_os = "linux")))]
+    fn read_ancestor_with_fault_for_test(
+        &self,
+        fault: AncestorFault,
+        scope: SharedHistoryScope,
+        action: ActionId,
+    ) -> Result<Option<SavedSharedOriginal>, AppError> {
+        match fault {
+            AncestorFault::Mount => {
+                let _held = self.shared_history_mount.try_lock().map_err(|_| denied())?;
+                self.read_selected_shared_history_ancestor(scope, action)
+            }
+            AncestorFault::Gate => {
+                let slot = self.shared_history_mount.try_lock().map_err(|_| denied())?;
+                let gate = slot
+                    .as_ref()
+                    .and_then(|mounted| mounted.disk.as_ref())
+                    .expect("an earlier save installed the archive disk")
+                    .gate_for_test();
+                drop(slot);
+                let _held = gate.try_lock().map_err(|_| denied())?;
+                self.read_selected_shared_history_ancestor(scope, action)
+            }
+            AncestorFault::Account => {
+                let policy = self.governance_layout_policy.as_ref().ok_or_else(denied)?;
+                let pool = &policy.current.archive.pending.pool;
+                let _spent = pool.try_reserve(pool.capacity() - pool.charged_for_test())?;
+                self.read_selected_shared_history_ancestor(scope, action)
+            }
+            AncestorFault::Damaged => Err(denied()),
+        }
     }
 
     /// Inventory work belongs to the local owner. At most one scan plus

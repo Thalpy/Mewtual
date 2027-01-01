@@ -618,8 +618,9 @@ const claimOf = (row: NativeReceived): ReceivedClaim =>
  *
  * An author signs their own time and nothing checks it, so it decides only part
  * of the window:
- * - A time past our clock plus the grace is no claim to be recent. Neither is a
- *   missing time.
+ * - A time past our clock plus the grace is no claim to be recent. Such rows rank
+ *   below all others of the unshared half. Among themselves they still go by
+ *   signed time: for a reader whose own clock is slow they are the recent ones.
  * - Half of the window is shared out equally between the authors, and each fills
  *   their share with their own newest rows. A slow or wild clock, at either end,
  *   therefore cannot hide everything an author wrote.
@@ -628,11 +629,11 @@ const claimOf = (row: NativeReceived): ReceivedClaim =>
  * Equal times go by ActionId, so that every scan makes the same choice. This
  * order picks rows only. What the reader sees keeps the signed time. */
 function rankReceived(claims: Iterable<readonly [string, ReceivedClaim]>, limit: number, now: number): string[] {
-  type Ranked = { action: string; ms: number; shared: boolean };
+  type Ranked = { action: string; ms: number; shared: boolean; ahead: boolean };
   const newestFirst = (a: Ranked, b: Ranked) => b.ms - a.ms || (a.action < b.action ? 1 : -1);
   const authors = new Map<string | null, Ranked[]>();
   for (const [action, { signer, ms }] of claims) {
-    const row = { action, ms, shared: false };
+    const row = { action, ms, shared: false, ahead: ms > now + NATIVE_CLOCK_GRACE_MS };
     const own = authors.get(signer);
     if (own) own.push(row); else authors.set(signer, [row]);
   }
@@ -640,10 +641,10 @@ function rankReceived(claims: Iterable<readonly [string, ReceivedClaim]>, limit:
   for (const [signer, own] of authors) {
     // Rows without a signed time have no known author to share with.
     if (signer !== null) for (const row of own.sort(newestFirst).slice(0, share)) row.shared = true;
-    for (const row of own) if (row.ms > now + NATIVE_CLOCK_GRACE_MS) row.ms = -1;
   }
   return [...authors.values()].flat()
-    .sort((a, b) => Number(b.shared) - Number(a.shared) || newestFirst(a, b)).map(row => row.action);
+    .sort((a, b) => Number(b.shared) - Number(a.shared) || Number(a.ahead) - Number(b.ahead) || newestFirst(a, b))
+    .map(row => row.action);
 }
 
 /** Bound a received window by age. Native pages by ActionId, which is a hash, so
@@ -745,9 +746,12 @@ const sameList = (a: readonly unknown[], b: readonly unknown[]) => a.length === 
  * place: most rows of a long scan change nothing on screen, and then the same
  * archive object comes back so that nothing is drawn again. `wanted` lists the
  * rows that belong in the window but have no body here. Only native can supply
- * one. `truncated` keeps older rows on offer instead of silently dropping them. */
+ * one. `fill` asks for the next read and is set here alone, so that no merge can
+ * name a row that nothing then reads. It ends with `wanted`: a row that cannot be
+ * read is retired after its bounded retries. `truncated` keeps older rows on
+ * offer instead of silently dropping them. */
 export function mergeNativeArchive<T extends { items: NativeReceived[]; reviewed?: NativeReceived[]; limit?: number;
-  truncated?: boolean; known?: NativeReceivedClaims; wanted?: string[] }>(
+  truncated?: boolean; known?: NativeReceivedClaims; wanted?: string[]; fill?: boolean }>(
   archive: T, rows: NativeReceived[], retired: readonly string[] = [], now = Date.now(),
 ): T {
   const limit = archive.limit ?? NATIVE_RECEIVED_WINDOW;
@@ -761,20 +765,20 @@ export function mergeNativeArchive<T extends { items: NativeReceived[]; reviewed
   const replaced = new Set([...retired, ...rows.map(row => row.action)]);
   const items = [...archive.items.filter(row => !replaced.has(row.action)), ...rows].filter(row => kept.has(row.action));
   const loaded = new Set(items.map(row => row.action));
-  const wanted = window.filter(action => !loaded.has(action));
+  const wanted = window.filter(action => !loaded.has(action)), fill = wanted.length > 0;
   const reviewed = archive.reviewed?.some(row => replaced.has(row.action))
     ? archive.reviewed.filter(row => !replaced.has(row.action)) : archive.reviewed;
   const truncated = !!archive.truncated || ranked.length > limit;
   if (archive.known && archive.wanted && reviewed === archive.reviewed && truncated === !!archive.truncated
-    && sameList(items, archive.items) && sameList(wanted, archive.wanted)) return archive;
-  return { ...archive, items, known, wanted, truncated, ...(reviewed && { reviewed }) };
+    && fill === !!archive.fill && sameList(items, archive.items) && sameList(wanted, archive.wanted)) return archive;
+  return { ...archive, items, known, wanted, fill, truncated, ...(reviewed && { reviewed }) };
 }
 
-export function updateNativeReceived(rows: NativeReceived[], action: string, item: NativeReceived | null): NativeReceived[] {
-  const index = rows.findIndex(row => row.action === action);
-  if (index < 0) return item ? keepNewestReceived([...rows, item]) : rows;
-  if (!item) return rows.filter(row => row.action !== action);
-  return rows.map((row, at) => at === index ? item : row);
+/** Take one action out of the live rows. New rows enter through
+ * `keepNewestReceived`. An action that is not there returns the same list, so
+ * that nothing is drawn again. */
+export function removeNativeReceived(rows: NativeReceived[], action: string): NativeReceived[] {
+  return rows.some(row => row.action === action) ? rows.filter(row => row.action !== action) : rows;
 }
 export function decodeNativeOriginalPage(value: unknown, start: string, end: string | null, channel: string): NativeOriginalPage {
   const root = object(value); fields(root, ["backend", "scope", "next", "end_exclusive", "items"]);

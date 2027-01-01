@@ -54,6 +54,9 @@ pub(in crate::store::critical_namespaces::native_registry) struct NetworkSeal {
 }
 #[cfg(test)]
 thread_local! { static NETWORK_SEAL_REFUSAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+// How many more founder selections pass before one meets a held registry cell.
+#[cfg(test)]
+thread_local! { static HELD_FOUNDER_REGISTRY: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) }; }
 impl NetworkSeal {
     pub(in crate::store::critical_namespaces::native_registry) fn seal(
         &self,
@@ -274,6 +277,14 @@ impl Physical {
     pub(super) fn recovered_cold_founder(
         &self,
     ) -> Result<Option<network::ColdFounderSelection>, AppError> {
+        #[cfg(test)]
+        if let Some(earlier) = HELD_FOUNDER_REGISTRY.take() {
+            if earlier == 0 {
+                let _held = self.cell.lock().unwrap();
+                return self.recovered_cold_founder();
+            }
+            HELD_FOUNDER_REGISTRY.set(Some(earlier - 1));
+        }
         // A registry listing or another metadata reader can temporarily
         // hold the cell. Keep this nonblocking and distinguish contention
         // from poison or an incomplete transaction on disk.
@@ -1590,6 +1601,19 @@ impl SourceWork {
             key: Zeroizing::new(store.keys.db_key()?),
         })
     }
+    /// Hold the real registry cell for one recovered founder selection inside
+    /// `run`, after `earlier` of them. The flag says whether it was reached.
+    #[cfg(all(test, any(windows, target_os = "linux")))]
+    pub(in crate::store::critical_namespaces::native_registry) fn with_held_founder_registry_for_test<
+        T,
+    >(
+        earlier: usize,
+        run: impl FnOnce() -> T,
+    ) -> (T, bool) {
+        HELD_FOUNDER_REGISTRY.set(Some(earlier));
+        let result = run();
+        (result, HELD_FOUNDER_REGISTRY.take().is_none())
+    }
     #[cfg(test)]
     pub(in crate::store::critical_namespaces::native_registry) fn refuse_next_network_seal_for_test(
         &self,
@@ -2580,10 +2604,14 @@ impl MetadataWork {
             );
             require_original()?;
             // A cold outbox can prove the same token conflict as the live
-            // lane. Other lookup errors cannot establish that proof.
+            // lane. An occupied outbox is brief and the lookup can be repeated.
+            // Other lookup errors establish neither.
             let receipt = receipt.map_err(|error| match error.refusal() {
                 Some(MemberOutboxRefusal::TokenConflict(_)) => {
                     AppError::ChatV2MemberRequestConflict
+                }
+                Some(MemberOutboxRefusal::Busy | MemberOutboxRefusal::Payment) => {
+                    AppError::ChatV2ArchiveBusy
                 }
                 _ => refused(),
             })?;

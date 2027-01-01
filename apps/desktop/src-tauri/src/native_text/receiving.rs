@@ -2,6 +2,7 @@
 //! projection and archive selection under the same local permit.
 use super::{
     connected::{JoinedCaptureRefusal, Source},
+    sending::{CONTENTION_PAUSE, CONTENTION_PAUSE_LONGEST},
     *,
 };
 use catcoms_app::store::{
@@ -30,8 +31,9 @@ const QUEUED_CHILDREN: usize = 2;
 // Founder and joined receivers wait out the same short local contention. The
 // inbox behind a waiting frame holds only a few more, so both waits stay
 // bounded and a frame that outlasts them falls back to history recovery.
-const ROW_RETRY_DELAY: Duration = Duration::from_millis(25);
-const ROW_CAPTURE_ATTEMPTS: usize = 8;
+// Every try takes the row turn and opens the frame again, so the pause between
+// two tries doubles. One round of captures pauses for 175 ms in all.
+const ROW_CAPTURE_ATTEMPTS: usize = 4;
 const FRAME_RETRY_MS: u64 = 2_000;
 const FOUNDER_ARCHIVE_RECONCILE_MS: u64 = 1_000;
 // One ordinary rescan interval. Each answer adds at most one early sweep per
@@ -169,8 +171,9 @@ pub(super) async fn run_founder<R: tauri::Runtime>(
         let now = SystemClock.monotonic_ms();
         if now >= next_archive_check {
             next_archive_check = now.saturating_add(FOUNDER_ARCHIVE_RECONCILE_MS);
+            let owed = archive_recovery.unsaved();
             if let Some(target) =
-                reconcile_founder_archive_change(&state, source, &mut archive_cursor).await
+                reconcile_founder_archive_change(&state, source, &mut archive_cursor, owed).await
             {
                 source.notify_received(app, &state, Some(target)).await;
             }
@@ -306,16 +309,28 @@ fn note_founder_loss(
     }
 }
 
+/// The next archive change to check, taken in turn. A message that the archive
+/// walk still holds is passed over. Checking it between two tries would find it
+/// absent and tell the window about it once for every try.
+fn next_unsettled(
+    pending: &[Option<server_table::ArchiveChange>],
+    cursor: usize,
+    owed: Option<ActionId>,
+) -> Option<usize> {
+    (0..pending.len())
+        .map(|offset| (cursor + offset) % pending.len())
+        .find(|index| pending[*index].is_some_and(|change| Some(change.action) != owed))
+}
+
 async fn reconcile_founder_archive_change(
     state: &AppState,
     source: &Source,
     cursor: &mut usize,
+    owed: Option<ActionId>,
 ) -> Option<ActionId> {
     let local = source.member_work().clone();
     let pending = local.pending_archive_changes();
-    let index = (0..pending.len())
-        .map(|offset| (*cursor + offset) % pending.len())
-        .find(|index| pending[*index].is_some())?;
+    let index = next_unsettled(&pending, *cursor, owed)?;
     let permit = local.try_background()?;
     let preparation = source.capture(state).await?;
     let change = pending[index]?;
@@ -375,6 +390,7 @@ async fn retry_founder_receive<T, F: Future<Output = Option<(T, FounderReceiveRe
     let deadline = clock.monotonic_ms().saturating_add(FRAME_RETRY_MS);
     let mut rotated = false;
     let mut unsaved = None;
+    let mut pause = CONTENTION_PAUSE;
     loop {
         let (returned, result) = attempt(held).await?;
         held = returned;
@@ -397,7 +413,8 @@ async fn retry_founder_receive<T, F: Future<Output = Option<(T, FounderReceiveRe
             }
             result => result,
         };
-        if !matches!(result, Err(V2MemberSaveRefusal::Busy)) || clock.monotonic_ms() >= deadline {
+        let left = time_left(clock, deadline);
+        if !matches!(result, Err(V2MemberSaveRefusal::Busy)) || left.is_zero() {
             let result = match (result, unsaved) {
                 // An earlier try did verify this message. Its target still
                 // needs a refresh, and its publisher a recovery hint.
@@ -411,9 +428,16 @@ async fn retry_founder_receive<T, F: Future<Output = Option<(T, FounderReceiveRe
         tokio::select! {
             biased;
             _ = scope.cancelled() => return None,
-            _ = clock.sleep(ROW_RETRY_DELAY) => {},
+            _ = clock.sleep(pause.min(left)) => {},
         }
+        pause = (pause * 2).min(CONTENTION_PAUSE_LONGEST);
     }
+}
+
+/// What remains of a frame's wait. The last pause ends with it, so a longer
+/// pause neither loses the final try nor makes it late.
+fn time_left(clock: &impl Clock, deadline: u64) -> Duration {
+    Duration::from_millis(deadline.saturating_sub(clock.monotonic_ms()))
 }
 
 /// One try. A row that stayed busy or has retired returns the input unused.
@@ -805,10 +829,10 @@ pub(super) async fn run<R: tauri::Runtime>(
         // Both futures belong to this exact attachment. A closed subscription
         // drops its queue and pending exchange before the next open. Neither
         // a detached task nor a row permit survives a dependency network wait.
-        tokio::select! {
-            biased;
-            _ = scope.cancelled() => break,
-            _ = run_attachment(app, &state, source, &mut ingress) => {}
+        let attachment = Box::pin(run_attachment(app, &state, source, &mut ingress));
+        let lost = || source.note_unnamed_history_loss();
+        if !follow_attachment(scope.clone(), attachment, lost).await {
+            break;
         }
         drop(ingress);
         let retired = local
@@ -825,6 +849,29 @@ pub(super) async fn run<R: tauri::Runtime>(
         .ok()
         .and_then(|mut slot| slot.take());
     drop(retired);
+}
+
+/// Wait for one attachment to end. `false` means that its row retired, so there
+/// is nothing left to recover for.
+///
+/// A subscription that is replaced while its row lives on takes its queued
+/// frames and hints with it, and the queue no longer says whose they were. That
+/// counts as one unnamed loss. It cannot tell an empty queue from a full one,
+/// so a quiet replacement is noted as well. The answer stays cheap: at most one
+/// earlier sweep of each contact per `UNNAMED_LOSS_INTERVAL_MS`.
+async fn follow_attachment(
+    mut scope: RequestCancellation,
+    attachment: impl Future<Output = ()>,
+    lost: impl FnOnce(),
+) -> bool {
+    tokio::select! {
+        biased;
+        _ = scope.cancelled() => false,
+        _ = attachment => {
+            lost();
+            true
+        }
+    }
 }
 
 /// Follow the authenticated original across blocking work, rollover,
@@ -1493,6 +1540,7 @@ async fn capture_while_busy<T, F: Future<Output = Result<T, JoinedCaptureRefusal
     mut scope: RequestCancellation,
     mut capture: impl FnMut() -> F,
 ) -> Option<Result<(tokio::sync::OwnedMutexGuard<()>, T), V2MemberSaveRefusal>> {
+    let mut pause = CONTENTION_PAUSE;
     for attempt in 0..ROW_CAPTURE_ATTEMPTS {
         let permit = work.foreground(scope.clone()).await?;
         match capture().await {
@@ -1506,8 +1554,9 @@ async fn capture_while_busy<T, F: Future<Output = Result<T, JoinedCaptureRefusal
         tokio::select! {
             biased;
             _ = scope.cancelled() => return None,
-            _ = clock.sleep(ROW_RETRY_DELAY) => {}
+            _ = clock.sleep(pause) => {}
         }
+        pause = (pause * 2).min(CONTENTION_PAUSE_LONGEST);
     }
     Some(Err(V2MemberSaveRefusal::Busy))
 }
@@ -1521,16 +1570,19 @@ async fn retry_while_busy<T, F: Future<Output = Option<Result<T, V2MemberSaveRef
     mut attempt: impl FnMut() -> F,
 ) -> Option<Result<T, V2MemberSaveRefusal>> {
     let deadline = clock.monotonic_ms().saturating_add(FRAME_RETRY_MS);
+    let mut pause = CONTENTION_PAUSE;
     loop {
         let outcome = attempt().await?;
-        if !matches!(outcome, Err(V2MemberSaveRefusal::Busy)) || clock.monotonic_ms() >= deadline {
+        let left = time_left(clock, deadline);
+        if !matches!(outcome, Err(V2MemberSaveRefusal::Busy)) || left.is_zero() {
             return Some(outcome);
         }
         tokio::select! {
             biased;
             _ = scope.cancelled() => return None,
-            _ = clock.sleep(ROW_RETRY_DELAY) => {}
+            _ = clock.sleep(pause.min(left)) => {}
         }
+        pause = (pause * 2).min(CONTENTION_PAUSE_LONGEST);
     }
 }
 
@@ -1701,6 +1753,49 @@ mod live_alert_tests {
         let mut peers = lost.into_inner().unwrap();
         peers.sort_unstable();
         assert_eq!(peers, [1, 2, 3, 4]);
+    }
+
+    /// Frames that wait inside the subscription are dropped with it and name
+    /// nobody, so history has to hear of them some other way.
+    #[tokio::test]
+    async fn a_replaced_subscription_reports_one_unnamed_loss_and_a_retired_row_none() {
+        let loss = std::cell::RefCell::new(UnnamedLoss::default());
+        let (retire, signal) = tokio::sync::watch::channel(false);
+        let scope = RequestCancellation::new(signal, None);
+        let frame = Arc::new(());
+        let ended = || {
+            let queued = frame.clone();
+            // The intake ends with one child still waiting for its turn.
+            drive_attachment(
+                |send| async move { send.try_send(Box::new(queued)).unwrap() },
+                |held| async move {
+                    std::future::pending::<()>().await;
+                    drop(held);
+                },
+            )
+        };
+        let lost = || loss.borrow_mut().note();
+        assert!(follow_attachment(scope.clone(), ended(), lost).await);
+        assert_eq!(Arc::strong_count(&frame), 1);
+        assert!(loss.borrow_mut().take_due(0));
+        assert!(!loss.borrow_mut().take_due(u64::MAX), "one loss, one sweep");
+
+        // A subscription that keeps being replaced asks for one sweep per
+        // interval, however often that happens.
+        let loss = std::cell::RefCell::new(UnnamedLoss::default());
+        let lost = || loss.borrow_mut().note();
+        let mut sweeps = 0;
+        for now in (0..UNNAMED_LOSS_INTERVAL_MS).step_by(1_000) {
+            assert!(follow_attachment(scope.clone(), ended(), lost).await);
+            sweeps += usize::from(loss.borrow_mut().take_due(now));
+        }
+        assert_eq!(sweeps, 1);
+
+        let loss = std::cell::RefCell::new(UnnamedLoss::default());
+        let lost = || loss.borrow_mut().note();
+        retire.send_replace(true);
+        assert!(!follow_attachment(scope, ended(), lost).await);
+        assert!(!loss.borrow_mut().take_due(u64::MAX));
     }
 
     #[test]
@@ -1925,12 +2020,12 @@ mod contention_tests {
             })
         });
         tokio::pin!(capture);
-        for expected in 1..=2 {
+        for (expected, pause) in [(1, 25), (2, 50)] {
             assert!(poll_once(capture.as_mut()).await.is_none());
             assert_eq!(tries.get(), expected);
             // The user's own send can take its turn between two tries.
             assert!(work.try_background().is_some());
-            clock.advance_ms(25);
+            clock.advance_ms(pause);
         }
         let (permit, captured) = poll_once(capture.as_mut())
             .await
@@ -1972,9 +2067,9 @@ mod contention_tests {
                 refuse(|| JoinedCaptureRefusal::Busy),
             );
             tokio::pin!(exhausted);
-            for _ in 1..ROW_CAPTURE_ATTEMPTS {
+            for pause in [25, 50, 100] {
                 assert!(poll_once(exhausted.as_mut()).await.is_none());
-                clock.advance_ms(25);
+                clock.advance_ms(pause);
             }
             // Still busy is not the same as retired. A caller may wait longer.
             assert!(matches!(
@@ -2013,14 +2108,58 @@ mod contention_tests {
             capture_while_busy(&clock, &work, scope.clone(), capture)
         });
         tokio::pin!(admitted);
-        for _ in 0..2 * ROW_CAPTURE_ATTEMPTS {
+        // Each round pauses 25, 50 and 100 ms. The frame's own pause between
+        // two rounds doubles as well.
+        for pause in [25, 50, 100, 25, 25, 50, 100, 50] {
             assert!(poll_once(admitted.as_mut()).await.is_none());
-            clock.advance_ms(25);
+            clock.advance_ms(pause);
         }
         assert!(matches!(
             poll_once(admitted.as_mut()).await,
             Some(Some(Ok((_, "captured"))))
         ));
+    }
+
+    /// Every try takes the row turn and opens the frame again. At a steady
+    /// 25 ms a lock held for the whole wait would cost about 80 of them.
+    #[tokio::test]
+    async fn a_lock_held_for_the_whole_wait_costs_a_frame_only_a_few_tries() {
+        const TRIES: usize = 12;
+        /// Step well inside every pause, so that no due try is skipped.
+        async fn run_out<F: Future>(clock: &ManualClock, mut waiting: Pin<&mut F>) -> F::Output {
+            for _ in 0..FRAME_RETRY_MS / 25 {
+                assert!(poll_once(waiting.as_mut()).await.is_none());
+                clock.advance_ms(25);
+            }
+            poll_once(waiting)
+                .await
+                .expect("the last try comes at the deadline itself")
+        }
+        let (_, _owner, scope) = row();
+        let clock = ManualClock::new(0);
+        let tries = Cell::new(0);
+
+        let joined = retry_while_busy(&clock, scope.clone(), || {
+            tries.set(tries.get() + 1);
+            ready(Some(Err::<(), _>(V2MemberSaveRefusal::Busy)))
+        });
+        tokio::pin!(joined);
+        assert!(matches!(
+            run_out(&clock, joined).await,
+            Some(Err(V2MemberSaveRefusal::Busy))
+        ));
+        assert_eq!(tries.replace(0), TRIES);
+
+        let founder = retry_founder_receive(&clock, scope, (), |()| {
+            tries.set(tries.get() + 1);
+            ready(Some(((), Err(V2MemberSaveRefusal::Busy))))
+        });
+        tokio::pin!(founder);
+        assert!(matches!(
+            run_out(&clock, founder).await,
+            Some(((), Err(V2MemberSaveRefusal::Busy)))
+        ));
+        assert_eq!(tries.get(), TRIES);
     }
 
     #[tokio::test]

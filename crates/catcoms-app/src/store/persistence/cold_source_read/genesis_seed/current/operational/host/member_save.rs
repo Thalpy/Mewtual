@@ -516,9 +516,9 @@ impl<T: MeshTransport, R: CryptoRngCore> MemberSavePath<'_, T, R> {
         let store = layout
             .checked_store()
             .map_err(|_| V2MemberSaveRefusal::Unavailable)?;
-        let mount = store
-            .member_outbox_mount()
-            .map_err(|_| V2MemberSaveRefusal::Unavailable)?;
+        let mount = store.member_outbox_mount().map_err(|error| {
+            V2MemberSaveRefusal::from_store(&error, V2MemberSaveRefusal::Unavailable)
+        })?;
         let key = member_outbox_key(store).map_err(|_| V2MemberSaveRefusal::Failed)?;
         // Fund the lookup BEFORE deriving the context or copying canonical request DATA.
         let lookup_fee = mount
@@ -838,7 +838,9 @@ impl<T: MeshTransport, R: CryptoRngCore> MemberSavePath<'_, T, R> {
             None => SavedDependency::Received(
                 env.store
                     .read_selected_shared_history_ancestor(archive.ok_or(Refusal::Signing)?, id)
-                    .map_err(|_| Refusal::Failed)?
+                    // Another reader can hold the archive for a moment. A damaged
+                    // original stays Failed and a missing one stays Signing.
+                    .map_err(|error| Refusal::from_store(&error, Refusal::Failed))?
                     .ok_or(Refusal::Signing)?,
             ),
         };

@@ -149,7 +149,7 @@ impl<T: MeshTransport, R: CryptoRngCore> PreparedV2TextHost<T, R> {
             FounderReceiveOperation::ArchiveRecovery(operation, session, transport) => {
                 if !store
                     .has_mounted_shared_history()
-                    .map_err(|_| Refusal::Busy)?
+                    .map_err(|error| Refusal::from_store(&error, Refusal::Unavailable))?
                 {
                     return Err(Refusal::Unavailable);
                 }
@@ -451,7 +451,7 @@ impl<T: MeshTransport, R: CryptoRngCore> PreparedV2TextHost<T, R> {
                 if response.is_archive_recovery()
                     && !store
                         .has_mounted_shared_history()
-                        .map_err(|_| Refusal::Busy)?
+                        .map_err(|error| Refusal::from_store(&error, Refusal::Unavailable))?
                 {
                     return Err(Refusal::Unavailable);
                 }
@@ -574,7 +574,7 @@ impl<T: MeshTransport, R: CryptoRngCore> PreparedV2TextHost<T, R> {
             | FounderReceiveOperation::TargetMessage(create) => {
                 let archived = store
                     .has_mounted_shared_history()
-                    .map_err(|_| Refusal::Busy)?;
+                    .map_err(|error| Refusal::from_store(&error, Refusal::Unavailable))?;
                 if !archived && matches!(operation, FounderReceiveOperation::TargetMessage(_)) {
                     return lane.read_live_projection(channel, create, pool);
                 }

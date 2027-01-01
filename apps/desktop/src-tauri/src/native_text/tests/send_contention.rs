@@ -117,6 +117,95 @@ async fn native_text_contended_send_gives_the_row_to_its_next_user() {
     assert_eq!(saved["ordinal"], "0");
 }
 
+/// The message is saved before its receipt is read back. If that read stays
+/// blocked, the composer hears Busy, but the message must still be published.
+/// It must not wait for the publisher's fifteen second timer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_saved_send_wakes_its_publisher_without_a_receipt() {
+    let root = tempfile::tempdir().unwrap();
+    let (app, main, queue, found) = founded(root.path().join("vault")).await;
+    let state = app.state::<AppState>();
+    let row = joined_work(&state, found["server"].as_u64().unwrap()).await;
+    // Park the row's own publisher, or it would take the wake before the test
+    // can look at it.
+    let parked = AdmissionBarrier::new();
+    *state
+        .native_text
+        .founder_publication_idle_edge
+        .lock()
+        .unwrap() = Some(parked.clone());
+    row.publication_wake.notify_one();
+    timeout(Duration::from_secs(60), parked.arrived.notified())
+        .await
+        .expect("the idle publisher parked after its first wake");
+    let woken = || async {
+        timeout(Duration::ZERO, row.publication_wake.notified())
+            .await
+            .is_ok()
+    };
+    // A background worker can return a credit just when the receipt read asks
+    // for one. That send answers normally, so try another.
+    for ordinal in 0..10_u8 {
+        let args = native_send_args(&found, 80 + ordinal, "Saved before its receipt was read");
+        let (saving, release) = BlockingIoBarrier::new();
+        *state.native_text.send_io_edge.lock().unwrap() = Some(saving.clone());
+        let (reply, work) =
+            unpolled_request(&main, &queue, "send_message", &args, sending::BUSY).await;
+        let send = tokio::spawn(work);
+        timeout(Duration::from_secs(60), saving.arrived.notified())
+            .await
+            .expect("the send entered its save");
+        *state.native_text.send_io_edge.lock().unwrap() = None;
+        let _ = woken().await;
+        // Spend the command's two seconds here. Its receipt read then gets its
+        // first try and the one it is always owed.
+        SystemClock.sleep(Duration::from_millis(2_100)).await;
+        let mut held = Vec::new();
+        let mut drain = || {
+            while let Ok(credit) = state.native_text.ui_budget.prepare() {
+                held.push(credit);
+            }
+        };
+        drain();
+        drop(release);
+        timeout(Duration::from_secs(60), async {
+            while !send.is_finished() {
+                drain();
+                SystemClock.sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the send answered after its save");
+        drop(held);
+        send.await.unwrap();
+        let blocked = matches!(
+            reply.await.unwrap(),
+            tauri::ipc::InvokeResponse::Err(error) if error.0.as_str() == Some(sending::BUSY)
+        );
+        assert!(woken().await, "a saved message wakes its publisher");
+        assert!(!woken().await, "one save is one wake");
+
+        // The token still names that one original, and nothing was added.
+        let saved =
+            command_value_after_busy(&main, &queue, "send_message", sending::BUSY, args).await;
+        assert_eq!(saved["disposition"], "saved-local");
+        assert_eq!(saved["ordinal"], ordinal.to_string());
+        if blocked {
+            let next = command_value_after_busy(
+                &main,
+                &queue,
+                "send_message",
+                sending::BUSY,
+                native_send_args(&found, 99, "Next message"),
+            )
+            .await;
+            assert_eq!(next["ordinal"], (ordinal + 1).to_string());
+            return;
+        }
+    }
+    panic!("no receipt read stayed blocked");
+}
+
 /// UI credits run out for a moment during capture. That refusal comes from the
 /// founding helper, whose wording the composer cannot recognise as contention.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
