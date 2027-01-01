@@ -80,33 +80,60 @@ impl LaterReceiver {
             .connect_approved_host(invite, Ipv4Addr::LOCALHOST.into(), &scheduler)
             .await
             .unwrap();
-        let serve = async {
-            let Some(TransportEvent::Request {
-                proto,
-                data,
-                responder,
-                ..
-            }) = incoming.next().await
-            else {
-                panic!("the registered fourth vault sends its own JoinRequest");
-            };
-            // This fixture drives both TCP peers on a single-thread runtime.
-            // The desktop also performs this signed, durable Add on a blocking
-            // worker so the requester's socket can progress while it runs.
-            let preparation = founder();
-            let scope = caller.clone();
-            tokio::task::spawn_blocking(move || {
-                preparation.serve_connected_join_request(proto, &data, responder, scope)
-            })
-            .await
-            .unwrap()
-            .unwrap();
+        // This Join sets up review projection, not a single-turn transport
+        // test. Match the desktop's bounded receive on the original lease.
+        // Only the requester decides if an expired turn may be repeated.
+        let (done, mut finished) = tokio::sync::oneshot::channel();
+        let receive = async {
+            let delivery = exchange.receive_with_connected_retry().await;
+            let _ = done.send(());
+            delivery
         };
-        let (delivery, ()) = tokio::time::timeout(Duration::from_secs(15), async {
-            tokio::join!(exchange.receive(), serve)
-        })
+        let serve = async {
+            let mut original = None;
+            let mut served = 0;
+            let mut last = None;
+            loop {
+                let event = tokio::select! {
+                    _ = &mut finished => break,
+                    event = incoming.next() => event,
+                };
+                let Some(TransportEvent::Request {
+                    from,
+                    proto,
+                    data,
+                    responder,
+                }) = event
+                else {
+                    panic!("the registered fourth vault sends its own JoinRequest");
+                };
+                served += 1;
+                assert!(served <= 3, "exceeded the connected Join window");
+                let first = original.get_or_insert_with(|| (from, data.clone()));
+                assert!(first.0 == from && first.1 == data, "Join changed on retry");
+                let preparation = founder();
+                let scope = caller.clone();
+                // Re-authorize each real responder independently. Always
+                // join the blocking work, including on loss of its response.
+                last = Some(
+                    tokio::task::spawn_blocking(move || {
+                        preparation.serve_connected_join_request(proto, &data, responder, scope)
+                    })
+                    .await
+                    .unwrap(),
+                );
+            }
+            last.expect("the founder received a JoinRequest")
+        };
+        // The connected protocol admits at most three 10s turns. Keep
+        // the same 5s test watchdog margin outside the protocol budget.
+        let (delivery, served) = tokio::time::timeout(
+            3 * catcoms_rt::REQUEST_TIMEOUT + Duration::from_secs(5),
+            async { tokio::join!(receive, serve) },
+        )
         .await
         .expect("the founder covers a later Add and returns the fourth vault's Welcome");
+        served.unwrap();
         let mut delivery = Some(delivery.unwrap());
         let mut inputs = Some((
             rng.clone(),

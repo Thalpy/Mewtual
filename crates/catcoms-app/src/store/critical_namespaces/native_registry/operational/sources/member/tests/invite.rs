@@ -245,7 +245,16 @@ fn run_mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucces
     std::thread::Builder::new()
         .stack_size(8 * 1024 * 1024)
         .spawn(move || {
-            tokio::runtime::Builder::new_current_thread()
+            // The recovered founder serves review pages synchronously from disk.
+            // Keep the TCP driver running while the caller is inside a vault read.
+            let mut runtime = if successor == Some(MountedSuccessor::RemovedReview) {
+                let mut runtime = tokio::runtime::Builder::new_multi_thread();
+                runtime.worker_threads(2);
+                runtime
+            } else {
+                tokio::runtime::Builder::new_current_thread()
+            };
+            runtime
                 .enable_all()
                 .build()
                 .unwrap()
@@ -3301,9 +3310,17 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
             else {
                 panic!("the third vault's original JoinRequest");
             };
-            capture()
-                .serve_connected_join_request(proto, &data, responder, fresh.clone())
-                .unwrap();
+            // Both TCP peers share a runtime, often with a single thread.
+            // Keep it polling the socket while the founder persists the Add,
+            // just as the native desktop does. Keep the original watchdog.
+            let prepared = capture();
+            let scope = fresh.clone();
+            tokio::task::spawn_blocking(move || {
+                prepared.serve_connected_join_request(proto, &data, responder, scope)
+            })
+            .await
+            .unwrap()
+            .unwrap();
         };
         let (delivery, ()) = tokio::time::timeout(std::time::Duration::from_secs(8), async {
             tokio::join!(third_exchange.receive(), serve)
