@@ -6,6 +6,44 @@ use catcoms_replication::studio::catchup::{
     MAX_STUDIO_PAGE_BYTES, MAX_STUDIO_PAGE_OPS,
 };
 
+use catcoms_replication::studio::{StudioIndexProjection, StudioKind};
+
+type NativePageProgress = (usize, Option<[u8; 32]>);
+
+impl EpochStudioState {
+    /// Use the same stable order and winning creation for ordinary scans and
+    /// the first pull. Overflow, tombstones and losing creations are not targets.
+    pub(in crate::store) fn visible_index_targets(
+        channel: [u8; 16],
+        index: StudioIndexProjection,
+    ) -> impl Iterator<Item = StudioTarget> {
+        index
+            .objects
+            .into_iter()
+            .filter_map(move |(object, entry)| {
+                Some(match entry.creations.first()?.value.kind {
+                    StudioKind::Score => StudioTarget::Score { channel, object },
+                    StudioKind::Flipnote => StudioTarget::Flipnote { channel, object },
+                })
+            })
+    }
+
+    /// A newly saved index can spare one more index reconstruction on a cold
+    /// vault. A projection failure cannot undo a successful durable write.
+    fn first_index_hint(&self, was_absent: bool, added: usize) -> Option<StudioTarget> {
+        let StudioTarget::Index { channel } = self.unit.target() else {
+            return None;
+        };
+        if !was_absent || added == 0 {
+            return None;
+        }
+        let StudioProjection::Index(index) = self.projection().ok()? else {
+            return None;
+        };
+        Self::visible_index_targets(channel, index).next()
+    }
+}
+
 /// Locally durable page counts and the resulting verified frontier. Completion of a provider's
 /// prefix is not owner settlement, peer delivery or proof of global currency. No intent retires.
 #[derive(Debug)]
@@ -58,8 +96,9 @@ impl ServerStore {
         page: &catcoms_sync::owner_v2::WorkspaceStudioPage,
         state: Option<EpochStudioState>,
         budget: &mut EpochStudioBudget,
-    ) -> Result<(usize, Option<[u8; 32]>), AppError> {
+    ) -> Result<(NativePageProgress, Option<StudioTarget>), AppError> {
         self.enter_studio_budget_scope(server, access.group(), budget)?;
+        let was_absent = state.is_none();
         let (mut unit, version) = match state {
             Some(held) => (held.unit, held.source),
             None => (access.restore(page.target, None)?, None),
@@ -77,9 +116,9 @@ impl ServerStore {
         let before = Zeroizing::new(unit.snapshot().map_err(invalid)?);
         let applied = access.ingest_page(&mut unit, page)?;
         if applied.0 == 0 && observed.is_none() {
-            return Ok(applied);
+            return Ok((applied, None));
         }
-        self.save_studio_source_reusing(
+        let committed = self.save_studio_source_reusing(
             server,
             unit,
             observed,
@@ -91,7 +130,7 @@ impl ServerStore {
             &mut WriteHooks::None,
             version,
         )?;
-        Ok(applied)
+        Ok((applied, committed.first_index_hint(was_absent, applied.0)))
     }
 
     /// Cooperative trusted-local provider adapter. The caller authenticates requester transport
@@ -235,5 +274,76 @@ impl ServerStore {
         };
         self.retain_received_studio_source(group, device, state);
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod hint_tests {
+    use super::*;
+    use catcoms_replication::studio::StudioExpiry;
+    use rand_chacha::ChaCha20Rng;
+    use rand_core::SeedableRng;
+
+    #[test]
+    fn only_the_first_changed_index_suggests_one_visible_object() {
+        let device = MlsDevice::generate().unwrap();
+        let group = ServerGroup::create(&device).unwrap();
+        let channel = [7; 16];
+        let target = StudioTarget::Index { channel };
+        let mut state = EpochStudioState {
+            unit: StudioEpoch::new(&group, target, device.device_id()).unwrap(),
+            source: None,
+        };
+        assert_eq!(state.first_index_hint(true, 1), None);
+        let mut rng = ChaCha20Rng::seed_from_u64(318);
+        let edit = |state: &mut EpochStudioState, nonce, op: IndexOp, rng: &mut ChaCha20Rng| {
+            let domain = DomainOp {
+                nonce: [nonce; 16],
+                doc_type: state.unit.document().doc_type,
+                logical_key: state.unit.document().logical_key.clone(),
+                body: op.encode().unwrap(),
+            };
+            state
+                .unit
+                .edit_or_reseal(&device, &group, rng, &domain, 100)
+                .unwrap();
+        };
+        for (id, kind) in [(2, StudioKind::Flipnote), (1, StudioKind::Score)] {
+            edit(
+                &mut state,
+                id,
+                IndexOp::PutObject {
+                    object: [id; 16],
+                    kind,
+                    title: "test".into(),
+                    created_by: device.device_id(),
+                    ts: 100,
+                    expiry: StudioExpiry::Never,
+                },
+                &mut rng,
+            );
+        }
+        assert_eq!(state.first_index_hint(false, 2), None);
+        assert_eq!(state.first_index_hint(true, 0), None);
+        assert_eq!(
+            state.first_index_hint(true, 2),
+            Some(StudioTarget::Score {
+                channel,
+                object: [1; 16]
+            })
+        );
+        edit(
+            &mut state,
+            3,
+            IndexOp::TombstoneObject { object: [1; 16] },
+            &mut rng,
+        );
+        assert_eq!(
+            state.first_index_hint(true, 3),
+            Some(StudioTarget::Flipnote {
+                channel,
+                object: [2; 16]
+            })
+        );
     }
 }

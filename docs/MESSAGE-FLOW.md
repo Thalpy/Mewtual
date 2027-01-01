@@ -163,6 +163,14 @@ It charges the authenticated peer once per admitted query and keeps the prepared
 answer through a busy final membership check. Its original deadline, connection
 and grant still govern the reply.
 
+A Studio scan budgets one Index request and one object request per holder turn.
+If its local Index was absent and the first committed page reveals a visible
+object, the scan can use the spare object request immediately with that holder.
+The target comes from the saved local projection. The object still requires
+its own frontier, current membership and authenticated exchange. A replay
+or a failed save cannot schedule this extra work. Normal holder rotation and
+the next scan still run if the supplier cannot provide the object.
+
 Direct Studio and Files requests select reachable holders by authenticated membership and by
 their current transport connection. The founder uses the same data paths as other holders.
 A common founder connection alone does not introduce all the other peers. To keep working

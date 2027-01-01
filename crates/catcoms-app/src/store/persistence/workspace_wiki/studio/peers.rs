@@ -2,10 +2,10 @@
 //! graph carries public context only. Each use checks the current original
 //! wrapper again before retaining plaintext or committing an inbound page.
 use super::*;
-use crate::store::epoch_studio::PreparedStudioSource;
+use crate::store::epoch_studio::{EpochStudioState, PreparedStudioSource};
 use catcoms_replication::studio::{
     catchup::{StudioPageOutcome, StudioPageProvider},
-    StudioKind, StudioProjection, StudioTarget,
+    StudioProjection, StudioTarget,
 };
 use catcoms_rt::{Clock, RequestCancellation};
 use catcoms_sync::owner_v2::{
@@ -135,7 +135,9 @@ pub enum NativeStudioPeerResult {
     PixelQuery(Option<WorkspaceStudioPull>, usize),
     PixelInstalled(bool),
     Answer(NativeStudioAnswer),
-    Applied((usize, Option<[u8; 32]>)),
+    /// At most one visible object from the first committed Index. This is
+    /// only a scheduling hint. Fetch its frontier and obtain a fresh grant.
+    Applied((usize, Option<[u8; 32]>), Option<StudioTarget>),
 }
 pub(super) struct PeerJob {
     prepared: Arc<NativeStudioPreparation>,
@@ -314,21 +316,10 @@ impl PeerJob {
                     if let StudioProjection::Index(index) =
                         unit.projection().map_err(|_| refused())?
                     {
-                        for (object, entry) in index.objects {
-                            let Some(creation) = entry.creations.first() else {
-                                continue;
-                            };
-                            objects.push(match creation.value.kind {
-                                StudioKind::Score => StudioTarget::Score {
-                                    channel: target.channel(),
-                                    object,
-                                },
-                                StudioKind::Flipnote => StudioTarget::Flipnote {
-                                    channel: target.channel(),
-                                    object,
-                                },
-                            });
-                        }
+                        objects.extend(EpochStudioState::visible_index_targets(
+                            target.channel(),
+                            index,
+                        ));
                     }
                 }
                 NativeStudioPeerResult::Frontier(
@@ -507,7 +498,8 @@ impl PeerJob {
                         .store
                         .ingest_native_studio_page(number, access, page, held, &mut budget);
                 child.store.studio_write_scope = None;
-                NativeStudioPeerResult::Applied(result?)
+                let (progress, hint) = result?;
+                NativeStudioPeerResult::Applied(progress, hint)
             }
         };
         original.current()?;
