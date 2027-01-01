@@ -197,7 +197,9 @@
   const archiveStart = $derived(!archive?.after);
   const archiveLimit = $derived(archive?.limit);
   $effect(() => { void archiveStart; void archiveLimit; archiveBudget = archivePageLimit; });
-  const archiveKey = $derived(`archive:${archive?.after}/${archive?.reviewedAfter}/${archive?.wanted?.[0]}`);
+  // The number of skipped records is part of the key, so rereads that succeed do
+  // not use up the tries. A read that fails or is busy keeps its back-off.
+  const archiveKey = $derived(`archive:${archive?.after}/${archive?.reviewedAfter}/${archive?.wanted?.[0]}/${archive?.gaps?.skipped.length ?? 0}`);
   // Older rows are on their way. This stays true between the pages of a scan and
   // through its short retries, so the top line does not flicker. It gives way to
   // the button when the scan stops trying, so the reader can ask again.

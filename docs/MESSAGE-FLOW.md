@@ -85,6 +85,7 @@ time. A time more than five minutes ahead of this device's clock counts as no
 claim to be recent. Such rows rank below the others, and among themselves by
 signed time, so a reader with a slow clock still gets the newest messages. Half
 of the window is shared equally between authors, each with their own newest rows.
+With more authors than places in that half, it goes to the newest of those rows.
 Until the scan ends, a newer row can still appear. When an edit, a deletion or a
 newer row leaves a place in the window without its text, the app reads that
 message by itself.
@@ -101,7 +102,7 @@ ahead, so it gets a place of its own:
 Places are provisional until the opening scan ends. After that they stay as they
 are while the conversation is selected, through rescans, a wider window and
 visits to the Inbox, files or wiki. Nothing stores them. Choosing a group in the
-server list, a channel switch, a lock or a removal forgets them, so such a row
+server list, a lock or a removal forgets them, so such a row
 can sit elsewhere after that. The row still shows its signed time of day, with a
 small mark that says "This sender's clock looks wrong". The label of the mark
 also gives the full signed date, unless no calendar can show it. The user's own
@@ -112,7 +113,8 @@ The scan remembers signers and signed times, never text, for the open
 conversation. A rescan reads only bodies that are new or belong in the window.
 Beside each index page it also reads up to eight rows of the window, newest
 first, so the messages that were on screen return first. A switch, lock or
-removal forgets the remembered times.
+removal forgets the remembered times. Chat V2 shows one group with one channel
+per vault so far, so choosing that group again is the only such switch.
 
 "Earlier messages" widens the window by 64 and reads only those bodies, along
 with the next page of own history. Approved posts that were already read are
@@ -334,7 +336,8 @@ archive. A message that the founder verified but could not save therefore waits
 for another holder that has it. A founder keeps a hint that arrives
 during that holder's sweep and rechecks the holder after five seconds,
 without the longer quiet delay. A loss without a name buys each holder one
-early sweep in the same way, but does not restart its quiet delay.
+early sweep in the same way, but does not restart its quiet delay. An early
+sweep that gets no answer counts as that sweep.
 If a live-gossip loss hint selects an own-outbox inventory whose
 request times out, the worker can prioritize that same outbox once
 after an ordinary discovery turn and the usual request backoff. An

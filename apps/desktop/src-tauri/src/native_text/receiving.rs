@@ -1222,13 +1222,16 @@ async fn replay_local_dependency(
                 &mut OsCryptoRng,
             );
             if result == Err(V2MemberSaveRefusal::ReceiveCapacity) && may_rotate {
-                if !selected.mounted_receive_archive(&row, &scope).ok()?
-                    || !child.is_for_original_row_cached(&row)
-                    || scope.is_cancelled()
-                {
-                    return None;
+                match selected.mounted_receive_archive(&row, &scope) {
+                    Ok(true) if child.is_for_original_row_cached(&row) && !scope.is_cancelled() => {
+                        *slot = None;
+                    }
+                    // The full ledger stays until a busy archive can be checked.
+                    Err(V2MemberSaveRefusal::Busy) => {
+                        return Some(Err(V2MemberSaveRefusal::Busy));
+                    }
+                    _ => return None,
                 }
-                *slot = None;
             }
             Some(result)
         })
@@ -1346,6 +1349,8 @@ async fn finish_apply(
 
 /// Another reader holds the archive for milliseconds at a time. Waiting it out
 /// here costs far less than leaving a verified message to a history sweep.
+/// Each try also waits out a busy row with a limit of its own. So on a row that
+/// stays busy the whole wait can last about twice `FRAME_RETRY_MS`.
 async fn wait_out_busy_archive<F: Future<Output = Option<JoinedApply>>>(
     clock: &impl Clock,
     scope: RequestCancellation,
@@ -1432,14 +1437,17 @@ fn apply_original(
         {
             return Some(Ok(JoinedApply::RetryAfterRollover));
         }
-        if status == Err(V2MemberSaveRefusal::ReceiveCapacity)
-            && may_rotate
-            && selected.mounted_receive_archive(row, scope).ok()?
-            && original.is_for_original_row_cached(row)
-            && !scope.is_cancelled()
-        {
-            *slot = None;
-            return Some(Ok(JoinedApply::RetryAfterRollover));
+        if status == Err(V2MemberSaveRefusal::ReceiveCapacity) && may_rotate {
+            match selected.mounted_receive_archive(row, scope) {
+                Ok(true) if original.is_for_original_row_cached(row) && !scope.is_cancelled() => {
+                    *slot = None;
+                    return Some(Ok(JoinedApply::RetryAfterRollover));
+                }
+                // The full ledger stays until a busy archive can be checked.
+                Err(V2MemberSaveRefusal::Busy) => return Some(Err(V2MemberSaveRefusal::Busy)),
+                Err(_) => return None,
+                Ok(_) => {}
+            }
         }
         return JoinedApply::staging(status);
     }
@@ -1459,11 +1467,12 @@ fn apply_original(
         Ok(None) => {
             // Only a layout with no archive can publish from its live ledger.
             local.settle_archive_change(action, target);
-            selected
-                .project_received_member(ledger, original, scope)
-                .ok()
-                .map(JoinedApply::Ordinary)
-                .map(Ok)
+            match selected.project_received_member(ledger, original, scope) {
+                Ok(status) => Some(Ok(JoinedApply::Ordinary(status))),
+                // Staging the same original again is safe, so try it again.
+                Err(V2MemberSaveRefusal::Busy) => Some(Err(V2MemberSaveRefusal::Busy)),
+                Err(_) => None,
+            }
         }
         Ok(Some(_)) => {
             local.settle_archive_change(action, target);

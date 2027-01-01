@@ -1263,9 +1263,11 @@ pub struct NativeTextFounderReceived {
     /// Whether the selected archive covered the action. No value means this
     /// vault has no mounted shared history namespace.
     pub archived: Option<bool>,
-    /// Only a momentary lock or a short account refused the archive write.
-    /// Nothing was written, so `archived` is `Some(false)`, and repeating the
-    /// same frame tries the write again. False for every other result.
+    /// Only a momentary lock or a short account stood in the way, and repeating
+    /// the same frame is safe. `archived` is `Some(false)`. Almost always nothing
+    /// was written. A recovered founder can also meet a busy registry just after
+    /// the write, and then the repeat finds the saved record.
+    /// False for every other result.
     pub archive_busy: bool,
 }
 

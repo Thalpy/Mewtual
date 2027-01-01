@@ -2275,6 +2275,11 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                     });
                     assert!(reached);
                     assert_eq!(refused.err(), Some(expected), "{fault:?}");
+                    let (refused, reached) = with_history_mount_fault_for_test(fault, 0, || {
+                        founder_capture().archived_founder_action_page(channel, None, 8, &fresh)
+                    });
+                    assert!(reached);
+                    assert_eq!(refused.err(), Some(expected), "paging, {fault:?}");
                 }
             }
             // A short archive account passes in a moment. The answer must say
@@ -6193,6 +6198,19 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                             .unwrap(),
                         Some(if chain.iter().any(|(id, _)| *id == entry.action) { entry.action } else { created.0 }),
                     );
+                    assert_eq!(third_row().mounted_receive_archive(&third_selection, &fresh), Ok(true));
+                    for (fault, expected) in HISTORY_MOUNT_ANSWERS {
+                        let (refused, reached) = with_history_mount_fault_for_test(fault, 0, || {
+                            third_row().mounted_receive_archive(&third_selection, &fresh)
+                        });
+                        assert!(reached);
+                        assert_eq!(refused, Err(expected), "before a rotation, {fault:?}");
+                        let (refused, reached) = with_history_mount_fault_for_test(fault, 0, || {
+                            third_row().selected_discovered_target(&third_selection, &page, entry.action, &fresh)
+                        });
+                        assert!(reached);
+                        assert_eq!(refused.err(), Some(expected), "a discovered target, {fault:?}");
+                    }
                     discovered.push((entry.action, entry.ordinal));
                     if discovered.len() == 2 {
                         refuse_late_request(&mut third_rng);

@@ -607,7 +607,7 @@ impl NativeTextColdFounderSource {
             || {
                 work.recovered_founder_resources(FOUNDER_RECEIVE_LEDGER_FEE)
                     .map(|(_, fee)| fee)
-                    .map_err(|_| V2MemberSaveRefusal::Busy)
+                    .map_err(after_proof)
             },
             |ledger| {
                 ledger
@@ -764,7 +764,7 @@ impl NativeTextColdFounderSource {
             || {
                 work.recovered_founder_resources(FOUNDER_RECEIVE_LEDGER_FEE)
                     .map(|(_, fee)| fee)
-                    .map_err(|_| V2MemberSaveRefusal::Busy)
+                    .map_err(after_proof)
             },
             |ledger| {
                 ledger

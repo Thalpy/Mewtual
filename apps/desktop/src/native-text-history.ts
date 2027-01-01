@@ -626,7 +626,9 @@ const claimOf = (row: NativeReceived): ReceivedClaim =>
  *   signed time: for a reader whose own clock is slow they are the recent ones.
  * - Half of the window is shared out equally between the authors, and each fills
  *   their share with their own newest rows. A slow or wild clock, at either end,
- *   therefore cannot hide everything an author wrote.
+ *   therefore cannot hide everything an author wrote. With more authors than
+ *   places in that half, it goes to the newest rows among the authors' own newest
+ *   ones, so people who left long ago cannot push out the current conversation.
  *
  * An author who posts many rows with honest times can still fill the other half.
  * Equal times go by ActionId, so that every scan makes the same choice. This
@@ -634,19 +636,22 @@ const claimOf = (row: NativeReceived): ReceivedClaim =>
 function rankReceived(claims: Iterable<readonly [string, ReceivedClaim]>, limit: number, now: number): string[] {
   type Ranked = { action: string; ms: number; shared: boolean; ahead: boolean };
   const newestFirst = (a: Ranked, b: Ranked) => b.ms - a.ms || (a.action < b.action ? 1 : -1);
+  const byTime = (a: Ranked, b: Ranked) => Number(a.ahead) - Number(b.ahead) || newestFirst(a, b);
   const authors = new Map<string | null, Ranked[]>();
   for (const [action, { signer, ms }] of claims) {
     const row = { action, ms, shared: false, ahead: ms > now + NATIVE_CLOCK_GRACE_MS };
     const own = authors.get(signer);
     if (own) own.push(row); else authors.set(signer, [row]);
   }
-  const share = Math.max(1, Math.floor(limit / 2 / authors.size));
+  const half = Math.floor(limit / 2), share = Math.max(1, Math.floor(half / authors.size));
+  const shares: Ranked[] = [];
   for (const [signer, own] of authors) {
     // Rows without a signed time have no known author to share with.
-    if (signer !== null) for (const row of own.sort(newestFirst).slice(0, share)) row.shared = true;
+    if (signer !== null) shares.push(...own.sort(newestFirst).slice(0, share));
   }
+  for (const row of shares.sort(byTime).slice(0, half)) row.shared = true;
   return [...authors.values()].flat()
-    .sort((a, b) => Number(b.shared) - Number(a.shared) || Number(a.ahead) - Number(b.ahead) || newestFirst(a, b))
+    .sort((a, b) => Number(b.shared) - Number(a.shared) || byTime(a, b))
     .map(row => row.action);
 }
 
@@ -782,7 +787,12 @@ export function mergeNativeArchive<T extends { items: NativeReceived[]; reviewed
   const replaced = new Set([...retired, ...rows.map(row => row.action)]);
   const items = [...archive.items.filter(row => !replaced.has(row.action)), ...rows].filter(row => kept.has(row.action));
   const loaded = new Set(items.map(row => row.action));
-  const wanted = window.filter(action => !loaded.has(action)), fill = wanted.length > 0;
+  // Read the missing rows newest first. The shares come first in the ranking, and
+  // one of them can be much older than the rows that the reader looks at.
+  const msOf = (action: string) => known.get(action)!.ms;
+  const ahead = (action: string) => Number(msOf(action) > now + NATIVE_CLOCK_GRACE_MS);
+  const wanted = window.filter(action => !loaded.has(action)).sort((a, b) => ahead(a) - ahead(b) || msOf(b) - msOf(a));
+  const fill = wanted.length > 0;
   const reviewed = archive.reviewed?.some(row => replaced.has(row.action))
     ? archive.reviewed.filter(row => !replaced.has(row.action)) : archive.reviewed;
   const truncated = !!archive.truncated || ranked.length > limit;

@@ -963,10 +963,9 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         caller: &RequestCancellation,
     ) -> Result<bool, V2MemberSaveRefusal> {
         self.with_member_receiver(selection, caller, |source| {
-            source
-                .store
-                .has_mounted_shared_history()
-                .map_err(|_| V2MemberSaveRefusal::Unavailable)
+            source.store.has_mounted_shared_history().map_err(|error| {
+                V2MemberSaveRefusal::from_store(&error, V2MemberSaveRefusal::Unavailable)
+            })
         })
     }
 

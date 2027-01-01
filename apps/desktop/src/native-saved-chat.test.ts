@@ -685,6 +685,33 @@ test("messages that the scan gave up on are announced, with a button to try agai
   } finally { await unmount(app); }
 });
 
+test("rereads that make progress go on, and one that does not backs off", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const target = document.createElement("div");
+  const skipped = (count: number) => Array.from({ length: count }, (_, n) => ({ action: n.toString(16).padStart(64, "0"), tries: 0 }));
+  const gaps = writable<NativeArchiveGaps>({ stalls: 0, skipped: skipped(48), missing: false });
+  const state = fromStore(gaps);
+  let reads = 0, stuck = false;
+  const app = mount(NativeSavedChat, { target, props: {
+    rows: [], get archive() { return { items: [post(1, "1", "readable")], note: null, loading: false, more: false,
+      retry: state.current.skipped.length > 0, gaps: state.current }; },
+    readArchive() { reads++; if (!stuck) gaps.update(now => ({ ...now, skipped: now.skipped.slice(8) })); },
+    loaded: true, loading: false, failure: null, more: false, text: "", busy: false,
+    change() {}, send() {}, refresh() {}, loadMore() {},
+  } });
+  const pass = async (seconds: number) => { for (let n = 0; n < seconds; n++) { t.mock.timers.tick(1000); await settleTimers(); } };
+  try {
+    flushSync();
+    await pass(20);
+    assert.deepEqual([reads, state.current.skipped.length], [6, 0], "six turns without the long pause");
+    // The same records fail every time, so the tries for them run out.
+    stuck = true; reads = 0;
+    gaps.set({ stalls: 0, skipped: skipped(5), missing: false }); flushSync();
+    await pass(50);
+    assert.equal(reads, 3);
+  } finally { await unmount(app); }
+});
+
 test("a chat in which no saved message could be loaded does not say that there are none", async () => {
   const target = document.createElement("div");
   const gaps = writable<NativeArchiveGaps>({ stalls: 0, skipped: [], missing: true });

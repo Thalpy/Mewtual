@@ -187,7 +187,7 @@ impl SharedHistoryReplay<'_> {
         if !self
             .store
             .has_mounted_shared_history()
-            .map_err(|_| Refusal::Busy)?
+            .map_err(|error| Refusal::from_store(&error, Refusal::Unavailable))?
         {
             return Ok(SharedHistoryTargetSelection::Unmounted);
         }
