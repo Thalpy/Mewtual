@@ -135,6 +135,7 @@ up the rest of that list. A failure counts only in a turn in which the other
 list did not move on. Such turns follow each other within a second, and a brief
 fault would otherwise use up every try. A message whose read after a notice
 fails joins the same rereads, because that notice took its row off the screen.
+So does one whose read has met nothing but contention for two seconds.
 If anything is still missing then, a line under the chat says "Some received
 messages could not be loaded." and offers a refresh. That button and "Earlier
 messages" try those records again by name, and the rows on screen stay. They go

@@ -62,8 +62,8 @@ std::thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// Test only: the same for the first list page or message body that this
-/// device's own chat reads inside `run`.
+/// Test only: the same for the first list page, message body or receiver lookup
+/// that this device reads for itself inside `run`.
 #[cfg(all(test, any(windows, target_os = "linux")))]
 pub(in crate::store) fn with_display_fault_for_test<T>(
     fault: AncestorFault,
@@ -387,13 +387,23 @@ impl ServerStore {
             })
     }
 
+    /// Look a record up for this device's own receiver, which may finish a
+    /// pending save first. The receiver repeats a lookup that met a busy archive
+    /// and counts any other refusal against the peer's page, so a held lock and
+    /// a short account are named here as they are for the chat below.
     pub(in crate::store) fn read_shared_history_record(
         &self,
         scope: SharedHistoryScope,
         action: ActionId,
     ) -> Result<Option<SavedSharedOriginal>, AppError> {
+        #[cfg(all(test, any(windows, target_os = "linux")))]
+        if let Some(fault) = DISPLAY_FAULT.take() {
+            return self.with_archive_fault_for_test(fault, || {
+                self.read_shared_history_record(scope, action)
+            });
+        }
         self.with_shared_history(scope, |disk, _, _, key, payment| {
-            disk.read(key, action, &self._session, payment)
+            disk.read_as(SelectedRead::Display, key, action, &self._session, payment)
         })
     }
 

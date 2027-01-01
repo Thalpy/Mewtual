@@ -592,6 +592,9 @@ function leaveBehind(gaps: NativeArchiveGaps, actions: Iterable<string>): Native
     : { ...gaps, skipped: skipped.slice(0, NATIVE_RECEIVED_WINDOW), missing: true, relist: true, relistReviewed: true };
 }
 
+/** How long the read after a notice repeats quickly while it meets contention. */
+export const NATIVE_RECEIVED_BUSY_MS = 2_000;
+
 /** A notice took this record off the screen and its own read then failed. The
  * scan may be past it, so give it the same bounded rereads as a skipped one. */
 export function missNativeReceived(gaps: NativeArchiveGaps | undefined, action: string): NativeArchiveGaps {
@@ -608,10 +611,11 @@ export function foundNativeReceived(gaps: NativeArchiveGaps | undefined, action:
 
 /** The reader asked for more, so everything that was given up gets another turn.
  * Known records are read by name. Only a list that was itself given up, or that
- * holds more than could be remembered, starts over: a full one has 256 pages. */
-export function retryNativeArchiveGaps(gaps: NativeArchiveGaps | undefined) {
+ * holds more than could be remembered, starts over: a full one has 256 pages.
+ * `waiting` names records that wait for their save and get a read as well. */
+export function retryNativeArchiveGaps(gaps: NativeArchiveGaps | undefined, waiting: Iterable<string> = []) {
   if (!gaps?.missing) return {};
-  const skipped = leaveBehind({ stalls: 0, skipped: gaps.skipped, missing: false }, gaps.lost ?? []);
+  const skipped = leaveBehind({ stalls: 0, skipped: gaps.skipped, missing: false }, [...gaps.lost ?? [], ...waiting]);
   return { gaps: skipped, retry: true,
     ...(gaps.relist ? { after: null, more: true } : {}),
     ...(gaps.relistReviewed ? { reviewedAfter: null } : {}) };

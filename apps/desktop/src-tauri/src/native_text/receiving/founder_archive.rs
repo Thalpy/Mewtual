@@ -549,7 +549,7 @@ impl Recovery {
                 )
                 .await?;
             match result {
-                Ok(Some(create)) => source.notify_received(app, state, Some(create)).await,
+                Ok(Some(create)) => source.notify_own(app, state, create).await,
                 Err(V2MemberSaveRefusal::Busy) if response.is_current_cached() => {
                     walk.replies.push(response);
                     self.walk = Some(walk);

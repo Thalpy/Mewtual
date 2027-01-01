@@ -517,8 +517,9 @@
           // A page the reader asked for leaves the native scan where it is.
           if (!job.interactive) scanning = unfinished(job.key) ? job.key : "";
           // A later append can request another poll of the same pending tick.
-          // Each successful selection finishes its own retry budget.
-          if (own[job.key] && !dueSelection(job.key)) {
+          // Each successful selection finishes its own retry budget. So does a
+          // scan that ended: its next fault is a new one and gets quick tries.
+          if (job.archivePage ? !unfinishedScan : own[job.key] && !dueSelection(job.key)) {
             const remaining = new Map(attempts);
             remaining.delete(job.key);
             attempts = remaining;
@@ -665,7 +666,7 @@
       onclick={() => { resume(); edgeRequest = "earlier"; }}>{loadingOlder ? "Loading older messages" : "Earlier messages"}</button></li>{/if}
     {#if failure && !timeline.length && !visibleEchoes.length}<li class="muted" role="status">Couldn’t load your messages.</li>
     {:else if !timeline.length && !visibleEchoes.length && (!loaded || loading || archive?.loading)}<li class="muted">Loading messages…</li>
-    {:else if !timeline.length && !visibleEchoes.length && !earlier && !more && !archive?.more && !archive?.retry && !unreadable && loaded}<li class="muted">No messages on this device yet.</li>{/if}
+    {:else if !timeline.length && !visibleEchoes.length && !earlier && !more && !archive?.more && !archive?.retry && !archive?.unsettled && !unreadable && loaded}<li class="muted">No messages on this device yet.</li>{/if}
     {#each timeline as row (row.action)}
       {@const view = row.original ? own[row.action]?.item : null}
       {@const mark = view ? ownMark(view.revision, view.status, view.holders) : row.item ? receivedMarks[row.item.certainty] : null}

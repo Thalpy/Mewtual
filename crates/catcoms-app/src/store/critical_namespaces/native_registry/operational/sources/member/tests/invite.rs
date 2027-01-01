@@ -5688,6 +5688,15 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                     &third_selection, &another_page, &missing, false, fresh.clone(), &mut third_rng,
                 ), Err(V2MemberSaveRefusal::Stale)));
                 drop(another_page);
+                for (fault, expected) in ARCHIVE_STEP_ANSWERS {
+                    let (refused, reached) = with_display_fault_for_test(fault, || {
+                        third_row().prepare_archive_parent_request_if_needed(
+                            &third_selection, (&page, &missing), (false, true), fresh.clone(), &mut third_rng,
+                        )
+                    });
+                    assert!(reached, "{fault:?}");
+                    assert_eq!(refused.err(), Some(expected), "a missing parent, {fault:?}");
+                }
                 let relay = third_row().prepare_archive_parent_request_if_needed(
                     &third_selection, (&page, &missing), (false, true), fresh.clone(), &mut third_rng,
                 ).unwrap().expect("a missing parent needs the exact archive request");
@@ -6293,6 +6302,20 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                         });
                         assert!(reached);
                         assert_eq!(refused.err(), Some(expected), "a discovered target, {fault:?}");
+                    }
+                    // The sweep repeats a lookup that only met a busy archive.
+                    // Anything else would end the turn and count against the page.
+                    for (fault, expected) in ARCHIVE_STEP_ANSWERS {
+                        let (refused, reached) = with_display_fault_for_test(fault, || {
+                            third_row().selected_discovered_target(&third_selection, &page, entry.action, &fresh)
+                        });
+                        assert!(reached, "{fault:?}");
+                        assert_eq!(refused.err(), Some(expected), "a discovered record, {fault:?}");
+                        let (refused, reached) = with_display_fault_for_test(fault, || {
+                            third_row().selected_archive_target_data(&third_selection, channel, entry.action, &fresh)
+                        });
+                        assert!(reached, "{fault:?}");
+                        assert_eq!(refused.err(), Some(expected), "a saved target, {fault:?}");
                     }
                     discovered.push((entry.action, entry.ordinal));
                     if discovered.len() == 2 {

@@ -226,7 +226,7 @@
   import { decodeNativeMembershipNotice, decodeRestoredChatSession, type NativeTextServer } from "./native-text-session";
   import {
     decodeNativeReceived, decodeNativeReceivedNotice, decodeNativeReviewRemovals, foundNativeReceived, isNativeHistoryBusy,
-    isNativeSaveWaiting, keepNewestReceived, mergeNativeArchive, mergeNativeOriginalWindow, missNativeReceived, retryNativeArchiveGaps,
+    isNativeSaveWaiting, keepNewestReceived, mergeNativeArchive, mergeNativeOriginalWindow, missNativeReceived, NATIVE_RECEIVED_BUSY_MS, retryNativeArchiveGaps,
     NATIVE_ARCHIVE_REREADS, NATIVE_ORIGINAL_PAGE_SIZE, NATIVE_RECEIVED_LIMIT,
     NATIVE_RECEIVED_WINDOW, nativeArchiveGaps, nativeInboxEntries, nativeLeaveHistoryDisclosure, openNativeDepartedArchive,
     readNativeArchivedActions, readNativeCreateExtension, readNativeOriginals, readNativeOwnMessage, readNativeReceivedArchive,
@@ -450,7 +450,9 @@
   let nativeReceived = $state.raw<NativeReceived[]>([]);
   let nativeReceivedScope = $state.raw<{ server: number; channel: string; context: string } | null>(null);
   let nativeReceivedRevision = 0;
-  const nativeReceivedReads = new Map<string, { dirty: boolean; current: () => boolean; read: () => Promise<void> }>();
+  const nativeReceivedReads = new Map<string, { dirty: boolean; current: () => boolean; read: () => Promise<void>;
+    /** When the quick repeats of a busy read end. Set by its first busy answer. */
+    busyUntil: number | null }>();
   let nativeReceivedPump: Promise<void> | null = null;
   let nativeArchive = $state.raw<{
     server: number; channel: string; context: string; items: NativeReceived[]; reviewed: NativeReceived[];
@@ -8342,6 +8344,7 @@
     const work = {
       dirty: false,
       current,
+      busyUntil: null,
       async read() {
         const raw = await invoke<unknown>("get_message_page", {
           server, channel, expectedContext: context, receivedAction: action, presentation: "signed-reply",
@@ -8411,10 +8414,15 @@
         }
         if (nativeReceivedReads.get(action) !== work) continue;
         nativeReceivedReads.delete(action);
-        if (work.current() && (busy || work.dirty)) {
+        // Contention normally ends within these repeats. If it lasts, the slower
+        // rereads below take over, which also tell the reader that one is waited for.
+        const now = performance.now();
+        work.busyUntil = busy ? work.busyUntil ?? now + NATIVE_RECEIVED_BUSY_MS : null;
+        const repeat = work.busyUntil !== null && now < work.busyUntil;
+        if (work.current() && (repeat || work.dirty)) {
           nativeReceivedReads.set(action, work);
           if (busy) await new Promise<void>(resolve => setTimeout(resolve, 100));
-        } else if (missed && work.current() && nativeArchive) {
+        } else if ((missed || busy) && work.current() && nativeArchive) {
           // The notice took this row off the screen, and the scan may already be
           // past it. Its bounded rereads bring it back, or tell the reader. Without
           // an archive the opening scan is still to come and finds it anyway.
@@ -8559,12 +8567,15 @@
   }
 
   /** Give what the scan gave up on another turn and keep every row on screen. The
-   * pane then asks for the reads. Returns false if nothing was given up. */
+   * pane then asks for the reads. Returns false if only a new scan can help. */
   function retryNativeReceived(): boolean {
     const page = nativeArchive;
     if (!page?.gaps?.missing || page.loading || page.server !== activeServerId
       || page.channel !== cur?.active || page.context !== cur?.context) return false;
-    nativeArchive = { ...page, ...retryNativeArchiveGaps(page.gaps) };
+    // The same button belongs to changes that wait for their save. The notice for
+    // one may have been lost, so read those by name too, unless some have no name.
+    if (unsettledActions.has("overflow")) return false;
+    nativeArchive = { ...page, ...retryNativeArchiveGaps(page.gaps, unsettledActions) };
     return true;
   }
 

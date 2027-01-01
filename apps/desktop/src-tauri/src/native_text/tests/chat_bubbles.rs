@@ -795,6 +795,35 @@ async fn automatic_discovery_reconnects_two_members_without_the_founder_or_saved
     reader.close().await;
 }
 
+/// Keep every chat notice that reaches this desktop's window.
+fn collect_chat_notices(desktop: &Desktop) -> Arc<std::sync::Mutex<Vec<Value>>> {
+    use tauri::Listener;
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    desktop.app.listen_any("chat-v2-received", move |event| {
+        let notice = serde_json::from_str(event.payload()).unwrap();
+        sink.lock().unwrap().push(notice);
+    });
+    seen
+}
+
+/// A confirmed copy tells the author's window to read its own message again.
+/// Without the mark the window would look for it among the received ones. Any of
+/// the receipt and archive lanes may have sent these, and the rule is one.
+fn assert_own_notices(seen: &std::sync::Mutex<Vec<Value>>, create: ActionId) {
+    let seen = seen.lock().unwrap();
+    let id = id_hex(create);
+    let notices: Vec<_> = seen
+        .iter()
+        .filter(|notice| notice["action"] == id)
+        .collect();
+    assert!(!notices.is_empty(), "no notice for {id}: {seen:?}");
+    assert!(
+        notices.iter().all(|notice| notice["own"] == true),
+        "{notices:?}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn silent_holders_confirm_the_exact_outbox_revision_without_posting_replies() {
     let root = tempfile::tempdir().unwrap();
@@ -825,6 +854,8 @@ async fn silent_holders_confirm_the_exact_outbox_revision_without_posting_replie
                 .to_owned(),
         );
     }
+    let founder_notices = collect_chat_notices(&founder);
+    let author_notices = collect_chat_notices(&author);
     let create = founder
         .save(
             "send_message",
@@ -833,6 +864,7 @@ async fn silent_holders_confirm_the_exact_outbox_revision_without_posting_replie
         )
         .await;
     await_silent_copies(&founder, create, create, &holders).await;
+    assert_own_notices(&founder_notices, create);
     // B just proved possession of F's post. Asking B for exactly that same ID
     // from A must produce the successful empty response, never F's bytes.
     let target_peer = reader.share().await.peer;
@@ -942,6 +974,7 @@ async fn silent_holders_confirm_the_exact_outbox_revision_without_posting_replie
         )
         .await;
     await_silent_copies(&author, post, edit, &holders[1..]).await;
+    assert_own_notices(&author_notices, post);
     reader.close().await;
     author.close().await;
 }

@@ -626,7 +626,7 @@ impl<T: MeshTransport, R: CryptoRngCore> PreparedV2TextHost<T, R> {
                 }
                 let target = store
                     .selected_shared_history_target(history.scope, action)
-                    .map_err(|_| Refusal::Failed)?;
+                    .map_err(|error| Refusal::from_store(&error, Refusal::Failed))?;
                 check_governed_member(&self.owner, governed, &lane.domain, verifier, store)
                     .map_err(|_| Refusal::Stale)?;
                 if signal.is_cancelled() {

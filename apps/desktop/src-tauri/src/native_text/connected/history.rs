@@ -791,7 +791,7 @@ impl PeerSweep {
         }
     }
 
-    fn observe_replay(&mut self, outcome: ReplayOutcome) -> Option<ActionId> {
+    fn observe_replay(&mut self, outcome: ReplayOutcome) -> Option<ExactNotice> {
         match outcome {
             ReplayOutcome::Missing(action, proof) => {
                 #[cfg(test)]
@@ -803,7 +803,7 @@ impl PeerSweep {
                 #[cfg(test)]
                 eprintln!("chat history worker selected an exact original");
                 self.finish_original(true);
-                Some(target)
+                Some(ExactNotice::Received(target))
             }
             ReplayOutcome::Empty => {
                 self.holder_archive_empty();
@@ -814,8 +814,32 @@ impl PeerSweep {
             ReplayOutcome::Refetch => None,
             ReplayOutcome::Deferred(notice) => {
                 self.finish_original(false);
-                notice
+                notice.map(ExactNotice::Received)
             }
+        }
+    }
+}
+
+/// What the window should read again after an exact turn. The two kinds are told
+/// apart here because the window looks for them in different places.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExactNotice {
+    /// A peer confirmed a copy of this message of the user's own.
+    Own(ActionId),
+    /// This received message was selected or changed.
+    Received(ActionId),
+}
+
+impl ExactNotice {
+    async fn send<R: tauri::Runtime>(
+        self,
+        app: &tauri::AppHandle<R>,
+        state: &AppState,
+        source: &Source,
+    ) {
+        match self {
+            Self::Own(create) => source.notify_own(app, state, create).await,
+            Self::Received(target) => source.notify_received(app, state, Some(target)).await,
         }
     }
 }
@@ -824,7 +848,7 @@ type ExactTurn = (
     PeerSweep,
     Option<ParkedOriginal>,
     Suspended,
-    Option<ActionId>,
+    Option<ExactNotice>,
 );
 
 fn spawn_exact_turn<F>(tasks: &mut JoinSet<ExactTurn>, turn: F)
@@ -879,7 +903,7 @@ pub(super) async fn recover<R: tauri::Runtime>(
     // lane has its own paid lower slot and retains the original route.
     let mut inventory = JoinSet::new();
     let mut inventory_peer = None;
-    let mut exact = JoinSet::new();
+    let mut exact = JoinSet::<ExactTurn>::new();
     let mut exact_peer = None;
     let mut review_schedule = ReviewPollSchedule::new(SystemClock.monotonic_ms());
     let mut review_contact = None;
@@ -931,8 +955,8 @@ pub(super) async fn recover<R: tauri::Runtime>(
                     continue;
                 }
                 peers.push_back(sweep);
-                if let Some(target) = notice {
-                    source.notify_received(app, &state, Some(target)).await;
+                if let Some(notice) = notice {
+                    notice.send(app, &state, source).await;
                 }
             }
         }
@@ -985,15 +1009,15 @@ pub(super) async fn recover<R: tauri::Runtime>(
             if let Some(outcome) = resume_entry(&state, source, &mut parked, &mut suspended).await {
                 let notice = finish_replay(&mut sweep, parked.take(), &mut suspended, outcome);
                 peers.push_back(sweep);
-                if let Some(target) = notice {
+                if let Some(notice) = notice {
                     #[cfg(test)]
                     let notify_started = SystemClock.monotonic_ms();
-                    source.notify_received(app, &state, Some(target)).await;
+                    notice.send(app, &state, source).await;
                     #[cfg(test)]
                     {
                         let elapsed = SystemClock.monotonic_ms().saturating_sub(notify_started);
                         if elapsed >= 100 {
-                            eprintln!("chat history notice for {target:?} took {elapsed} ms");
+                            eprintln!("chat history notice {notice:?} took {elapsed} ms");
                         }
                     }
                 }
@@ -1545,7 +1569,7 @@ async fn turn_exact(
     parked: &mut Option<ParkedOriginal>,
     suspended: &mut Suspended,
     resume_only: bool,
-) -> Option<ActionId> {
+) -> Option<ExactNotice> {
     let page = sweep.page.clone()?;
     let Some(action) = page.action_at(sweep.next_entry) else {
         // The verified page may retire between the scheduler and this
@@ -1650,9 +1674,9 @@ async fn turn_exact(
         );
     }
     match fetched {
-        Some(EntryResult::Copy(notice)) => {
+        Some(EntryResult::Copy(confirmed)) => {
             sweep.finish_original(true);
-            return notice;
+            return confirmed.map(ExactNotice::Own);
         }
         Some(EntryResult::Covered(count)) => {
             for _ in 0..count.get() {
@@ -1698,7 +1722,7 @@ fn finish_replay(
     work: Option<ParkedOriginal>,
     suspended: &mut Suspended,
     outcome: ReplayOutcome,
-) -> Option<ActionId> {
+) -> Option<ExactNotice> {
     let missing = matches!(&outcome, ReplayOutcome::Missing(..));
     let prior_entry = sweep.next_entry;
     let requested = if missing {
@@ -2001,6 +2025,8 @@ enum Fetch {
 
 #[cfg_attr(test, derive(Debug))]
 enum EntryResult {
+    /// A peer's copy was checked. It names the user's own message if the copy
+    /// was not known before.
     Copy(Option<ActionId>),
     Covered(std::num::NonZeroUsize),
     Deferred,

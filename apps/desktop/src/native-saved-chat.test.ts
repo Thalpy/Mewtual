@@ -786,6 +786,28 @@ test("rereads that make progress go on, and one that does not backs off", async 
   } finally { await unmount(app); }
 });
 
+test("a reread that succeeded leaves the quick tries of a later fault alone", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const target = document.createElement("div");
+  const skipped = writable<{ action: string; tries: number }[]>([]);
+  const state = fromStore(skipped);
+  let reads = 0;
+  const app = mount(NativeSavedChat, { target, props: {
+    rows: [], get archive() { return { items: [post(1, "1", "readable")], note: null, loading: false, more: false,
+      retry: state.current.length > 0, gaps: { stalls: 0, skipped: state.current, missing: false } }; },
+    readArchive() { reads++; skipped.set([]); },
+    loaded: true, loading: false, failure: null, more: false, text: "", busy: false,
+    change() {}, send() {}, refresh() {}, loadMore() {},
+  } });
+  try {
+    for (let fault = 1; fault <= 5; fault++) {
+      skipped.set([{ action: "0e".repeat(32), tries: 0 }]); flushSync();
+      t.mock.timers.tick(200); await settleTimers();
+      assert.equal(reads, fault, `fault ${fault} is read again at once`);
+    }
+  } finally { await unmount(app); }
+});
+
 test("the reader hears about one unreadable record within seconds, but not because of a busy one", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   for (const busy of [false, true]) {
@@ -843,8 +865,9 @@ test("a chat in which no saved message could be loaded does not say that there a
   const target = document.createElement("div");
   const gaps = writable<NativeArchiveGaps>({ stalls: 0, skipped: [], missing: true });
   const state = fromStore(gaps);
+  const waiting = writable({ unsettled: false, atCapacity: false }), save = fromStore(waiting);
   const app = mount(NativeSavedChat, { target, props: {
-    rows: [], get archive() { return { items: [], note: null, loading: false, more: false, retry: false, gaps: state.current }; },
+    rows: [], get archive() { return { items: [], note: null, loading: false, more: false, retry: false, gaps: state.current, ...save.current }; },
     readArchive() {},
     loaded: true, loading: false, failure: null, more: false, text: "", busy: false,
     change() {}, send() {}, refresh() {}, loadMore() {},
@@ -854,7 +877,14 @@ test("a chat in which no saved message could be loaded does not say that there a
     assert.match(target.textContent ?? "", /Some received messages could not be loaded\./);
     assert.match(target.textContent ?? "", /Refresh received messages/);
     assert.doesNotMatch(target.textContent ?? "", /No messages on this device yet/);
-    gaps.set({ stalls: 0, skipped: [], missing: false }); flushSync();
+    gaps.set({ stalls: 0, skipped: [], missing: false });
+    // Its only message has a change that is not saved yet.
+    for (const atCapacity of [false, true]) {
+      waiting.set({ unsettled: true, atCapacity }); flushSync();
+      assert.match(target.textContent ?? "", atCapacity ? /Received history is full/ : /waiting to be saved/);
+      assert.doesNotMatch(target.textContent ?? "", /No messages on this device yet/);
+    }
+    waiting.set({ unsettled: false, atCapacity: false }); flushSync();
     assert.match(target.textContent ?? "", /No messages on this device yet/, "a chat that really is empty still says so");
   } finally { await unmount(app); }
 });
