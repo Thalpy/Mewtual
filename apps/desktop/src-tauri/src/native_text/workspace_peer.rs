@@ -74,13 +74,24 @@ impl PeerWait {
     }
 }
 
-/// How often one local step of an exchange may find this device busy. The
-/// pauses between the tries add up to less than five seconds.
+/// What ends an exchange whose own local step keeps finding this device busy.
 ///
-/// Contention normally ends much sooner. An interrupted removal keeps the
-/// registry busy until somebody settles it, though, and a Studio scan has no
-/// deadline of its own. Without a limit it would ask twice a second until then
-/// and never reach its next peer. The wait for the peer does not count here.
+/// The wait for the peer does not count here. Neither does the wait for the
+/// founder's row in `foreground_founder`, which comes before each step: every
+/// peer needs that same row, so moving on to another one would not help.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LocalWait {
+    /// The caller drops the exchange at a deadline of its own. Ending it sooner
+    /// would throw away a reply that the peer has already sent.
+    UntilCallerStops,
+    /// The caller has no deadline. An interrupted removal keeps the registry
+    /// busy until somebody settles it, and a Studio scan would ask twice a
+    /// second until then and never reach its next peer.
+    Limited,
+}
+
+/// How often a `Limited` step may find this device busy. The pauses between the
+/// tries add up to less than five seconds. Contention normally ends much sooner.
 const LOCAL_TRIES: u32 = 13;
 
 /// Wait before a busy local step is tried again, or end the exchange with
@@ -89,10 +100,11 @@ async fn pause_local_step(
     scope: &catcoms_rt::RequestCancellation,
     delay: &mut Duration,
     tries: &mut u32,
+    limit: LocalWait,
     miss: ExchangeMiss,
 ) -> Result<(), ExchangeMiss> {
-    *tries += 1;
-    if *tries >= LOCAL_TRIES {
+    *tries = tries.saturating_add(1);
+    if limit == LocalWait::Limited && *tries >= LOCAL_TRIES {
         return Err(miss);
     }
     wait_for_workspace(scope, delay)
@@ -129,8 +141,10 @@ pub(super) async fn founder_exchange(
     peer: PeerId,
     query: NativeWorkspaceQuery,
     previous: Option<Arc<NativeWorkspacePage>>,
+    limit: LocalWait,
 ) -> Option<NativeWorkspacePage> {
-    founder_exchange_observed(source, state, peer, query, previous, &PeerWait::default())
+    let waiting = PeerWait::default();
+    founder_exchange_observed(source, state, peer, query, previous, limit, &waiting)
         .await
         .ok()
 }
@@ -144,6 +158,7 @@ pub(super) async fn founder_exchange_observed(
     peer: PeerId,
     query: NativeWorkspaceQuery,
     previous: Option<Arc<NativeWorkspacePage>>,
+    limit: LocalWait,
     waiting: &PeerWait,
 ) -> Result<NativeWorkspacePage, ExchangeMiss> {
     use ExchangeMiss::{LocallyBusy, Unanswered, Unopened};
@@ -165,7 +180,7 @@ pub(super) async fn founder_exchange_observed(
             .foreground_founder(state, turn)
             .await
             .map_err(|_| Unanswered)?;
-        let (holder, query, pass, scope) = (
+        let (holder, query, pass, caller) = (
             holder.clone(),
             query.clone(),
             previous.clone(),
@@ -178,7 +193,7 @@ pub(super) async fn founder_exchange_observed(
                 &holder,
                 query,
                 pass.as_deref(),
-                &scope,
+                &caller,
             )
         })
         .await
@@ -196,7 +211,7 @@ pub(super) async fn founder_exchange_observed(
                 return Err(Unanswered);
             }
         }
-        pause_local_step(&source.negative(), &mut delay, &mut tries, LocallyBusy).await?;
+        pause_local_step(&scope, &mut delay, &mut tries, limit, LocallyBusy).await?;
     };
     let mut reply = waiting
         .answer(exchange.receive())
@@ -238,31 +253,38 @@ pub(super) async fn founder_exchange_observed(
                 return Err(Unanswered);
             }
         }
-        pause_local_step(&scope, &mut delay, &mut tries, Unopened).await?;
+        pause_local_step(&scope, &mut delay, &mut tries, limit, Unopened).await?;
     }
 }
 
-/// A step that stays busy must end, and one that frees up must go on.
+/// A step that stays busy must end for a caller without a deadline. A caller
+/// with one keeps its exchange, and with it a reply that has already arrived.
 #[cfg(test)]
 #[tokio::test]
-async fn a_local_step_that_stays_busy_ends_its_exchange() {
+async fn only_a_limited_local_step_ends_its_exchange() {
     let (_live, signal) = tokio::sync::watch::channel(false);
     let scope = catcoms_rt::RequestCancellation::new(signal, None);
     for miss in [ExchangeMiss::LocallyBusy, ExchangeMiss::Unopened] {
-        let mut tries = 0;
-        for _ in 1..LOCAL_TRIES {
-            // Start each pause short. Only the count decides here.
+        for (limit, last) in [
+            (LocalWait::Limited, Err(miss)),
+            (LocalWait::UntilCallerStops, Ok(())),
+        ] {
+            let mut tries = 0;
+            for _ in 1..LOCAL_TRIES {
+                // Start each pause short. Only the count decides here.
+                let mut delay = Duration::from_millis(1);
+                assert_eq!(
+                    pause_local_step(&scope, &mut delay, &mut tries, limit, miss).await,
+                    Ok(())
+                );
+            }
             let mut delay = Duration::from_millis(1);
             assert_eq!(
-                pause_local_step(&scope, &mut delay, &mut tries, miss).await,
-                Ok(())
+                pause_local_step(&scope, &mut delay, &mut tries, limit, miss).await,
+                last,
+                "{limit:?}"
             );
         }
-        let mut delay = Duration::from_millis(1);
-        assert_eq!(
-            pause_local_step(&scope, &mut delay, &mut tries, miss).await,
-            Err(miss)
-        );
     }
 }
 

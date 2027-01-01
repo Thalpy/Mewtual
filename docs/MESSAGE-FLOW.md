@@ -52,8 +52,10 @@ then shows that it is loading until its new revision is read. While a change to
 the revision on screen is queued, Edit and Delete are disabled on that message,
 because a second change would name the revision that the first one is about to
 replace.
-Native marks the notice after a checkpoint of the user's own message with
-`own: true`. It moves the tick to "sent" and says nothing about peer receipt.
+Native marks a notice about the user's own message with `own: true`. It sends one
+after trying the outbox checkpoint, unless that certainly changed nothing, and
+one when a peer confirms a copy. The notice only asks for a new read, and that
+read decides the tick.
 When this view holds no received copy of that message, the app reads and
 changes nothing else for it, and a running archive scan keeps its progress.
 The app coalesces pending own receipts by loaded Create and
@@ -134,12 +136,16 @@ list did not move on. Such turns follow each other within a second, and a brief
 fault would otherwise use up every try. A message whose read after a notice
 fails joins the same rereads, because that notice took its row off the screen.
 If anything is still missing then, a line under the chat says "Some received
-messages could not be loaded." and offers a refresh. "Earlier messages" tries
-those records again by name and goes through a list again only if that list was
-given up. Contention never counts, and deleted and hidden messages are not
-missing. A scan that has used up its quick tries waits a minute. Meanwhile the
-line says "Some received messages are still loading." and the button goes on at
-once.
+messages could not be loaded." and offers a refresh. That button and "Earlier
+messages" try those records again by name, and the rows on screen stay. They go
+through a list again only if that list was given up, or if more than 64 records
+are missing. Contention never counts, and deleted and hidden messages are not
+missing. Nor is a message whose edit or deletion is not saved yet: it holds no
+page, and the line "Received changes are waiting to be saved." covers it until
+the notice that follows the save. A group of the older layout has no archive.
+There the later reads look among the live messages instead. A scan that has used
+up its quick tries waits a minute. Meanwhile the line says "Some received
+messages are still loading." and the button goes on at once.
 
 As a fallback for a lost notice, a visible pending own row is read again after
 20 seconds and then each minute, at most 30 times per message until the reader
@@ -204,11 +210,12 @@ milliseconds. Each step waits that out before it gives up:
   each. It releases the row between tries. A busy lock, a running save or a
   spent payment account leaves the submitted receipt with the publisher, so
   within that time a message already on the wire is not sent again. After a
-  recorded checkpoint it asks the window to read that one message again. The
-  notice does not say that anybody received it. One exception cuts these tries
-  short: inside a burst, a message after the first takes the row only if it is
-  free. If another job has the row at such a try, the message waits for the
-  ordinary five-second retry, so that a burst cannot hold up other work.
+  checkpoint that was recorded, or whose outcome is unknown, it asks the window
+  to read that one message again. The notice does not say that anybody received
+  it. One exception cuts these tries short: inside a burst, a message after the
+  first takes the row only if it is free. If another job has the row at such a
+  try, the message waits for the ordinary five-second retry, so that a burst
+  cannot hold up other work.
 - A joined receiver repeats its local steps with the same frame or original. Each
   step has its own limit of about two seconds. Opening the frame and staging the
   message in the live ledger are one step, so a parent lookup that meets a busy

@@ -534,6 +534,8 @@ pub(super) async fn run<R: tauri::Runtime>(
                         holder.clone(),
                     ),
                     None,
+                    // The select below ends this exchange after its lifetime.
+                    super::workspace_peer::LocalWait::UntilCallerStops,
                     &waiting,
                 )
                 .await
@@ -575,7 +577,7 @@ pub(super) async fn run<R: tauri::Runtime>(
             (*admission.as_bytes(), revision, digest),
             now,
         ) {
-            source.notify_received(app, &state, Some(create)).await;
+            source.notify_own(app, &state, create).await;
         }
     }
 }

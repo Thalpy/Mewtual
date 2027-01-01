@@ -46,7 +46,8 @@ export function mergeNativeOriginalWindow(previous: OriginalWindow | null, page:
 type CreateReceipt = { action: string; ordinal: string };
 const CREATE_EXTENSION_PAGES = 4;
 export type NativeReceivedTarget = { server: number; channel: string; context: string; action: string | null;
-  /** Native recorded a checkpoint of the user's own message. Nothing was received. */
+  /** The state of the user's own message may have changed, after an outbox checkpoint
+   * was tried or a peer confirmed a copy. No message was received. */
   own?: true };
 export type NativeReceived = { action: string; text: string; certainty: "provisional" | "proven"; replyAllowed?: false;
   presentation?: { signer: string; presented_ms: string; reply_to: string | null; reply_admission?: string; author_admission?: string } };
@@ -433,6 +434,13 @@ export function isNativeHistoryBusy(failure: unknown): boolean {
   return (failure instanceof Error ? failure.message : failure) === "Chat history is busy. Try again.";
 }
 
+/** A change to this message has arrived but is not on disk yet, for example
+ * because the archive is full. The message is neither unreadable nor missing, and
+ * native sends a notice once the change is saved. */
+export function isNativeSaveWaiting(failure: unknown): boolean {
+  return (failure instanceof Error ? failure.message : failure) === "A received change is waiting to be saved.";
+}
+
 /** Read the checked inventory without taking ownership of any message bodies. */
 export async function readNativeReceivedIndex(
   invoke: NativeInvoke,
@@ -505,19 +513,24 @@ export async function readNativeReviewedArchive(
   return bodies && { status, next, ...bodies };
 }
 
-/** Re-read records that an earlier page had to leave behind. */
+/** Re-read records that an earlier page had to leave behind. A group without an
+ * archive holds its received messages in memory only. An archive read would then
+ * find nothing, so `live` asks for the message itself, as a notice does. */
 export function readNativeArchivedActions(
   invoke: NativeInvoke,
   target: NativeHistoryTarget,
   ids: string[],
   current: () => boolean,
   onVerified?: (id: string, item: NativeReceived | null) => void,
+  live = false,
 ) {
   const address = { server: target.server, channel: target.channel, expectedContext: target.context };
-  return readNativeArchiveBodies(invoke, address, ids, current, onVerified);
+  return readNativeArchiveBodies(invoke, address, ids, current, onVerified, undefined, live);
 }
 
 type NativeArchiveRead = { covered: string[]; failed: string[]; incomplete: boolean; blocked: boolean;
+  /** Records with a change that is not saved yet. They hold no page and are not missing. */
+  waiting?: string[];
   /** Whether the received list has a further page. */
   more?: boolean;
   /** The cursor of the next page of approved posts, or null after the last one. */
@@ -627,7 +640,7 @@ export function nativeArchiveGaps(
   if (main.ended) gaps = { ...gaps, missing: true, relist: true };
   if (review.ended) gaps = { ...gaps, missing: true, relistReviewed: true };
   if (reread) {
-    for (const action of reread.covered) gaps = foundNativeReceived(gaps, action) ?? gaps;
+    for (const action of [...reread.covered, ...reread.waiting ?? []]) gaps = foundNativeReceived(gaps, action) ?? gaps;
     const failed = new Set(reviewMoved ? [] : reread.failed);
     const tried = gaps.skipped.slice(0, NATIVE_ARCHIVE_REREADS)
       .map(row => failed.has(row.action) ? { ...row, tries: row.tries + 1 } : row);
@@ -650,19 +663,22 @@ async function readNativeArchiveBodies(
   current: () => boolean,
   onVerified?: (id: string, item: NativeReceived | null) => void,
   skip: (id: string) => boolean = () => false,
+  live = false,
 ) {
   const items: NativeReceived[] = [];
   const covered: string[] = [];
   const failed: string[] = [];
+  const waiting: string[] = [];
   let blocked = false;
   for (const id of ids) {
     if (!current()) return null;
     // Ask just before each read. An earlier body can change what is needed.
     if (skip(id)) continue;
     try {
-      const raw = await invoke("get_message_page", { ...address, archivedAction: id, presentation: "signed-reply" });
+      const raw = await invoke("get_message_page",
+        { ...address, [live ? "receivedAction" : "archivedAction"]: id, presentation: "signed-reply" });
       if (!current()) return null;
-      const item = decodeNativeReceived(raw, id, "received-archive");
+      const item = decodeNativeReceived(raw, id, live ? "received-live" : "received-archive");
       if (item) items.push(item);
       covered.push(id);
       onVerified?.(id, item);
@@ -674,10 +690,11 @@ async function readNativeArchiveBodies(
         blocked = true;
         break;
       }
-      failed.push(id);
+      if (isNativeSaveWaiting(failure)) waiting.push(id);
+      else failed.push(id);
     }
   }
-  return { items, covered, failed, incomplete: failed.length > 0, blocked };
+  return { items, covered, failed, waiting, incomplete: failed.length > 0, blocked };
 }
 
 /** Rows shown at first, and added by each request for earlier messages. */

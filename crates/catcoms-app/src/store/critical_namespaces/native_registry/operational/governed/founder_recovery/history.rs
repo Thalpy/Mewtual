@@ -202,8 +202,10 @@ impl NativeTextColdFounderSource {
         rng: &mut impl CryptoRngCore,
     ) -> Result<MemberHistoryPage, V2MemberSaveRefusal> {
         use V2MemberSaveRefusal as Refusal;
+        // A page is only read here, so a registry or account that another job
+        // uses for a moment asks for another try, as in the lookup below.
         self.require_recovered_checkpoint(caller)
-            .map_err(|_| Refusal::Stale)?;
+            .map_err(|error| Refusal::from_store(&error, Refusal::Stale))?;
         let result = self
             .work
             .with_recovered_founder_layout(&self.selection, &self.source, |layout, _| {
@@ -214,9 +216,9 @@ impl NativeTextColdFounderSource {
                     ),
                 )
             })
-            .map_err(|_| Refusal::Unavailable)?;
+            .map_err(|error| Refusal::from_store(&error, Refusal::Unavailable))?;
         self.require_recovered_checkpoint(caller)
-            .map_err(|_| Refusal::Stale)?;
+            .map_err(|error| Refusal::from_store(&error, Refusal::Stale))?;
         result
     }
 
@@ -382,7 +384,7 @@ impl NativeTextColdFounderSource {
                         .begin_local_archive_projection_view_in(group_view)
                         .map_err(|_| refused())?;
                     if !view.try_ready() {
-                        return Err(refused());
+                        return Err(AppError::ChatV2ArchiveBusy);
                     }
                     let original = SharedHistoryReplay {
                         store,

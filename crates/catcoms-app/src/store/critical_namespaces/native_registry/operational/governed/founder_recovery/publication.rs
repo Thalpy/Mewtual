@@ -32,6 +32,17 @@ pub struct NativeTextColdFounderPublicationReceipt {
     signal: RequestCancellation,
 }
 
+#[cfg(all(test, any(windows, target_os = "linux")))]
+impl NativeTextColdFounderPublicationReceipt {
+    /// Let a test cancel one receipt and then restore it.
+    pub(in crate::store::critical_namespaces::native_registry) fn replace_signal_for_test(
+        &mut self,
+        signal: RequestCancellation,
+    ) -> RequestCancellation {
+        std::mem::replace(&mut self.signal, signal)
+    }
+}
+
 impl NativeTextColdFounderPublication {
     pub async fn submit(
         mut self,
@@ -183,7 +194,10 @@ impl NativeTextColdFounderSource {
 
     /// Record that a submitted message was sent. `ChatV2RegistryBusy` leaves
     /// the receipt with the caller for a later try, and means that nothing was
-    /// written. Success and every other refusal consume it.
+    /// written. A receipt of another mount and a cancelled one are refused and
+    /// also stay with the caller, but no later try can use them. So only the
+    /// error says whether to try again, never the slot alone. Success and every
+    /// other refusal consume the receipt.
     pub fn checkpoint_member_publication(
         &mut self,
         receipt: &mut Option<NativeTextColdFounderPublicationReceipt>,

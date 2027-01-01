@@ -278,10 +278,7 @@ impl Controller {
             catcoms_app::store::NativeTextMemberPreparation<catcoms_net::MeshService, OsCryptoRng>,
         >,
     ) -> Result<(), &'static str> {
-        let record = self
-            .record
-            .try_lock()
-            .map_err(|_| "Chat is busy. Retry with the same message.")?;
+        let record = self.record.try_lock().map_err(|_| sending::BUSY)?;
         if record.phase != Phase::Live
             || self.boot.is_closed_cached()
             || output.is_some()

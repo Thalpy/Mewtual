@@ -375,16 +375,21 @@ impl From<V2MemberSaveRefusal> for SendRefusal {
     }
 }
 
+/// Whether a capture helper only met another command for a moment.
+///
+/// Founding, membership and this module share those helpers, which answer in
+/// plain text, so the same brief contention arrives under three texts. Each
+/// caller must turn all of them into the one BUSY that its own view recognises.
+pub(super) fn is_capture_busy(error: &str) -> bool {
+    [BUSY, founding::BUSY, membership::BUSY].contains(&error)
+}
+
 impl SendRefusal {
-    /// Read the answer of a capture helper, which is still plain text.
-    ///
-    /// Founding, membership and this module share those helpers, so the same
-    /// brief contention arrives under three texts. The composer recognises
-    /// only this module's BUSY, so none of the others may reach it. Every
-    /// other text is a real answer and passes through.
+    /// Read the answer of a capture helper. The composer recognises only this
+    /// module's BUSY. Every other text is a real answer and passes through.
     fn from_capture(error: impl Into<String>) -> Self {
         let error = error.into();
-        if [BUSY, founding::BUSY, membership::BUSY].contains(&error.as_str()) {
+        if is_capture_busy(&error) {
             Self::Again
         } else {
             Self::Stopped(error.into())

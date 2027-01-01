@@ -693,12 +693,13 @@ test("a scan that waits a minute says so, and its button goes on at once without
   document.body.append(target);
   const view = writable({ more: true, loading: false, missing: false });
   const state = fromStore(view);
+  const ownRead = writable(false), busy = fromStore(ownRead);
   const reads: boolean[] = [];
   const app = mount(NativeSavedChat, { target, props: {
     rows: [], get archive() { return { items: [], note: null, loading: state.current.loading, more: state.current.more, after: null,
       gaps: { stalls: 0, skipped: [], missing: state.current.missing } }; },
     readArchive(append) { reads.push(!!append); if (!append) view.set({ more: false, loading: true, missing: false }); },
-    loaded: true, loading: false, failure: null, more: false, text: "", busy: false,
+    loaded: true, loading: false, failure: null, more: false, text: "", get busy() { return busy.current; },
     change() {}, send() {}, refresh() {}, loadMore() {},
   } });
   const pass = async (seconds: number) => { for (let n = 0; n < seconds; n++) { t.mock.timers.tick(1000); await settleTimers(); } };
@@ -725,11 +726,37 @@ test("a scan that waits a minute says so, and its button goes on at once without
     assert.equal(reads.at(-1), false);
     assert.ok(says("Loading received messages"));
     assert.deepEqual([button() === pressed, pressed.disabled, document.activeElement === pressed], [true, false, true]);
+    // Between two pages the chat may read one of the reader's own rows.
+    ownRead.set(true); flushSync();
+    assert.deepEqual([pressed.disabled, document.activeElement === pressed], [false, true]);
+    ownRead.set(false); flushSync();
     pressed.click(); flushSync();
     assert.equal(reads.length, 7, "a second press during the scan does nothing");
     view.set({ more: false, loading: false, missing: false }); flushSync();
     assert.equal(button(), undefined);
   } finally { await unmount(app); target.remove(); }
+});
+
+test("the refresh button reads messages that were given up again before it starts a new scan", async () => {
+  const target = document.createElement("div");
+  for (const named of [true, false]) {
+    const reads: boolean[] = [];
+    let retries = 0;
+    const app = mount(NativeSavedChat, { target, props: {
+      rows: [], archive: { items: [post(1, "1", "readable")], note: null, loading: false, more: false, retry: false,
+        gaps: { stalls: 0, skipped: [], missing: true } },
+      readArchive(append) { reads.push(!!append); },
+      retryReceived() { retries++; return named; },
+      loaded: true, loading: false, failure: null, more: false, text: "", busy: false,
+      change() {}, send() {}, refresh() {}, loadMore() {},
+    } });
+    try {
+      flushSync();
+      [...target.querySelectorAll("button")].find(node => node.textContent === "Refresh received messages")!.click();
+      flushSync();
+      assert.deepEqual([retries, reads], [1, named ? [] : [false]], "a full scan is only for what has no name");
+    } finally { await unmount(app); }
+  }
 });
 
 test("rereads that make progress go on, and one that does not backs off", async t => {

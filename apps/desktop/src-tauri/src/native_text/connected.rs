@@ -39,10 +39,11 @@ enum ChatNotice {
     Received,
     /// Also wakes the local sound policy.
     LiveCreate,
-    /// The user's own message moved on in the outbox. Marked `own`, so that a
+    /// The state of the user's own message may have changed: its outbox
+    /// checkpoint was tried, or a peer confirmed a copy. Marked `own`, so that a
     /// window which has not loaded that row need not look for it among the
     /// received messages.
-    OwnCheckpoint,
+    Own,
 }
 
 pub(super) struct Source {
@@ -509,6 +510,18 @@ impl Source {
         self.notify_chat_change(app, state, action, false).await;
     }
 
+    /// Ask the window to read one of the user's own messages again. The notice
+    /// carries no state and does not claim that anybody received the message.
+    pub(super) async fn notify_own<R: tauri::Runtime>(
+        &self,
+        app: &tauri::AppHandle<R>,
+        state: &AppState,
+        create: catcoms_replication::chat::ActionId,
+    ) {
+        self.emit_chat_notice(app, state, Some(create), ChatNotice::Own)
+            .await;
+    }
+
     /// Direct gossip can also wake the local sound policy for an incoming Create. Archive
     /// catch-up, receipts and transient invalidations use only the ordinary cache notice.
     pub(super) async fn notify_chat_change<R: tauri::Runtime>(
@@ -549,7 +562,7 @@ impl Source {
                     "context": hex::encode(row.data().request),
                     "action": action.map(|action| hex::encode(action.as_bytes())),
             });
-            if kind == ChatNotice::OwnCheckpoint {
+            if kind == ChatNotice::Own {
                 notice["own"] = true.into();
             }
             let _ = app.emit_to("main", "chat-v2-received", &notice);
@@ -2397,8 +2410,8 @@ pub(super) enum Checkpoint {
 /// tells it that the outbox moved on, so without this notice an open chat goes
 /// on showing the old state until its next slow poll. The notice only asks for a
 /// new read of that one message, so it is also right when the outcome is not
-/// known. It is sent at most once per message, never before its checkpoint was
-/// tried, and does not claim that anybody received the message.
+/// known. It is sent at most once per publication attempt, never before the
+/// checkpoint was tried, and does not claim that anybody received the message.
 pub(super) async fn finish_checkpoint<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     state: &AppState,
@@ -2408,10 +2421,8 @@ pub(super) async fn finish_checkpoint<R: tauri::Runtime>(
 ) -> PublicationTurn {
     // Every attempt has returned its row permit by now, so waiting for the UI
     // guards inside this notice blocks nobody.
-    if message.is_some() && checkpoint != Checkpoint::NotRecorded {
-        source
-            .emit_chat_notice(app, state, message, ChatNotice::OwnCheckpoint)
-            .await;
+    if let (Some(message), true) = (message, checkpoint != Checkpoint::NotRecorded) {
+        source.notify_own(app, state, message).await;
     }
     match checkpoint {
         Checkpoint::Recorded => PublicationTurn::Checkpointed,

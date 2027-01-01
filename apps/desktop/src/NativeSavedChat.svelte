@@ -32,7 +32,7 @@
     if (!(ms <= LAST_DATE_MS)) return note;
     return `${note}. It says ${new Date(ms).toLocaleString(undefined, { dateStyle: "full", timeStyle: "short" })}.`;
   }
-  let { controls, journalFull = false, onEmojiReply, openReference, rows, roster, profileFor, face, displayAuthor, frameFor, layers, openAuthor, own = {}, readOwn, mutate, received = [], archive = null, readArchive, loading, loaded, failure, more, text, busy, composerBusy, send, refresh, loadMore, change, replyTo = null, reply, debug = false, ownCursor, author = "You", mentionName = "", openLink, openFile, channel = "general", formatTime = () => "", earlier = false, ownStart, ownEnd, readEarlier, retryFailed, diagnostic = "", pending = [], inboxJump = null, saveFailed = false, saveIssues = {}, documentVisible = true, changing = [], order = new NativeTimelineOrder() }: {
+  let { controls, journalFull = false, onEmojiReply, openReference, rows, roster, profileFor, face, displayAuthor, frameFor, layers, openAuthor, own = {}, readOwn, mutate, received = [], archive = null, readArchive, retryReceived, loading, loaded, failure, more, text, busy, composerBusy, send, refresh, loadMore, change, replyTo = null, reply, debug = false, ownCursor, author = "You", mentionName = "", openLink, openFile, channel = "general", formatTime = () => "", earlier = false, ownStart, ownEnd, readEarlier, retryFailed, diagnostic = "", pending = [], inboxJump = null, saveFailed = false, saveIssues = {}, documentVisible = true, changing = [], order = new NativeTimelineOrder() }: {
     controls?: Snippet;
     journalFull?: boolean;
     onEmojiReply?: (action: string, emoji: string) => void;
@@ -72,6 +72,8 @@
       /** What the scan could not read, and whether it stopped trying for any of it. */
       gaps?: NativeArchiveGaps } | null;
     readArchive?: (append: boolean) => void;
+    /** Ask again for the messages that the last scan gave up. False if there are none. */
+    retryReceived?: () => boolean;
     send: () => void; refresh: () => void; loadMore: () => void; change: (value: string) => void;
     replyTo?: string | null; reply?: (action: string | null) => void;
   } = $props();
@@ -243,10 +245,11 @@
   function refreshReceived() {
     if (refreshing) return;
     refreshing = true;
-    // A stalled scan goes on from where it is. Any other one starts over.
+    // A stalled scan goes on from where it is. One that gave messages up reads
+    // those again and keeps the rest on screen. Any other one starts over.
     const resumed = stalled;
     resume();
-    if (!resumed) readArchive?.(false);
+    if (!resumed && !retryReceived?.()) readArchive?.(false);
   }
   let scanning = $state("");
   // Remember which snapshot was searched. Replaying the scanned edits forward
@@ -748,7 +751,7 @@
   <!-- The button stays enabled during its own scan, so that a reader who pressed
        it from the keyboard keeps their focus. -->
   {#if (refreshing || unreadable || stalled || (archive?.unsettled && !archive.atCapacity)) && readArchive}
-    <button class="ghost small" aria-busy={refreshing} disabled={busy || (!refreshing && archive?.loading)}
+    <button class="ghost small" aria-busy={refreshing} disabled={!refreshing && (busy || archive?.loading)}
       onclick={refreshReceived}>Refresh received messages</button>
   {/if}
   {#if saveFailed}<small class="muted" role="status">Couldn’t update the message queue on this device. Retrying automatically.</small>

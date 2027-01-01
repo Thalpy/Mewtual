@@ -867,7 +867,7 @@ test("real App reads saved received bodies and suppresses them after a live chan
   app.nativeArchivePages(index, new Error("A received change is waiting to be saved."));
   await app.nativeArchiveRefresh();
   assert.deepEqual(app.archive().items, []);
-  assert.match(app.archive().note, /could not be loaded/);
+  assert.deepEqual([app.archive().unsettled, app.archive().note], [true, null], "a change that is being saved is not unreadable");
 
   const retired = deferred<unknown>();
   app.nativeArchivePages(index, retired.promise);

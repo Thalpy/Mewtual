@@ -73,6 +73,42 @@ pub(in crate::store::persistence) struct SelectedHistoryRecord {
     pub(in crate::store::persistence) manifest: PrivateChatPageId,
 }
 
+/// Who reads an already selected record. No reader finishes a pending write.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(in crate::store::persistence) enum SelectedRead {
+    /// An answer for a peer, an audit or a review. Every refusal looks alike.
+    Strict,
+    /// This device's own chat. It repeats a read that only met a busy archive,
+    /// so that case keeps its name. Everything else stays as strict.
+    Display,
+    /// A private check of this dependency. It may also pass a pending write of
+    /// another record.
+    Ancestor(ActionId),
+}
+
+impl SelectedRead {
+    /// Name a lock another job holds for a moment. A poisoned one stays final.
+    pub(in crate::store::persistence) fn lock_refusal<T>(
+        self,
+        error: std::sync::TryLockError<T>,
+    ) -> AppError {
+        match error {
+            std::sync::TryLockError::WouldBlock if self != Self::Strict => {
+                AppError::ChatV2ArchiveBusy
+            }
+            _ => refused(),
+        }
+    }
+
+    /// Whether an unfinished write of `pending` ends this read.
+    pub(in crate::store::persistence) fn is_blocked_by(self, pending: ActionId) -> bool {
+        match self {
+            Self::Strict | Self::Display => true,
+            Self::Ancestor(action) => action == pending,
+        }
+    }
+}
+
 struct HistorySelector {
     record: SelectedHistoryRecord,
     target: Option<ActionId>,
@@ -209,7 +245,7 @@ impl SharedHistoryDisk {
         session: &VaultSessionGuard,
         payment: CatalogReadReservation,
     ) -> Result<Option<SavedSharedOriginal>, AppError> {
-        self.read_inner(key, action, session, payment, false)
+        self.read_as(SelectedRead::Strict, key, action, session, payment)
     }
 
     /// Exact original for local ancestry. It cannot finish a pending write
@@ -221,31 +257,37 @@ impl SharedHistoryDisk {
         session: &VaultSessionGuard,
         payment: CatalogReadReservation,
     ) -> Result<Option<SavedSharedOriginal>, AppError> {
-        self.read_inner(key, action, session, payment, true)
+        self.read_as(
+            SelectedRead::Ancestor(action),
+            key,
+            action,
+            session,
+            payment,
+        )
     }
 
-    fn read_inner(
+    pub(in crate::store::persistence) fn read_as(
         &self,
+        reader: SelectedRead,
         key: &[u8; 32],
         action: ActionId,
         session: &VaultSessionGuard,
         payment: CatalogReadReservation,
-        local_ancestor: bool,
     ) -> Result<Option<SavedSharedOriginal>, AppError> {
         payment.validate(&self.pool, self.disk_fee())?;
         self.require_key(key)?;
         let _lease = session.retain_for_physical_work();
-        let _gate = self.gate.try_lock().map_err(|error| match error {
-            // A publication can briefly hold the disk gate outside the mount.
-            std::sync::TryLockError::WouldBlock if local_ancestor => AppError::ChatV2ArchiveBusy,
-            _ => refused(),
-        })?;
+        // A publication can briefly hold the disk gate outside the mount.
+        let _gate = self
+            .gate
+            .try_lock()
+            .map_err(|error| reader.lock_refusal(error))?;
         self.directory.require()?;
         if self.indexed.is_some() {
             let mut pending = self.indexed_pending_action(key)?;
             if pending
                 .as_ref()
-                .is_some_and(|pending| !local_ancestor || pending.record.action == action)
+                .is_some_and(|pending| reader.is_blocked_by(pending.record.action))
             {
                 return Err(refused());
             }
@@ -269,12 +311,12 @@ impl SharedHistoryDisk {
         }
         let path = self.directory.child(WAL_NAME);
         let mut pending = if observe(&path)? == Presence::Present {
-            if !local_ancestor {
+            if !matches!(reader, SelectedRead::Ancestor(_)) {
                 return Err(refused());
             }
             let (file, identity, bytes) = read_bounded_held(&path, WAL_BYTES, false)?;
             let (selected, _, _) = self.authenticate_wal(key, &bytes)?;
-            if selected.action == action {
+            if reader.is_blocked_by(selected.action) {
                 return Err(refused());
             }
             Some(((file, identity), bytes))

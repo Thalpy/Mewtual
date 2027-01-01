@@ -8,9 +8,13 @@ use crate::store::critical_namespaces::{
     ARCHIVE_BOOTSTRAP_ROOT,
 };
 use crate::store::persistence::governance_layout::joined::{
-    shared_history::{with_ancestor_fault_for_test, with_save_fault_for_test, AncestorFault},
+    shared_history::{
+        with_ancestor_fault_for_test, with_display_fault_for_test, with_save_fault_for_test,
+        AncestorFault,
+    },
     with_history_mount_fault_for_test, HistoryMountFault,
 };
+use crate::store::persistence::v2_member_outbox::MemberHistoryRead;
 use crate::store::persistence::v2_member_transport::with_spent_archive_account_for_test;
 use crate::store::NativeTextInviteRecovery;
 use catcoms_replication::chat::ActionId;
@@ -32,6 +36,15 @@ const HISTORY_MOUNT_ANSWERS: [(HistoryMountFault, V2MemberSaveRefusal); 2] = [
         HistoryMountFault::Poisoned,
         V2MemberSaveRefusal::Unavailable,
     ),
+];
+
+/// What a local read is told when one archive step meets another user of it.
+/// Only damage may count as a record that cannot be read.
+const ARCHIVE_STEP_ANSWERS: [(AncestorFault, V2MemberSaveRefusal); 4] = [
+    (AncestorFault::Mount, V2MemberSaveRefusal::Busy),
+    (AncestorFault::Gate, V2MemberSaveRefusal::Busy),
+    (AncestorFault::Account, V2MemberSaveRefusal::Busy),
+    (AncestorFault::Damaged, V2MemberSaveRefusal::Failed),
 ];
 
 struct TestArchiveAdmission;
@@ -2111,18 +2124,34 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
         if successor.is_none() {
             // The parent is a received message. A reader or writer that holds
             // its archive for a moment asks for a retry. Damage does not.
-            for (fault, expected) in [
-                (AncestorFault::Mount, V2MemberSaveRefusal::Busy),
-                (AncestorFault::Gate, V2MemberSaveRefusal::Busy),
-                (AncestorFault::Account, V2MemberSaveRefusal::Busy),
-                (AncestorFault::Damaged, V2MemberSaveRefusal::Failed),
-            ] {
+            for (fault, expected) in ARCHIVE_STEP_ANSWERS {
                 let (refused, reached) = with_ancestor_fault_for_test(fault, || {
                     inspect().prepare_member_save(&view, reply_request(), &fresh, &mut rng)
                 });
                 assert!(reached, "{fault:?}");
                 assert_eq!(refused, Err(expected), "{fault:?}");
+                // The chat reads the same archive for its list and for a body.
+                let (refused, reached) = with_display_fault_for_test(fault, || {
+                    inspect().archived_action_page(&view, channel, None, 8, &fresh)
+                });
+                assert!(reached, "list, {fault:?}");
+                assert_eq!(refused.err(), Some(expected), "list, {fault:?}");
+                let (refused, reached) = with_display_fault_for_test(fault, || {
+                    inspect().archived_message_projection(
+                        &view,
+                        channel,
+                        parent,
+                        fresh.clone(),
+                        &mut rng,
+                    )
+                });
+                assert!(reached, "body, {fault:?}");
+                assert_eq!(refused.err(), Some(expected), "body, {fault:?}");
             }
+            assert!(inspect()
+                .archived_message_projection(&view, channel, parent, fresh.clone(), &mut rng)
+                .unwrap()
+                .is_some());
             let missing = ActionId::from_bytes([0xb1; 32]);
             let unknown = catcoms_replication::chat::Body::Create {
                 text: "Reply to a message this device does not have".into(),
@@ -2688,6 +2717,20 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
             .read_founder_member_projection(channel, reply_id, &fresh)
             .unwrap()
             .is_none());
+        if successor.is_none() {
+            for (fault, expected) in ARCHIVE_STEP_ANSWERS {
+                let (refused, reached) = with_display_fault_for_test(fault, || {
+                    founder_capture().archived_founder_action_page(channel, None, 8, &fresh)
+                });
+                assert!(reached, "list, {fault:?}");
+                assert_eq!(refused.err(), Some(expected), "list, {fault:?}");
+                let (refused, reached) = with_display_fault_for_test(fault, || {
+                    founder_capture().archived_founder_message_projection(channel, reply_id, &fresh)
+                });
+                assert!(reached, "body, {fault:?}");
+                assert_eq!(refused.err(), Some(expected), "body, {fault:?}");
+            }
+        }
         let page = founder_capture()
             .archived_founder_action_page(channel, None, 8, &fresh)
             .unwrap()
@@ -7251,6 +7294,36 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                 .unwrap();
             expected.sort_unstable();
             assert_eq!(page.actions(), &expected);
+            if successor.is_none() {
+                for (fault, expected) in ARCHIVE_STEP_ANSWERS {
+                    let busy = expected == V2MemberSaveRefusal::Busy;
+                    let (refused, reached) = with_display_fault_for_test(fault, || {
+                        original.archived_action_page(channel, None, 8, &fresh)
+                    });
+                    assert!(reached, "list, {fault:?}");
+                    let error = refused.expect_err("the archive step was refused");
+                    assert_eq!(
+                        matches!(error, AppError::ChatV2ArchiveBusy),
+                        busy,
+                        "list, {fault:?}"
+                    );
+                    let (refused, reached) = with_display_fault_for_test(fault, || {
+                        original.archived_message_projection(
+                            channel,
+                            reply_id,
+                            &fresh,
+                            &mut founder_rng,
+                        )
+                    });
+                    assert!(reached, "body, {fault:?}");
+                    let error = refused.expect_err("the archive step was refused");
+                    assert_eq!(
+                        matches!(error, AppError::ChatV2ArchiveBusy),
+                        busy,
+                        "body, {fault:?}"
+                    );
+                }
+            }
             let archived = original
                 .archived_message_projection(channel, reply_id, &fresh, &mut founder_rng)
                 .unwrap()
@@ -7290,6 +7363,25 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                         "selection {earlier}"
                     );
                 }
+                // A page of the founder's own messages selects it at the same
+                // six points.
+                let latest = MemberHistoryRead::Latest { maximum: 8 };
+                for earlier in 0..6 {
+                    let (refused, reached) =
+                        SourceWork::with_held_founder_registry_for_test(earlier, || {
+                            original.read_own_history(latest, &fresh, &mut founder_rng)
+                        });
+                    assert!(reached, "own page, selection {earlier}");
+                    assert_eq!(
+                        refused.err(),
+                        Some(V2MemberSaveRefusal::Busy),
+                        "own page, selection {earlier}"
+                    );
+                }
+                let page = original
+                    .read_own_history(latest, &fresh, &mut founder_rng)
+                    .unwrap();
+                assert!(!page.items().is_empty());
             }
             assert_eq!(
                 original
@@ -7465,6 +7557,24 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
             if successor.is_none() {
                 use crate::store::critical_namespaces::native_registry::operational::upgrade_source::owning::SourceWork;
                 let mut receipt = Some(receipt);
+                // A receipt that was cancelled is refused for good. It stays
+                // in the slot, so the slot alone never promises another try.
+                let (end_sent, ended) = tokio::sync::watch::channel(true);
+                let live = receipt
+                    .as_mut()
+                    .unwrap()
+                    .replace_signal_for_test(RequestCancellation::new(ended, None));
+                let refused =
+                    original.checkpoint_member_publication(&mut receipt, &fresh, &mut founder_rng);
+                assert!(!matches!(
+                    refused,
+                    Ok(_) | Err(AppError::ChatV2RegistryBusy)
+                ));
+                receipt
+                    .as_mut()
+                    .expect("a cancelled receipt stays with its caller")
+                    .replace_signal_for_test(live);
+                drop(end_sent);
                 // The first three selections come before the checkpoint, so the
                 // caller is told to try again and still holds the receipt.
                 for earlier in 0..3 {
