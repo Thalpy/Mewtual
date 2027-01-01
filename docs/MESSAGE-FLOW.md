@@ -40,10 +40,16 @@ the reader returns its partial result at the next completed IPC boundary,
 releases the lane, and lets the existing ordered writer effect dispatch.
 After a mutation batch the reader checks for a waiting writer before each
 target, even after a complete reply. All affected bodies and controls retire
-before the first selection. A receipt also retires its own prior selection
-immediately, except that a row still pending keeps its text while only that
-row is reselected. Native sends this notice after it checkpoints a settled
-outbox entry. It moves the tick to "sent" and says nothing about peer receipt.
+before the first selection. A notice about an own message starts another
+selection of that row alone. Native sends one after every checkpoint, and most
+of them move only the tick, so a finished selection stays on screen meanwhile.
+Its text stays readable, and a deleted row stays hidden even if the new read is
+partial or fails. The exception is a row whose edit or deletion is still in the
+local queue. Its text may already be out of date and goes at once.
+Native marks the notice after a checkpoint of the user's own message with
+`own: true`. It moves the tick to "sent" and says nothing about peer receipt.
+When this view holds no received copy of that message, the app reads and
+changes nothing else for it, and a running archive scan keeps its progress.
 The app coalesces pending own receipts by loaded Create and
 admits one at a time behind the writer, checking the current view and window.
 A Busy reply leaves the visible row for ordinary viewport backoff.
@@ -71,14 +77,36 @@ message can be in any page. The visible chat therefore scans the whole bounded
 archive one page at a time and keeps a window of 64 rows, chosen by signed
 time. A time more than five minutes ahead of this device's clock counts as no
 claim to be recent. Half of the window is shared equally between authors, each
-with their own newest rows. This affects only which rows are kept, not the time
-or order shown. Until the scan ends, a newer row can still appear.
+with their own newest rows. Until the scan ends, a newer row can still appear.
+
+Rows are shown by signed time. A received row dated more than those five
+minutes ahead would stay at the end of the chat for as long as its date is
+ahead, so it gets a place of its own:
+
+- One that arrives while the conversation is open goes where it arrived.
+- One that was already stored has no known arrival time here. Such rows
+  alternate with the newest other messages, one just above each, and the rows
+  of one signer keep the order in which they were signed.
+
+Places are provisional until the opening scan ends. After that they stay as they
+are while the conversation is open, through rescans and a wider window. Nothing
+stores them, so such a row can sit elsewhere after the conversation is opened
+again. The row still shows its signed time, with a small mark that says "This
+sender's clock looks wrong". The user's own rows and all other rows keep the
+order of their signed times. Inbox entries are still ordered by signed time.
 
 The scan remembers signers and signed times, never text, for the open
-conversation. A rescan reads only bodies that are new or belong in the window,
-and a switch, lock or removal forgets them. "Earlier messages" widens the
-window by 64 and reads only those bodies, along with the next page of own
-history. It does nothing to a scan that is still running, and the wider window
+conversation. A rescan reads only bodies that are new or belong in the window.
+Beside each index page it also reads up to eight rows of the window, newest
+first, so the messages that were on screen return first. A switch, lock or
+removal forgets the remembered times.
+
+"Earlier messages" widens the window by 64 and reads only those bodies, along
+with the next page of own history. Approved posts that were already read are
+kept. Their list is read again only if the narrower window had dropped one.
+Pressed while a scan is running, the button reads the next page of own history
+between two scan pages. If own history has nothing older, the press waits until
+the scan ends and is dropped if there is nothing more to show. The wider window
 survives a rescan of the same conversation. A page that fails three times for a
 reason other than contention is passed, and its records are read again after
 the scan, up to four times each.
@@ -128,17 +156,22 @@ milliseconds. Each step waits that out before it gives up:
 - A send prepares and admits its message as one step, for up to two seconds
   across the whole command and always at least one retry, under one token. It
   gives up the row before each pause and queues for it again, so other work gets
-  its turn. A refused admission started no save, so the retry cannot store the
-  message twice. After that the composer backs off and repeats the same request.
+  its turn. The pauses grow from 25 to 250 ms. A refused admission started no
+  save, so the retry cannot store the message twice. If the time runs out, also
+  behind another message that is still parked, the answer is that chat is busy.
+  The composer then backs off and repeats the same request.
 - The publisher repeats preparation and checkpointing for about 1.6 seconds
   each. It releases the row between tries. A busy lock, a running save or a
   spent payment account leaves the submitted receipt with the publisher, so
   within that time a message already on the wire is not sent again. After a
   recorded checkpoint it asks the window to read that one message again. The
   notice does not say that anybody received it.
-- The receiver repeats capture, frame open and the archive write with the same
-  original, each for about two seconds. A frame that still cannot be saved
-  leaves a history hint.
+- A joined receiver repeats capture, frame open and the archive write with the
+  same original, each for about two seconds. A founder repeats all of them
+  within one limit of about two seconds. That includes a message it verified
+  whose archive write was refused for a moment. A frame that still cannot be
+  saved leaves a history hint. A frame that fails authentication is not repeated
+  and leaves no hint.
 
 A checkpoint may run while the next message is parked as prepared or refused.
 A full outbox depends on this: only a checkpoint frees the slot that message
@@ -156,7 +189,9 @@ ingress can still stage unrelated actions. A full queue or unresolved
 chain leaves a bounded history hint. The same applies to attachment loss
 during repair and local failures after authentication, including rollover.
 If only the ledger expired, a still-current original can use one fresh
-preparation. A retired carrier leaves only the publisher hint. Hints
+preparation. A carrier that retires while its frame is being handled leaves
+only the publisher hint. If it retires while the frame is still queued, the
+publisher is unknown too, and the row records an unnamed loss. Hints
 carry no authorization and retire with the row. Ordinary projection still requires
 verified dependencies and the applicable archive checks.
 
@@ -244,14 +279,20 @@ cannot block a queued eligible turn. The transport inbox keeps up to 64
 distinct publishers for its receiver, so losses during one slow save stay
 separate. A publisher here is only a gossip signing key, so invented keys can
 fill either queue. A full hint queue drops publishers that are not current
-contacts. Any loss that arrives without a usable name brings every contact's
-ordinary sweep forward to the usual retry delay, at most once every 30
-seconds.
+contacts. A named loss brings that contact's resting own-outbox sweep forward
+to the usual retry delay of five seconds, at most once every 30 seconds for
+each contact. Any loss that arrives without a usable name does the same for
+every contact, at most once every 30 seconds for the row. A contact whose
+sweep is running then keeps a hint, so it is asked again after that sweep.
 A message verified in memory but not saved to the archive also leaves a
 hint. On a joined row the pinned founder can be hinted for its own outbox.
-This opens no archive access to it. A founder keeps a hint that arrives
+This opens no archive access to it. A founder asks holders for what their
+received archives list, and a member's own messages are not in its own received
+archive. A message that the founder verified but could not save therefore waits
+for another holder that has it. A founder keeps a hint that arrives
 during that holder's sweep and rechecks the holder after five seconds,
-without the longer quiet delay.
+without the longer quiet delay. A loss without a name buys each holder one
+early sweep in the same way, but does not restart its quiet delay.
 If a live-gossip loss hint selects an own-outbox inventory whose
 request times out, the worker can prioritize that same outbox once
 after an ordinary discovery turn and the usual request backoff. An

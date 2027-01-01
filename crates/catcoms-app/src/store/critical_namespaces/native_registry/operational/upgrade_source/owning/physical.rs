@@ -143,6 +143,16 @@ impl Physical {
         &self,
         byte_count: usize,
     ) -> Result<(catcoms_rt::RequestCancellation, CatalogReadReservation), AppError> {
+        self.exchange_resources(byte_count, refused)
+    }
+
+    /// `short` names an account that is full for now. A retired store or an
+    /// impossible size is always the generic refusal.
+    fn exchange_resources(
+        &self,
+        byte_count: usize,
+        short: impl FnOnce() -> AppError,
+    ) -> Result<(catcoms_rt::RequestCancellation, CatalogReadReservation), AppError> {
         self.handler.require()?;
         self.handler.require_idle_cached()?;
         let store = self.current()?.checked_store()?;
@@ -155,7 +165,7 @@ impl Physical {
             .archive
             .pending
             .pool
-            .try_reserve(byte_count)?;
+            .try_reserve_classified(byte_count, short)?;
         Ok((store.chat_mount.observer(), fee))
     }
 
@@ -1427,11 +1437,14 @@ impl SourceWork {
         )
     }
 
+    /// Pay for one recovered founder operation. `ChatV2ArchiveBusy` means only
+    /// that the shared account is short, so the same call can work later.
     pub(in crate::store::critical_namespaces::native_registry) fn recovered_founder_resources(
         &self,
         bytes: usize,
     ) -> Result<(catcoms_rt::RequestCancellation, CatalogReadReservation), AppError> {
-        self.physical.joined_exchange_resources(bytes)
+        self.physical
+            .exchange_resources(bytes, || AppError::ChatV2ArchiveBusy)
     }
 
     pub(in crate::store::critical_namespaces::native_registry) fn prepare_recovered_native_founder_tcp(

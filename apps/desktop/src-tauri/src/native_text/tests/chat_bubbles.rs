@@ -2318,6 +2318,7 @@ impl Desktop {
         };
         let (permit, prepared) = receiving::capture_founder_frame(&state, &source)
             .await
+            .expect("the original founder row is still installed")
             .expect("original founder outbox capture");
         let caller = source.negative();
         tauri::async_runtime::spawn_blocking(move || {

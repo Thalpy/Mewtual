@@ -499,7 +499,7 @@ test("one line says that older messages are loading until the scan ends, and kee
     const loading = (when: string) => {
       assert.equal(target.querySelector(".message-window-edge button"), button, when);
       assert.equal(button.textContent, "Loading older messages", when);
-      assert.equal(button.getAttribute("aria-disabled"), "true", when);
+      assert.equal(button.getAttribute("aria-busy"), "true", when);
       assert.equal(document.activeElement, button, when);
     };
     loading("before the first page");
@@ -515,18 +515,102 @@ test("one line says that older messages are loading until the scan ends, and kee
       await settleTimers();
       loading(`after page ${n}`);
     }
-    assert.equal(earlierReads, 0, "a press during the scan asks for nothing");
+    assert.equal(earlierReads, 0, "a press waits while the scan has the only turn");
     view.set({ earlier: true, archive: page(6, false) });
     await settleTimers();
     assert.equal(target.querySelector(".message-window-edge button"), button);
     assert.equal(button.textContent, "Earlier messages");
-    assert.equal(button.getAttribute("aria-disabled"), "false");
+    assert.equal(button.getAttribute("aria-busy"), "false");
     assert.equal(document.activeElement, button);
+    await pass(16);
+    assert.equal(earlierReads, 1, "the press is answered without another click");
+    await pass(5000);
+    assert.equal(earlierReads, 1, "and only once");
     button.click();
     flushSync();
     await pass(16);
-    assert.equal(earlierReads, 1);
+    assert.equal(earlierReads, 2);
   } finally { await unmount(app); target.remove(); }
+});
+
+test("a press during a scan reads the next page of own history between two scan pages", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const target = document.createElement("div");
+  let pages = 0;
+  const reads: string[] = [];
+  const view = writable({ start: "8", after: "0" });
+  const state = fromStore(view);
+  const app = mount(NativeSavedChat, { target, props: {
+    rows: [ownRow("1f".repeat(32))], own: { ["1f".repeat(32)]: { scanning: false, item: { revision: "1f".repeat(32), text: "Mine", status: "submitted" } } },
+    get ownStart() { return state.current.start; }, ownEnd: "16", earlier: true,
+    get archive() { return { items: [], note: null, loading: false, more: true, after: state.current.after, reviewedAfter: null }; },
+    readArchive() { reads.push("archive"); view.update(now => ({ ...now, after: String(++pages) })); },
+    readEarlier() { reads.push("own"); view.update(now => ({ ...now, start: "0" })); },
+    loaded: true, loading: false, failure: null, more: false, text: "", busy: false,
+    change() {}, send() {}, refresh() {}, loadMore() {},
+  } });
+  const pass = async (ms: number) => { t.mock.timers.tick(ms); await settleTimers(); };
+  try {
+    flushSync();
+    await pass(160);
+    assert.deepEqual(reads, ["archive"]);
+    const button = target.querySelector<HTMLButtonElement>(".message-window-edge button")!;
+    assert.equal(button.textContent, "Loading older messages");
+    button.click();
+    flushSync();
+    await pass(16);
+    assert.deepEqual(reads, ["archive", "own"], "the press does not wait for the whole archive");
+    await settleTimers();
+    await pass(160);
+    assert.deepEqual(reads, ["archive", "own", "archive"], "the scan goes on by itself");
+    // Own history is read to its start. Only the scan can still find something.
+    button.click();
+    flushSync();
+    await pass(160);
+    assert.deepEqual(reads, ["archive", "own", "archive", "archive"]);
+  } finally { await unmount(app); }
+});
+
+test("messages dated years ahead do not cover the newest one, and say that their clock is wrong", async () => {
+  const target = document.createElement("div");
+  const now = Date.now(), ahead = Date.UTC(2099, 0, 1);
+  const row = (n: number, signer: string, ms: number, text: string): NativeReceived => ({ action: n.toString(16).padStart(64, "0"),
+    text, certainty: "proven", presentation: { signer: signer.repeat(32), presented_ms: String(ms), reply_to: null } });
+  const dated = Array.from({ length: 12 }, (_, n) => row(n + 1, "a1", ahead + n, `ahead ${n}`));
+  const current = row(100, "b2", now - 60_000, "current");
+  const archive = (items: NativeReceived[], more = false) => ({ items, note: null, loading: more, more, after: "1", reviewedAfter: null });
+  const view = writable({ archive: archive([...dated, current]), received: [] as NativeReceived[] });
+  const state = fromStore(view);
+  const app = mount(NativeSavedChat, { target, props: {
+    rows: [], get archive() { return state.current.archive; }, get received() { return state.current.received; },
+    loaded: true, loading: false, failure: null, more: false, text: "", busy: false,
+    change() {}, send() {}, refresh() {}, loadMore() {},
+  } });
+  const texts = () => [...target.querySelectorAll("li[id] .text")].map(node => node.textContent);
+  const show = (next: ReturnType<typeof archive>, received: NativeReceived[]) => { view.set({ archive: next, received }); flushSync(); };
+  try {
+    flushSync();
+    const opened = [...dated.map(item => item.text), "current"];
+    assert.deepEqual(texts(), opened);
+    for (const node of target.querySelectorAll("li[id]")) {
+      const text = node.querySelector(".text")?.textContent;
+      const marks = [...node.querySelectorAll(".clock-mark")];
+      assert.equal(marks.length, text === "current" ? 0 : 1, `${text}`);
+      for (const mark of marks) {
+        assert.equal(mark.getAttribute("title"), "This sender's clock looks wrong");
+        assert.equal(mark.getAttribute("aria-label"), "This sender's clock looks wrong");
+        assert.equal(mark.getAttribute("role"), "img");
+      }
+    }
+    const next = row(101, "b2", now - 30_000, "next");
+    show(archive([...dated, current]), [next]);
+    assert.deepEqual(texts(), [...opened, "next"]);
+    // A rescan drops every body and reads it again, in the order of the index.
+    show(archive([], true), [next]);
+    show(archive([current, dated[7]], true), [next]);
+    show(archive([current, ...dated]), [next]);
+    assert.deepEqual(texts(), [...opened, "next"], "a rescan moves nothing");
+  } finally { await unmount(app); }
 });
 
 test("a scan that keeps failing gives the earlier messages button back", async t => {
@@ -550,6 +634,9 @@ test("a scan that keeps failing gives the earlier messages button back", async t
     assert.equal(label(), "Earlier messages");
     target.querySelector<HTMLButtonElement>(".message-window-edge button")!.click();
     flushSync();
+    // The press renews the scan first. When that fails too, it is still honoured.
+    for (const delay of [160, 800, 3200]) await pass(delay);
+    assert.deepEqual([reads, earlierReads], [6, 0]);
     await pass(16);
     assert.equal(earlierReads, 1, "the reader can ask again");
   } finally { await unmount(app); }

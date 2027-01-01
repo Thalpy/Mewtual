@@ -117,16 +117,27 @@ async fn native_text_recorded_publication_asks_the_window_to_reread_it_once() {
         .await
         .expect("the recorded send reached the window")
         .unwrap();
-    // The window rejects a notice with any other shape.
-    assert_eq!(
-        notice,
-        serde_json::json!({
-            "server": found["server"],
-            "channel": found["channel"],
-            "context": found["context"],
-            "action": hex::encode([0x5a; 32]),
-        })
-    );
+    // The window rejects a notice with any other shape. `own` tells it not to
+    // look for this message among the received ones.
+    let mut expected = serde_json::json!({
+        "server": found["server"],
+        "channel": found["channel"],
+        "context": found["context"],
+        "action": hex::encode([0x5a; 32]),
+        "own": true,
+    });
+    assert_eq!(notice, expected);
     assert!(seen.try_recv().is_err(), "one checkpoint is one notice");
+
+    // A received message must still be looked for, so its notice has no mark.
+    source
+        .notify_received(app.handle(), &state, Some(message))
+        .await;
+    let received = timeout(Duration::from_secs(5), seen.recv())
+        .await
+        .expect("the received message reached the window")
+        .unwrap();
+    expected.as_object_mut().unwrap().remove("own");
+    assert_eq!(received, expected);
     app.unlisten(listener);
 }

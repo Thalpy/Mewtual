@@ -4,7 +4,13 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import ts from "typescript";
+import { flushSync, mount, unmount } from "svelte";
+import { fromStore, writable } from "svelte/store";
+import NativeSavedChat from "./NativeSavedChat.svelte";
+import type { NativeOriginal, NativeOwnMessage } from "./native-text-history.ts";
 import { pendingManagerApp, deferred, settle } from "./pending-manager-fixture.test.ts";
+const w = window as Window & typeof globalThis;
+Object.assign(globalThis, { HTMLMediaElement: w.HTMLMediaElement, HTMLInputElement: w.HTMLInputElement, HTMLTextAreaElement: w.HTMLTextAreaElement });
 
 const context = "03".repeat(32), signer = "02".repeat(32);
 const id = (n: number) => n.toString(16).padStart(64, "0");
@@ -268,6 +274,135 @@ test("a notice for a pending message keeps it readable and rereads only that mes
   assert.equal(app.nativeOwn().calls.length, before + 1);
   assert.equal(app.state().nativeHistoryCalls.length, history, "no received copy was held, so none is read");
   assert.equal(app.nativeArchiveCalls().length, 0, "the archive is not scanned for it");
+  app.done();
+});
+
+const checkpoint = { server: 7, channel: "9", context, action: own.action, own: true };
+
+for (const status of ["submitted", "deleted"]) {
+  test(`a checkpoint of a ${status} message changes nothing on screen while the row is read again`, async () => {
+    const app = await openChat();
+    const deletion = { ...selected("submitted"), item: null };
+    await openOwn(app);
+    if (status === "deleted") {
+      app.nativeOwnHistory(deletion);
+      await app.nativeReadOwn(own.action);
+    }
+    const view = writable<Record<string, NativeOwnMessage>>(app.nativeOwn().messages);
+    const state = fromStore(view);
+    const target = document.createElement("div");
+    const pane = mount(NativeSavedChat, { target, props: {
+      rows: [own as NativeOriginal], get own() { return state.current; }, readOwn() {},
+      loading: false, loaded: true, failure: null, more: false, text: "", busy: false,
+      send() {}, refresh() {}, loadMore() {}, change() {},
+    } });
+    const onScreen = () => {
+      view.set(app.nativeOwn().messages);
+      flushSync();
+      return [...target.querySelectorAll(".own-message .m-body")].map(row => row.querySelector(".text")?.textContent ?? row.textContent);
+    };
+    const expected = status === "deleted" ? [] : ["original"];
+    try {
+      assert.deepEqual(onScreen(), expected);
+      const waiting = () => new Error("Chat history is busy. Try again.");
+      const partial = { ...deletion, scanning: true };
+      // The first two rereads settle nothing. A deletion also outlasts a failed one.
+      const rereads = [waiting(), ...Array.from({ length: 16 }, () => partial),
+        ...(status === "deleted" ? [new Error("The saved message could not be opened.")] : []),
+        status === "deleted" ? deletion : selected("submitted")];
+      const before = app.nativeOwn().calls.length;
+      app.nativeOwnHistory(...rereads);
+      for (let read = 0; app.nativeOwn().calls.length < before + rereads.length; read++) {
+        assert.ok(read < 4, "every reread is used");
+        await app.receiveNotice(checkpoint);
+        assert.deepEqual(onScreen(), expected, "before the reread");
+        app.syncRetry();
+        // Enough turns for all sixteen partial replies of one read.
+        for (let turn = 0; turn < 10; turn++) await settle();
+        assert.deepEqual(onScreen(), expected, "after the reread");
+      }
+      assert.equal(app.nativeOwn().messages[own.action].refreshPending, undefined);
+    } finally { await unmount(pane); app.done(); }
+  });
+}
+
+test("a notice for a message with an edit under way does not keep its old text", async () => {
+  const app = await openChat();
+  await openOwn(app);
+  // The edit may be saved already, but its reply was uncertain.
+  app.answer(async args => ({ backend: "text-v2", retry_token: args.retryToken, disposition: "uncertain" }));
+  app.nativeOwnHistory(selected("submitted"));
+  await app.nativeChange(own.action, own.action, "edited");
+  assert.equal(Object.keys(app.state().nativeTextIntents).length, 1);
+  assert.equal(app.nativeOwn().messages[own.action].item.text, "original");
+  await app.receiveNotice(checkpoint);
+  assert.equal(app.nativeOwn().messages[own.action], undefined);
+  app.nativeOwnHistory(selected("pending", "edited"));
+  await app.nativeReadOwn(own.action);
+  assert.equal(app.nativeOwn().messages[own.action].item.text, "edited");
+  app.done();
+});
+
+test("a draining outbox neither looks for received copies nor restarts the archive scan", async () => {
+  const app = await openChat();
+  await openOwn(app);
+  const held = deferred<unknown>();
+  app.nativeArchivePages(index([id(1)], false), held.promise);
+  const reading = app.nativeArchiveRefresh();
+  await settle();
+  const reads = app.state().nativeHistoryCalls.length, selections = app.nativeOwn().calls.length;
+  // One loaded message, and seventy that are further back than the open page.
+  await app.receiveNotice(checkpoint);
+  for (let n = 0; n < 70; n++) await app.receiveNotice({ ...checkpoint, action: id(5_000 + n) });
+  await settle();
+  held.resolve(body(id(1), 1));
+  await reading;
+  assert.equal(app.state().nativeHistoryCalls.length, reads, "nothing was received, so nothing is read");
+  assert.deepEqual(shownTimes(app), [1], "the page that was being read still counts");
+  assert.equal(app.archive().after, id(1));
+  app.nativeOwnHistory(selected("submitted"));
+  app.syncRetry();
+  await settle();
+  assert.equal(app.nativeOwn().calls.length, selections + 1, "only the loaded message is read again");
+  app.done();
+});
+
+test("a rescan brings back the rows of the window beside its first pages", async () => {
+  const app = await openChat();
+  const stored = records(400);
+  serve(app, stored);
+  await app.nativeArchiveRefresh();
+  await finishScan(app);
+  assert.deepEqual(shownTimes(app), newestTimes(400, 64));
+  await app.receiveNotice({ server: 7, channel: "9", context, action: null });
+  serve(app, stored);
+  const total = await archiveReads(app, async () => {
+    const { pages } = await archiveReads(app, async () => {
+      await app.loadRequestedNativeArchive();
+      for (let turn = 1; turn < 8; turn++) await app.nativeArchiveRefresh(true);
+    });
+    assert.equal(pages, 8);
+    assert.deepEqual(shownTimes(app), newestTimes(400, 64), "the window is back long before the scan ends");
+    assert.equal(app.archive().more, true);
+    await finishScan(app);
+  });
+  assert.deepEqual(total, { bodies: 64, pages: 50 }, "no body is read twice");
+  app.done();
+});
+
+test("a wider window keeps the approved posts it has already read", async () => {
+  const app = await openChat();
+  serve(app, records(72));
+  const list = { backend: "text-v2", scope: "reviewed-archive-index", status: "current" };
+  app.nativeReviewedPages({ ...list, ids: [], next: "17".repeat(219) }, { ...list, ids: [], next: null });
+  await app.nativeArchiveRefresh();
+  await finishScan(app);
+  assert.equal(app.nativeReviewedCalls().length, 2);
+  app.olderArchive();
+  assert.equal(app.archive().limit, 128);
+  await finishScan(app);
+  assert.equal(app.archive().items.length, 72);
+  assert.equal(app.nativeReviewedCalls().length, 2, "the finished list is not read again");
   app.done();
 });
 

@@ -220,7 +220,7 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextMemberJob<T, R> {
         let result = if let Some(founder) = body.recovered_founder.as_mut() {
             founder
                 .run_member_debt(operation, caller, rng)
-                .map_err(|_| Refusal::Failed)
+                .map_err(|error| Refusal::from_store(&error, Refusal::Failed))
         } else {
             body.work.run_founder_member_debt(
                 body.driver.as_mut().ok_or(Refusal::Unavailable)?,

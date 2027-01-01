@@ -492,11 +492,13 @@ pub(super) fn saved_dependency(
         .admission_id();
     let mount = store
         .member_outbox_mount()
-        .map_err(|_| Refusal::Unavailable)?;
+        .map_err(|error| Refusal::from_store(&error, Refusal::Unavailable))?;
     let key = member_outbox_key(store).map_err(|_| Refusal::Unavailable)?;
+    // A locked outbox or a short account passes, so it must not look like a
+    // damaged one.
     let saved = mount
         .lookup_existing_action(store, context.map_err(|_| Refusal::Stale)?, &key, id, rng)
-        .map_err(|_| Refusal::Failed)?;
+        .map_err(|error| Refusal::from(&error).busy_or(Refusal::Failed))?;
     if saved.as_ref().is_some_and(|saved| {
         let realm = &saved.action().spec().realm;
         saved.receipt().admission != founder

@@ -995,13 +995,7 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextMemberJob<T, R> {
         let body = inner.loan.body.as_mut().ok_or(Refusal::Unavailable)?;
         let rng = body.rng.as_mut().ok_or(Refusal::Unavailable)?;
         let result = if let Some(founder) = body.recovered_founder.as_mut() {
-            run_recovered_receive(founder, channel, operation, caller, rng).map_err(|failure| {
-                match failure {
-                    AppError::ChatV2ArchiveBusy => Refusal::Busy,
-                    AppError::ChatV2ReceiveCapacity => Refusal::ReceiveCapacity,
-                    _ => Refusal::Failed,
-                }
-            })
+            run_recovered_receive(founder, channel, operation, caller, rng)
         } else {
             body.work.run_founder_member_receive(
                 body.driver.as_mut().ok_or(Refusal::Unavailable)?,
@@ -1115,11 +1109,17 @@ fn run_recovered_receive(
     operation: FounderReceiveOperation<'_>,
     caller: &RequestCancellation,
     rng: &mut impl CryptoRngCore,
-) -> Result<FounderReceiveOutcome, AppError> {
+) -> Result<FounderReceiveOutcome, V2MemberSaveRefusal> {
+    // A shortage or an unfinished membership change is worth another try. A
+    // received frame or reply names its own refusal, because only that code
+    // knows whether the message was already authenticated.
+    let named =
+        |error: AppError| V2MemberSaveRefusal::from_store(&error, V2MemberSaveRefusal::Failed);
     Ok(match operation {
         FounderReceiveOperation::Subscription { workspace } => {
-            let (topic, observation, fee) =
-                founder.prepare_subscription_for(channel, caller, workspace)?;
+            let (topic, observation, fee) = founder
+                .prepare_subscription_for(channel, caller, workspace)
+                .map_err(named)?;
             FounderReceiveOutcome::Subscription(topic, observation, fee)
         }
         FounderReceiveOperation::Frame(frame, session, carrier, admit_mutation) => {
@@ -1141,77 +1141,106 @@ fn run_recovered_receive(
             )?)
         }
         FounderReceiveOperation::Dependency(incoming) => FounderReceiveOutcome::Dependency(
-            founder.prepare_dependency_reply(channel, incoming, caller, rng)?,
+            founder
+                .prepare_dependency_reply(channel, incoming, caller, rng)
+                .map_err(named)?,
         ),
         FounderReceiveOperation::Discovery(incoming, history, keys) => {
-            FounderReceiveOutcome::Dependency(founder.prepare_discovery_reply(
-                channel,
-                (incoming, history),
-                keys,
-                caller,
-                rng,
-            )?)
+            FounderReceiveOutcome::Dependency(
+                founder
+                    .prepare_discovery_reply(channel, (incoming, history), keys, caller, rng)
+                    .map_err(named)?,
+            )
         }
         FounderReceiveOperation::ShareContact(listener, keys) => FounderReceiveOutcome::Contact(
-            founder.sign_member_contact(channel, listener, keys, caller)?,
+            founder
+                .sign_member_contact(channel, listener, keys, caller)
+                .map_err(named)?,
         ),
-        FounderReceiveOperation::ArchiveRecovery(operation, session, transport) => {
-            founder.run_archive_recovery(channel, operation, (session, transport), caller, rng)?
-        }
-        FounderReceiveOperation::WorkspacePull(turn, _) => {
-            founder.pull_workspace_page(channel, turn, caller, rng)?
-        }
-        FounderReceiveOperation::StudioPage(turn, grants) => {
-            founder.serve_workspace_studio(channel, turn, grants, caller, rng)?
-        }
-        FounderReceiveOperation::FilePage(turn) => {
-            founder.serve_workspace_file(channel, turn, caller, rng)?
-        }
+        FounderReceiveOperation::ArchiveRecovery(operation, session, transport) => founder
+            .run_archive_recovery(channel, operation, (session, transport), caller, rng)
+            .map_err(named)?,
+        FounderReceiveOperation::WorkspacePull(turn, _) => founder
+            .pull_workspace_page(channel, turn, caller, rng)
+            .map_err(named)?,
+        FounderReceiveOperation::StudioPage(turn, grants) => founder
+            .serve_workspace_studio(channel, turn, grants, caller, rng)
+            .map_err(named)?,
+        FounderReceiveOperation::FilePage(turn) => founder
+            .serve_workspace_file(channel, turn, caller, rng)
+            .map_err(named)?,
         FounderReceiveOperation::OwnHistory(incoming, history) => {
             FounderReceiveOutcome::Dependency(
-                founder.prepare_own_history_reply(channel, incoming, history, caller, rng)?,
+                founder
+                    .prepare_own_history_reply(channel, incoming, history, caller, rng)
+                    .map_err(named)?,
             )
         }
         FounderReceiveOperation::Read(action) => FounderReceiveOutcome::RecoveredProjection(
-            founder.read_member_projection(channel, action, caller)?,
+            founder
+                .read_member_projection(channel, action, caller)
+                .map_err(named)?,
         ),
         FounderReceiveOperation::ArchivePage(query) => {
-            let page = founder.archived_action_page(channel, query.after, query.limit, caller)?;
+            let page = founder
+                .archived_action_page(channel, query.after, query.limit, caller)
+                .map_err(named)?;
             FounderReceiveOutcome::ArchivePage(page.map(|page| page.0))
         }
         FounderReceiveOperation::ArchiveMessage(action) => {
             FounderReceiveOutcome::RecoveredProjection(
-                founder.archived_message_projection(channel, action, caller, rng)?,
+                founder
+                    .archived_message_projection(channel, action, caller, rng)
+                    .map_err(named)?,
             )
         }
         FounderReceiveOperation::TargetMessage(action) => {
-            let (mounted, archived) =
-                founder.received_archive_lookup(channel, action, caller, rng)?;
+            let (mounted, archived) = founder
+                .received_archive_lookup(channel, action, caller, rng)
+                .map_err(named)?;
             FounderReceiveOutcome::RecoveredProjection(if mounted {
                 archived
             } else {
-                founder.read_member_projection(channel, action, caller)?
+                founder
+                    .read_member_projection(channel, action, caller)
+                    .map_err(named)?
             })
         }
         FounderReceiveOperation::SelectedTarget(action) => FounderReceiveOutcome::SelectedTarget(
-            founder.selected_archive_target(channel, action, caller)?,
+            founder
+                .selected_archive_target(channel, action, caller)
+                .map_err(named)?,
         ),
-        FounderReceiveOperation::Audit(query) => {
-            FounderReceiveOutcome::Audit(founder.selected_history_audit(channel, query, caller)?)
+        FounderReceiveOperation::Audit(query) => FounderReceiveOutcome::Audit(
+            founder
+                .selected_history_audit(channel, query, caller)
+                .map_err(named)?,
+        ),
+        FounderReceiveOperation::HeldAudit(after, limit) => {
+            FounderReceiveOutcome::HeldAudit(Box::new(
+                founder
+                    .selected_held_review_window(channel, after, limit, caller)
+                    .map_err(named)?,
+            ))
         }
-        FounderReceiveOperation::HeldAudit(after, limit) => FounderReceiveOutcome::HeldAudit(
-            Box::new(founder.selected_held_review_window(channel, after, limit, caller)?),
-        ),
         FounderReceiveOperation::RemovedReview(operation, _) => {
             FounderReceiveOutcome::RemovedReview(match operation {
                 FounderReviewCommand::Start(admission, contact) => FounderReviewOutcome::Sweep(
-                    founder.start_removed_review(channel, admission, *contact, caller)?,
+                    founder
+                        .start_removed_review(channel, admission, *contact, caller)
+                        .map_err(named)?,
                 ),
-                FounderReviewCommand::Prepare(sweep, query) => FounderReviewOutcome::Exchange(
-                    Box::new(founder.prepare_removed_review(sweep, query, caller, rng)?),
-                ),
+                FounderReviewCommand::Prepare(sweep, query) => {
+                    FounderReviewOutcome::Exchange(Box::new(
+                        founder
+                            .prepare_removed_review(sweep, query, caller, rng)
+                            .map_err(named)?,
+                    ))
+                }
                 FounderReviewCommand::Receive(reply) => FounderReviewOutcome::Received(
-                    founder.receive_removed_review(reply, caller, rng)?,
+                    founder
+                        .receive_removed_review(reply, caller, rng)
+                        .map_err(named)?,
                 ),
             })
         }

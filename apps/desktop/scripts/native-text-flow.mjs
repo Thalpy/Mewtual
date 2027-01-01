@@ -105,10 +105,17 @@ export const nativeTextFlowExpression = String.raw`(async () => {
       await window.__TAURI_INTERNALS__.invoke('plugin:event|emit', { event: 'chat-v2-received', payload: secondNotice });
     }
     const secondBody = () => document.getElementById('native-message-' + secondNotice.action)?.querySelector('.text');
-    await wait(() => !secondBody(), 'receipt retired the previous selection');
+    // A receipt rereads the row but must not blank text that is on screen.
+    const requireSecondBody = () => {
+      if (secondBody()?.textContent !== 'One more') throw new Error('a receipt blanked a readable message');
+    };
+    requireSecondBody();
     if (selectionTurns.length !== turnsBeforeReceipt) throw new Error('a receipt competed with an active writer');
     releaseThirdSend();
-    await wait(() => secondBody()?.textContent === 'One more', 'automatic receipt wake after the writer');
+    await wait(() => {
+      requireSecondBody();
+      return selectionTurns.slice(turnsBeforeReceipt).some(turn => turn.action === secondNotice.action);
+    }, 'automatic receipt wake after the writer');
     const resumed = selectionTurns.slice(turnsBeforeReceipt);
     if (resumed[0]?.action === secondNotice.action || resumed.filter(turn => turn.action === secondNotice.action).length !== 1) {
       throw new Error('receipt debt was duplicated or ran before the saved Create selection');

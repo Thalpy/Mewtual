@@ -456,6 +456,8 @@
     after: string | null; more: boolean; reviewedAfter: string | null | undefined;
     loading: boolean; note: string | null; retry?: boolean; truncated?: boolean; atCapacity?: boolean; capacityRetryAt?: number; unsettled?: boolean;
     limit?: number; gaps?: NativeArchiveGaps;
+    /** The window had no room for at least one approved post that was read. */
+    reviewedCut?: boolean;
     // Signed times by action, so that a rescan need not reread rows outside the
     // window. They live and die with this object: a switch, lock or removal
     // drops them. `wanted` rows belong in the window but still need a body from
@@ -8104,16 +8106,18 @@
         nativeWriterWaiting);
       if (result && latest()) {
         // An unfinished viewport poll has selected nothing. Keep the readable
-        // row and let the pane continue the scan instead of blanking it.
+        // row and let the pane continue the scan instead of blanking it. A row
+        // hidden by a deletion stays hidden in the same way.
         const shown = refreshTick && result.scanning ? nativeOwnMessages[action] : null;
-        nativeOwnMessages = { ...nativeOwnMessages, [action]: shown?.item ? { ...shown, refreshPending: true } : result };
+        nativeOwnMessages = { ...nativeOwnMessages, [action]: shown && !shown.scanning ? { ...shown, refreshPending: true } : result };
       }
     } catch (failure) {
       if (latest()) {
         // This viewport-only poll has no evidence the displayed revision changed.
-        // Keep it readable through contention; a receipt invalidation still clears it.
-        const busy = isNativeHistoryBusy(failure);
-        if (refreshTick && nativeOwnMessages[action]?.item && busy) return;
+        // Keep it readable through contention. A change made here still clears it.
+        // A checked deletion is final, so no failed reread may bring its row back.
+        const busy = isNativeHistoryBusy(failure), shown = nativeOwnMessages[action];
+        if (refreshTick && shown && !shown.scanning && (busy || !shown.item)) return;
         if (!busy) nativeChatPane?.dismissEchoAction(action);
         const next = { ...nativeOwnMessages };
         delete next[action];
@@ -8229,7 +8233,7 @@
     let target;
     try { target = decodeNativeReceivedNotice(payload); }
     catch { return; }
-    const { server, channel, context, action } = target;
+    const { server, channel, context, action, own } = target;
     const session = uiStateLoadGeneration, view = viewGeneration, revision = nativeReceivedRevision;
     const current = () => !locked && !uiSessionRetired && uiStateReady && !windowCloseInFlight
       && session === uiStateLoadGeneration && view === viewGeneration && activeServerId === server
@@ -8254,13 +8258,22 @@
       // eventual read must use the new window and its own revision guard.
       const shown = nativeOwnMessages[action];
       invalidateNativeOwnMessages({server, channel, context}, [action]);
-      // Every send gets this notice once its outbox entry settles. That moves
-      // only the tick, so a pending row stays readable while it is reselected.
+      // Every checkpoint sends this notice, and most of them move only the tick.
+      // A finished selection therefore stays while it is read again: text stays
+      // readable, and a deleted row stays hidden. Only this device can change
+      // the text. While such a change is still queued, the old text may already
+      // be out of date, so that text goes at once.
       // The notice itself never says that anyone received the message.
-      if (shown?.item?.status === "pending")
+      const changing = Object.values(nativeTextIntents).some(intent => (intent.kind === "edit" || intent.kind === "delete")
+        && intent.expectedContext === context && intent.messageId === action);
+      if (shown && !shown.scanning && (!shown.item || !changing))
         nativeOwnMessages = { ...nativeOwnMessages, [action]: { ...shown, refreshPending: true } };
       nativeOwnReceiptReads.set(action, current);
     }
+    // A checkpoint of our own message changes nothing that was received. Without
+    // a held copy there is nothing more to do, loaded row or not. A long outbox
+    // can drain while a page is being read, and must not restart that scan.
+    if (own && !receivedCopy) return;
     if (nativeArchive) {
       // Preserve unaffected results in the current page. The targeted read
       // owns each changed ID and any older page body for that ID is retired.
@@ -8279,8 +8292,7 @@
       nativeReceived = updateNativeReceived(nativeReceived, action, null);
     }
     // An own row is reselected above. A received read could only find a copy that
-    // this view does not hold, and a draining outbox would fill the queue below
-    // and restart the whole archive scan.
+    // this view does not hold.
     if (ownRow && !receivedCopy) return;
     const earlier = nativeReceivedReads.get(action);
     if (earlier?.current()) { earlier.dirty = true; return; }
@@ -8468,8 +8480,11 @@
   function extendNativeArchive() {
     const page = nativeArchive;
     if (!page?.truncated || page.loading || page.more || page.fill || nativeArchiveFirstPage) return;
-    const wider = mergeNativeArchive({ ...page, truncated: false, reviewedAfter: null,
+    const wider = mergeNativeArchive({ ...page, truncated: false,
       limit: Math.min((page.limit ?? NATIVE_RECEIVED_WINDOW) + NATIVE_RECEIVED_WINDOW, NATIVE_RECEIVED_LIMIT),
+      // Approved posts have no index of their own. Only another pass over their
+      // list can bring back one that the narrower window had dropped.
+      ...(page.reviewedCut ? { reviewedAfter: null, reviewedCut: false } : {}),
       // Only the index can name a record that an earlier scan gave up on.
       ...(page.gaps?.missing ? { after: null, more: true, gaps: undefined } : {}) }, []);
     nativeArchive = { ...wider, fill: wider.wanted.length > 0 };
@@ -8507,7 +8522,7 @@
       atCapacity: base?.atCapacity, capacityRetryAt: nativeArchive?.capacityRetryAt, unsettled: unsettledActions.size > 0,
       truncated: base?.truncated, limit: same?.limit, gaps: base?.gaps,
       known: same?.known ?? new Map(), wanted: base?.wanted ?? [], fill: base?.fill ?? false,
-      reviewed: base?.reviewed ?? [], reviewedAfter: base ? base.reviewedAfter : null };
+      reviewed: base?.reviewed ?? [], reviewedAfter: base ? base.reviewedAfter : null, reviewedCut: base?.reviewedCut };
     const changed = new Set<string>();
     nativeArchiveReadChanges = changed;
     // An invalidated page loses visible ownership immediately. Its physical
@@ -8549,9 +8564,11 @@
       };
       const paging = !base || previous.more;
       const page = paging ? await readNativeReceivedArchive(invokePage, target, current, previous.after, publish, skip) : null;
-      // The index is complete. Read the wanted rows that no page brought in,
-      // such as the next ones after a deletion or a wider window.
-      const wanted = paging ? [] : (nativeArchive?.wanted ?? []).slice(0, NATIVE_ARCHIVE_REREADS);
+      // Read the wanted rows that no page brought in, such as the next ones after
+      // a deletion or a wider window. A rescan knows them from the start, so they
+      // come in newest first beside its pages instead of in the order of the index.
+      const wanted = page && (page.blocked || page.incomplete) ? []
+        : (nativeArchive?.wanted ?? []).slice(0, NATIVE_ARCHIVE_REREADS);
       const filled = wanted.length ? await readNativeArchivedActions(invokePage, target, wanted, current, publish) : null;
       const read = page ?? filled;
       // The scan is over. Give the records it had to leave behind another turn.
@@ -8571,7 +8588,7 @@
         } catch { reviewFailed = true; }
       }
       if (!current()) return;
-      const ordinaryCovered = new Set((read ?? reread)?.covered ?? []);
+      const ordinaryCovered = new Set([page, filled, reread].flatMap(part => part?.covered ?? []));
       const reviewedCovered = new Set(reviewed?.covered ?? []);
       const covered = new Set([...ordinaryCovered, ...reviewedCovered].filter(action => !changed.has(action)));
       for (const action of covered) {
@@ -8606,6 +8623,7 @@
         items: visible.items, reviewed: keptApproved, gaps,
         wanted: visible.wanted, fill: visible.wanted.length > 0,
         truncated: !!visible.truncated || keptApproved.length < approved.length,
+        reviewedCut: !!previous.reviewedCut || keptApproved.length < approved.length,
         atCapacity: page ? page.atCapacity : previous.atCapacity, unsettled: unsettledActions.size > 0,
         reviewedAfter,
         after: !page || retryPage ? previous.after : page.ids.at(-1) ?? previous.after,

@@ -53,6 +53,25 @@ fn next_quiet_delay(previous: u64, lost_live: bool) -> u64 {
     previous.saturating_mul(2).clamp(RETRY_MS, MAX_QUIET_MS)
 }
 
+/// The wait and the next quiet delay after a sweep ends. An unnamed loss buys
+/// one early sweep and leaves the back-off as it is. It may concern another
+/// holder, and a lasting stream of them would otherwise keep an idle holder at
+/// the shortest delay.
+fn rest_after_sweep(previous: u64, lost_live: bool, unnamed_loss: bool) -> (u64, u64) {
+    let quiet_delay = next_quiet_delay(previous, lost_live);
+    let wait = if unnamed_loss { RETRY_MS } else { quiet_delay };
+    (wait, quiet_delay)
+}
+
+/// When a resting holder is asked again after a loss, and its quiet delay.
+/// Only a loss that named this holder lifts the back-off.
+fn bring_forward((due, quiet_delay): (u64, u64), named: bool, now: u64) -> (u64, u64) {
+    (
+        due.min(now.saturating_add(RETRY_MS)),
+        if named { 0 } else { quiet_delay },
+    )
+}
+
 /// Publishers that lost a live frame while their own sweep was running. The
 /// pages may already be past that message, so one more sweep must follow
 /// soon. Only a holder with a sweep in progress can enter, so this never
@@ -83,10 +102,11 @@ impl Peer {
         self.due = SystemClock.monotonic_ms().saturating_add(RETRY_MS);
     }
 
-    fn wait_after_sweep(&mut self, lost_live: bool) {
+    fn wait_after_sweep(&mut self, lost_live: bool, unnamed_loss: bool) {
         self.restart();
-        self.quiet_delay = next_quiet_delay(self.quiet_delay, lost_live);
-        self.due = SystemClock.monotonic_ms().saturating_add(self.quiet_delay);
+        let (wait, quiet_delay) = rest_after_sweep(self.quiet_delay, lost_live, unnamed_loss);
+        self.quiet_delay = quiet_delay;
+        self.due = SystemClock.monotonic_ms().saturating_add(wait);
     }
 
     fn rotate_first_entry(&mut self) {
@@ -171,6 +191,8 @@ pub(super) struct Recovery {
     // The single inventory task above owns its Peer until it returns.
     requesting: Option<catcoms_rt::PeerId>,
     lost_during_sweep: LostDuringSweep,
+    // Holders whose sweep was running when an unnamed loss was answered.
+    unnamed_during_sweep: LostDuringSweep,
     unnamed_loss: UnnamedLoss,
     due: u64,
 }
@@ -184,25 +206,32 @@ impl Recovery {
             self.unnamed_loss.note();
             return;
         };
-        let is_publisher = |peer: &Peer| peer.holder.peer() == publisher;
-        let mut sweeping = self.requesting == Some(publisher)
-            || self.reply.as_ref().is_some_and(|r| is_publisher(&r.peer))
-            || self.active.as_ref().is_some_and(|p| is_publisher(&p.peer));
-        for peer in self.peers.iter_mut().filter(|peer| is_publisher(peer)) {
-            if peer.continuation.is_some() {
-                sweeping = true;
-            } else {
-                peer.quiet_delay = 0;
-                peer.due = peer.due.min(now.saturating_add(RETRY_MS));
-            }
-        }
-        if sweeping {
+        if self.sweep_sooner(publisher, true, now) {
             self.lost_during_sweep.note(publisher);
         }
     }
 
-    /// Treat a loss without a publisher as a loss from every current holder,
-    /// at the same retry delay. At most one such round runs per interval.
+    /// Bring a resting holder forward. Returns whether a sweep of it is still
+    /// running, so that the caller can remember the loss until that one ends.
+    fn sweep_sooner(&mut self, holder: catcoms_rt::PeerId, named: bool, now: u64) -> bool {
+        let is_holder = |peer: &Peer| peer.holder.peer() == holder;
+        let mut sweeping = self.requesting == Some(holder)
+            || self.reply.as_ref().is_some_and(|r| is_holder(&r.peer))
+            || self.active.as_ref().is_some_and(|p| is_holder(&p.peer));
+        for peer in self.peers.iter_mut().filter(|peer| is_holder(peer)) {
+            if peer.continuation.is_some() {
+                sweeping = true;
+            } else {
+                (peer.due, peer.quiet_delay) =
+                    bring_forward((peer.due, peer.quiet_delay), named, now);
+            }
+        }
+        sweeping
+    }
+
+    /// A loss without a publisher may be missing from any current holder's
+    /// last sweep, so each gets one early sweep. At most one such round runs
+    /// per interval, and it does not restart anybody's back-off.
     fn answer_unnamed_loss(&mut self, now: u64) {
         if !self.unnamed_loss.take_due(now) {
             return;
@@ -215,7 +244,9 @@ impl Recovery {
             .chain(self.peers.iter().map(|peer| peer.holder.peer()))
             .collect();
         for holder in holders {
-            self.note_loss(Some(holder), now);
+            if self.sweep_sooner(holder, false, now) {
+                self.unnamed_during_sweep.note(holder);
+            }
         }
     }
 
@@ -223,7 +254,8 @@ impl Recovery {
     /// no live frame from it was lost since that sweep began.
     fn end_sweep(&mut self, mut peer: Peer) {
         let lost_live = self.lost_during_sweep.take(peer.holder.peer());
-        peer.wait_after_sweep(lost_live);
+        let unnamed_loss = self.unnamed_during_sweep.take(peer.holder.peer());
+        peer.wait_after_sweep(lost_live, unnamed_loss);
         self.peers.push_back(peer);
     }
 
@@ -592,9 +624,11 @@ impl Recovery {
         // No page, reply or request is outstanding here, so every live sweep
         // is in this queue. A departed holder must not leave its hint behind.
         let peers = &self.peers;
-        self.lost_during_sweep
-            .0
-            .retain(|lost| peers.iter().any(|peer| peer.holder.peer() == *lost));
+        for hints in [&mut self.lost_during_sweep, &mut self.unnamed_during_sweep] {
+            hints
+                .0
+                .retain(|lost| peers.iter().any(|peer| peer.holder.peer() == *lost));
+        }
         let now = SystemClock.monotonic_ms();
         for peer in &mut self.peers {
             if peer.continuation.is_some() && now >= peer.cursor_due {
@@ -639,6 +673,7 @@ impl Recovery {
                     // A first page covers every loss noted before it. Later
                     // hints belong to this new sweep.
                     self.lost_during_sweep.take(holder);
+                    self.unnamed_during_sweep.take(holder);
                 }
                 self.requesting = Some(holder);
                 self.inventory.spawn(async move {
@@ -720,15 +755,59 @@ fn a_frame_lost_during_a_sweep_brings_its_holder_back_without_backoff() {
     let lost = recovery.lost_during_sweep.take(holder);
     assert_eq!(next_quiet_delay(MAX_QUIET_MS, lost), MAX_QUIET_MS);
 
-    // The unnamed loss above may have come from this holder too.
+    // The unnamed loss above may have come from this holder too. It is kept
+    // apart, because it must not lift this holder's back-off.
     recovery.answer_unnamed_loss(0);
-    assert!(recovery.lost_during_sweep.take(holder));
+    assert!(!recovery.lost_during_sweep.take(holder));
+    assert!(recovery.unnamed_during_sweep.take(holder));
     // Another one is answered as well, but only after the interval.
     recovery.note_loss(None, 1);
     recovery.answer_unnamed_loss(UNNAMED_LOSS_INTERVAL_MS - 1);
-    assert!(!recovery.lost_during_sweep.take(holder));
+    assert!(!recovery.unnamed_during_sweep.take(holder));
     recovery.answer_unnamed_loss(UNNAMED_LOSS_INTERVAL_MS);
-    assert!(recovery.lost_during_sweep.take(holder));
+    assert!(recovery.unnamed_during_sweep.take(holder));
+}
+
+/// Anyone on the topic can cause unnamed losses for as long as they like. An
+/// idle holder must not lose its back-off to them.
+#[cfg(test)]
+#[test]
+fn a_lasting_stream_of_unnamed_losses_adds_one_sweep_per_interval() {
+    let clock = catcoms_rt::ManualClock::new(0);
+    let mut losses = UnnamedLoss::default();
+    let (mut due, mut quiet_delay) = (MAX_QUIET_MS, MAX_QUIET_MS);
+    let mut sweeps = 0;
+    while clock.monotonic_ms() < 300_000 {
+        let now = clock.monotonic_ms();
+        losses.note();
+        if losses.take_due(now) {
+            (due, quiet_delay) = bring_forward((due, quiet_delay), false, now);
+        }
+        if now >= due {
+            sweeps += 1;
+            let (wait, next_delay) = rest_after_sweep(quiet_delay, false, false);
+            (due, quiet_delay) = (now + wait, next_delay);
+        }
+        clock.advance_ms(1_000);
+    }
+    // Five minutes hold ten intervals. Restarting the back-off after each
+    // answer made this thirty sweeps.
+    assert_eq!((sweeps, quiet_delay), (10, MAX_QUIET_MS));
+
+    // An answer during a sweep buys the one after it, and nothing more.
+    assert_eq!(
+        rest_after_sweep(MAX_QUIET_MS, false, true),
+        (RETRY_MS, MAX_QUIET_MS)
+    );
+    // A loss that names this holder still lifts the back-off.
+    assert_eq!(
+        rest_after_sweep(MAX_QUIET_MS, true, false),
+        (RETRY_MS, RETRY_MS)
+    );
+    assert_eq!(
+        bring_forward((MAX_QUIET_MS, MAX_QUIET_MS), true, 0),
+        (RETRY_MS, 0)
+    );
 }
 
 #[cfg(test)]

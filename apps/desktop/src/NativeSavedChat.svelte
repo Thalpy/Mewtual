@@ -5,7 +5,7 @@
   import { nativeSearchText, nativeMessagePreview, renderNativeMessage } from "./render.ts";
   import { MAX_NATIVE_TEXT_INTENTS, nativeTextTooLong } from "./native-text-intents.ts";
   import { deliveryClass, deliveryGlyph } from "./delivery.ts";
-  import { currentOtherAdmissions, NATIVE_ORIGINAL_PAGE_SIZE, NATIVE_RECEIVED_LIMIT, signedReplyCounts } from "./native-text-history.ts";
+  import { currentOtherAdmissions, NATIVE_ORIGINAL_PAGE_SIZE, NATIVE_RECEIVED_LIMIT, NativeTimelineOrder, signedReplyCounts } from "./native-text-history.ts";
   import type { NativeOriginal, NativeOwnMessage, NativeReceived } from "./native-text-history";
 
   // Outgoing status describes the selected revision's local outbox entry.
@@ -19,6 +19,7 @@
     provisional: { g: "?", cls: "d-part", tip: "Received on this device. Verification is provisional." },
     proven: { g: "✓", cls: "d-ok", tip: "Received and verified on this device." },
   } as const;
+  const clockNote = "This sender's clock looks wrong";
   let { controls, journalFull = false, onEmojiReply, openReference, rows, roster, profileFor, face, displayAuthor, frameFor, layers, openAuthor, own = {}, readOwn, mutate, received = [], archive = null, readArchive, loading, loaded, failure, more, text, busy, composerBusy, send, refresh, loadMore, change, replyTo = null, reply, debug = false, ownCursor, author = "You", mentionName = "", openLink, openFile, channel = "general", formatTime = () => "", earlier = false, ownStart, ownEnd, readEarlier, retryFailed, diagnostic = "", pending = [], inboxJump = null, saveFailed = false, saveIssues = {}, documentVisible = true }: {
     controls?: Snippet;
     journalFull?: boolean;
@@ -160,14 +161,16 @@
   // permissions and reply targets. Historical replies with no clock sort last.
   // Sort only when the underlying window changes. Resolving one visible
   // revision can hide a row, but cannot change any Create's position.
-  const ordered = $derived([
-    ...ownRows.map(row => ({ action: row.action, original: row, item: null, stamp: row.presented_ms })),
-    ...incoming.map(item => ({ action: item.action, original: null, item, stamp: item.presentation?.presented_ms })),
-  ].sort((a, b) => {
-    if (a.stamp === b.stamp) return a.action < b.action ? -1 : Number(a.action !== b.action);
-    if (a.stamp === undefined || b.stamp === undefined) return a.stamp === undefined ? 1 : -1;
-    return BigInt(a.stamp) < BigInt(b.stamp) ? -1 : 1;
-  }));
+  // This pane lives as long as its conversation is open, so the places of rows
+  // with an impossible time live here too.
+  const order = new NativeTimelineOrder();
+  const settled = $derived(!archive || (!archive.loading && !archive.more && !archive.wanted?.length));
+  const liveActions = $derived(new Set(received.map(item => item.action)));
+  const ordered = $derived(order.arrange([
+    ...ownRows.map(row => ({ action: row.action, original: row, item: null, stamp: row.presented_ms, signer: row.signer, received: false, live: false })),
+    ...incoming.map(item => ({ action: item.action, original: null, item, stamp: item.presentation?.presented_ms,
+      signer: item.presentation?.signer, received: true, live: liveActions.has(item.action) })),
+  ], settled));
   const timeline = $derived(ordered.filter(row => !row.original || (showOwn(row.action) && !echoActions.has(row.action))));
   let viewport: HTMLUListElement;
   let visible = $state.raw(new Set<string>());
@@ -232,6 +235,9 @@
   let lastTop = 0;
   let touchY = 0;
   let inputRevision = 0;
+  // A request can outlive the scan it waited for. If that scan found nothing
+  // older, drop it, or it would widen the window at some later moment.
+  $effect(() => { if (edgeRequest === "earlier" && !earlier && !loadingOlder) edgeRequest = null; });
   function noteDirection(edge: Edge) {
     inputRevision++;
     gesture = edge;
@@ -354,7 +360,12 @@
 
   function observe(node: HTMLElement, initial: string | null) {
     let stop: (() => void) | undefined;
+    let watched: string | null = null;
     function update(key: string | null) {
+      // Svelte can call this again with the same key. Starting over would
+      // briefly mark a row on screen as hidden and delay its read.
+      if (key === watched) return;
+      watched = key;
       stop?.();
       stop = undefined;
       if (key === null) return;
@@ -387,7 +398,9 @@
     }
     // An edit-only own tail may refer to a Create well before this window.
     // Received rows cannot satisfy the search for a local Create candidate.
-    if (!failure && edgeRequest === "earlier" && earlier && readEarlier) {
+    // A running scan leaves no turn to widen the received window. When own history
+    // has nothing older either, a request for more waits until the scan ends.
+    if (!failure && edgeRequest === "earlier" && earlier && readEarlier && (!loadingOlder || (ownStart && ownStart !== "0"))) {
       jobs.push({ key: "reader-earlier:" + ownStart, run: () => readEdge("earlier"), page: true, interactive: true });
     } else if (!failure && edgeRequest === "newer" && more) {
       jobs.push({ key: "reader-newer:" + ownCursor, run: () => readEdge("newer"), page: true, interactive: true });
@@ -594,10 +607,11 @@
     ontouchmove={(e) => { const y = e.touches[0]?.clientY; if (y !== undefined && y !== touchY) { noteDirection(y > touchY ? "earlier" : "newer"); touchY = y; } }}
     onscroll={scrolled}>
     <!-- One element for both states and never disabled, so that a reader who
-         pressed it from the keyboard keeps their focus. A press during another
-         read waits its turn. -->
-    {#if (earlier || loadingOlder) && readEarlier}<li class="message-window-edge"><button class="ghost small" class:loading-older={loadingOlder} aria-disabled={loadingOlder}
-      onclick={() => { if (loadingOlder) return; resume(); edgeRequest = "earlier"; }}>{loadingOlder ? "Loading older messages" : "Earlier messages"}</button></li>{/if}
+         pressed it from the keyboard keeps their focus. A press during a scan
+         reads the next page of own history between two pages of the scan, or
+         waits until the scan ends. -->
+    {#if (earlier || loadingOlder) && readEarlier}<li class="message-window-edge"><button class="ghost small" class:loading-older={loadingOlder} aria-busy={loadingOlder}
+      onclick={() => { resume(); edgeRequest = "earlier"; }}>{loadingOlder ? "Loading older messages" : "Earlier messages"}</button></li>{/if}
     {#if failure && !timeline.length && !visibleEchoes.length}<li class="muted" role="status">Couldn’t load your messages.</li>
     {:else if !timeline.length && !visibleEchoes.length && (!loaded || loading || archive?.loading)}<li class="muted">Loading messages…</li>
     {:else if !timeline.length && !visibleEchoes.length && !earlier && !more && !archive?.more && !archive?.retry && loaded}<li class="muted">No messages on this device yet.</li>{/if}
@@ -623,6 +637,7 @@
           {#if frame?.bubble && layers}{@render layers(profile)}{/if}
           <span class="author"><strong title={signer}>{#if displayAuthor}{@render displayAuthor(profile,name)}{:else}{name}{/if}</strong>
             {#if stamp && Number(stamp) <= 8640000000000000}<span class="time">{formatTime(Number(stamp))}</span>{/if}
+            {#if row.misdated}<span class="clock-mark" role="img" aria-label={clockNote} title={clockNote}>◷</span>{/if}
             {#if mark}<span class={"dtick " + mark.cls} role="img" aria-label={mark.tip} title={mark.tip}>{mark.g}</span>{/if}
           </span>
           {#if quote !== null}<span class="reply-quote">↰ {quote ? nativeMessagePreview(quote, 80) : "Empty message"}</span>{/if}
@@ -711,7 +726,8 @@
   .native-saved-chat{display:flex;flex:1;flex-direction:column;min-height:0;min-width:0}
   aside{padding:.5rem;border-bottom:1px solid var(--border-soft)}
   .text{white-space:pre-wrap}.avatar.fallback{background:var(--accent-dim);color:var(--text)}
-  .loading-older,.loading-older:hover{background:none;border-color:transparent;color:var(--muted);cursor:default}
+  .loading-older,.loading-older:hover{background:none;border-color:transparent;color:var(--muted)}
+  .clock-mark{color:var(--muted);font-size:.72rem;line-height:1;cursor:help}
   .page-end{min-height:1px}
   .native-reply{display:flex;gap:.75rem;align-items:center;justify-content:space-between}.native-reply span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 </style>

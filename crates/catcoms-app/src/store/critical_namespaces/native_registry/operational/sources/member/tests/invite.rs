@@ -7,6 +7,7 @@ use crate::store::critical_namespaces::{
     current_layout::set_after_original_source_hook_for_test, governance_layout::GOVERNANCE_MARKER,
     ARCHIVE_BOOTSTRAP_ROOT,
 };
+use crate::store::persistence::v2_member_transport::with_spent_archive_account_for_test;
 use crate::store::NativeTextInviteRecovery;
 use catcoms_replication::chat::ActionId;
 use catcoms_rt::{Clock, SystemClock};
@@ -70,8 +71,8 @@ fn only_named(root: &std::path::Path, name: &str) -> std::path::PathBuf {
     paths.pop().unwrap()
 }
 
-/// Leave the outbox account one byte short of a checkpoint. Smaller reads of
-/// the same account can still be paid.
+/// Leave the outbox account one byte short of a checkpoint. That is also too
+/// little to read the owed message. Smaller reads can still be paid.
 #[cfg(windows)]
 fn spend_checkpoint_credit(
     pool: &crate::store::CriticalCatalogReadPool,
@@ -1718,6 +1719,27 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
             Err(V2MemberSaveRefusal::Busy)
         ));
         drop(held_metadata);
+        // Nothing has been sent yet, so a spent outbox account only delays it.
+        #[cfg(windows)]
+        {
+            let pool = founder_capture()
+                .work
+                .as_ref()
+                .unwrap()
+                .cached_founder_save_layout()
+                .unwrap()
+                .checked_store()
+                .unwrap()
+                .member_outbox_mount()
+                .unwrap()
+                .pool_for_test();
+            let spent = spend_checkpoint_credit(&pool);
+            assert!(matches!(
+                founder_capture().prepare_founder_member_publication(fresh.clone()),
+                Err(V2MemberSaveRefusal::Busy)
+            ));
+            drop(spent);
+        }
 
         let (cancel, signal) = tokio::sync::watch::channel(false);
         let cancelled = founder_capture()
@@ -2063,6 +2085,18 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
             .open()
             .await
             .unwrap();
+        // Nothing has been sent yet, so a spent outbox account only delays the
+        // reply. The loop below prepares the same one.
+        #[cfg(windows)]
+        {
+            let pool = inspect().member_outbox_pool_for_test(&view);
+            let spent = spend_checkpoint_credit(&pool);
+            assert!(matches!(
+                inspect().prepare_member_publication(&view, fresh.clone(), &mut rng),
+                Err(V2MemberSaveRefusal::Busy)
+            ));
+            drop(spent);
+        }
         let receipt = tokio::time::timeout(std::time::Duration::from_secs(15), async {
             let receipt = loop {
                 let prepared = inspect()
@@ -2083,6 +2117,19 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
             else {
                 panic!("expected the original joined reply at the founder");
             };
+            // A short archive account passes in a moment. The answer must say
+            // so, and the same frame must then reach the archive write again.
+            let (busy, reached) = with_spent_archive_account_for_test(|| {
+                founder_capture().receive_founder_member(
+                    &founder_receiver,
+                    &frame,
+                    &TestArchiveAdmission,
+                )
+            });
+            assert!(reached);
+            let busy = busy.unwrap().unwrap();
+            assert_eq!((busy.action, busy.archived), (reply_id, Some(false)));
+            assert!(busy.archive_busy);
             let unsettled = successor == Some(MountedSuccessor::UnsettledCreate);
             if unsettled {
                 crate::store::persistence::governance_layout::joined::shared_history::fail_next_history_wal_write_for_test();
@@ -2094,6 +2141,10 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
             assert_eq!(received.action, reply_id);
             assert_eq!(received.projection_target, reply_id);
             assert_eq!(received.archived, Some(!unsettled));
+            assert!(
+                !received.archive_busy,
+                "a write with an unknown result is not a brief refusal"
+            );
             receipt
         })
         .await
@@ -2674,6 +2725,26 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                             panic!("addressed founder dependency round {round} did not finish")
                         });
                     let response = response.unwrap();
+                    if round == 1 {
+                        // The same reply must reach the archive write again
+                        // after a short account refused it.
+                        let (busy, reached) = with_spent_archive_account_for_test(|| {
+                            founder_capture().recover_founder_dependency_with_followup(
+                                &receiver,
+                                &response,
+                                true,
+                                &TestArchiveAdmission,
+                            )
+                        });
+                        assert!(reached);
+                        let crate::store::NativeTextFounderFrameOutcome::Retained(busy) =
+                            busy.unwrap()
+                        else {
+                            panic!("a short archive account must not undo the live message");
+                        };
+                        assert_eq!((Some(busy.action), busy.archived), (skipped, Some(false)));
+                        assert!(busy.archive_busy);
+                    }
                     match founder_capture()
                         .recover_founder_dependency_with_followup(
                             &receiver,
@@ -2691,7 +2762,9 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                         crate::store::NativeTextFounderFrameOutcome::Retained(receipt)
                             if round == 1 =>
                         {
-                            assert_eq!(Some(receipt.action), skipped)
+                            assert_eq!(Some(receipt.action), skipped);
+                            assert_eq!(receipt.archived, Some(true));
+                            assert!(!receipt.archive_busy);
                         }
                         _ => panic!("unexpected outcome while restoring the two signed ancestors"),
                     }
@@ -7171,14 +7244,42 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                 }
                 (frames.remove(0), frames.remove(0))
             }).await.expect("bounded ordinary subscriber after the founder restarted");
-            assert!(original
-                .receive_member_frame(
+            // A frame that fails authentication must never look worth repeating.
+            assert!(!matches!(
+                original.receive_member_frame(
                     &cold_receiver,
                     &damaged,
                     &TestArchiveAdmission,
                     &mut founder_rng
+                ),
+                Ok(_) | Err(AppError::ChatV2ArchiveBusy | AppError::ChatV2RegistryBusy)
+            ));
+            // This founder's own short account says nothing about the frame.
+            let spent = original.spend_frame_credit_for_test();
+            assert!(matches!(
+                original.receive_member_frame(
+                    &cold_receiver,
+                    &original_frame,
+                    &TestArchiveAdmission,
+                    &mut founder_rng
+                ),
+                Err(AppError::ChatV2ArchiveBusy)
+            ));
+            drop(spent);
+            // An account spent only at the archive write keeps the live message
+            // and asks for the same frame again.
+            let (busy, reached) = with_spent_archive_account_for_test(|| {
+                original.receive_member_frame(
+                    &cold_receiver,
+                    &original_frame,
+                    &TestArchiveAdmission,
+                    &mut founder_rng,
                 )
-                .is_err());
+            });
+            assert!(reached);
+            let busy = busy.unwrap().unwrap();
+            assert_eq!((busy.action, busy.archived), (reply_id, Some(false)));
+            assert!(busy.archive_busy);
             let received = original
                 .receive_member_frame(
                     &cold_receiver,
@@ -7191,6 +7292,7 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
             assert_eq!(received.action, reply_id);
             assert_eq!(received.projection_target, reply_id);
             assert_eq!(received.archived, Some(true));
+            assert!(!received.archive_busy);
             let live = original
                 .read_member_projection(channel, reply_id, &fresh)
                 .unwrap()
@@ -7493,6 +7595,17 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
             capture().checkpoint_founder_member_publication(&mut Some(receipt), &fresh),
             Err(V2MemberSaveRefusal::Cancelled),
         );
+        // Nothing of the next attempt is sent yet, so a spent outbox account
+        // only delays it.
+        #[cfg(windows)]
+        {
+            let spent = spend_checkpoint_credit(&outbox_pool);
+            assert!(matches!(
+                capture().prepare_founder_member_publication(fresh.clone()),
+                Err(V2MemberSaveRefusal::Busy)
+            ));
+            drop(spent);
+        }
         let retry = capture()
             .prepare_founder_member_publication(fresh.clone())
             .unwrap()
