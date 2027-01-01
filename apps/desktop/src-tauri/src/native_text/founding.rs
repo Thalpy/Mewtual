@@ -421,8 +421,12 @@ async fn run_setup_step<T: Send + 'static>(
             }
             Err(NativeTextCreationRefusal::ReviewCatalogReopen) => {
                 // Only an active founder reaches review storage, and reopening
-                // is how it finishes. Never ask to keep the app open here.
-                return Err("Reopen the vault to finish setting up held posts.".into());
+                // is how it finishes. Never ask to keep the app open here. Lock
+                // and unlock do not mount the vault again, so name the app.
+                return Err(
+                    "This group is saved. Close Mewtual and open it again to finish its setup."
+                        .into(),
+                );
             }
             Err(NativeTextCreationRefusal::FounderAlreadyExists) => {
                 return Err(closing.refuse("You can create one Chat V2 server in this vault. A server already exists or its setup is in progress.", false));

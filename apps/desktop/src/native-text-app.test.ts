@@ -764,6 +764,27 @@ test("a below-cap index does not settle an append refusal, a checked live read d
   app.done();
 });
 
+test("a change that waits behind a limit that is already known is still announced", async () => {
+  const app = pendingManagerApp({});
+  await app.hydrate();
+  app.nativeConversation(7, "9", context);
+  app.nativeArchivePages({ backend: "text-v2", scope: "received-archive-index", available: true, ids: [], more: false, atCapacity: true });
+  await app.nativeArchiveRefresh();
+  assert.equal(app.archive().atCapacity, true);
+  const notice = { server: 7, channel: "9", context, action: row.action };
+  app.nativeHistory(new Error("A received change is waiting to be saved."),
+    { backend: "text-v2", scope: "received-live", item: null });
+  await app.receiveNotice(notice);
+  await settle();
+  // The pane shows the line and the refresh button from these two.
+  assert.equal(app.archive().unsettled, true);
+  assert.equal(app.archive().atCapacity, true);
+  assert.equal(app.nativeArchiveCalls().length, 1, "the index cannot say more than it did");
+  await app.receiveNotice(notice);
+  assert.equal(app.archive().unsettled, false);
+  app.done();
+});
+
 test("rescan keeps a missing Create warning and the original diagnostic floor", async t => {
   let now = 0;
   t.mock.method(performance, "now", () => now);
@@ -1264,7 +1285,7 @@ test("a creation refused behind the lock still asks to keep the app open after u
   assert.equal(app.state().error, "");
   const { nativeTextIntents } = app.state();
   const shown = { buttons: ["Resume creating Group"],
-    advice: "Keep Mewtual open until this group appears. Closing it first can leave this vault unable to open." };
+    advice: "Keep Mewtual open until this group appears, unless an error asks you to close it. Closing it first can leave this vault unable to open." };
   assert.deepEqual(await resumeCreatingBlock({ servers: [], nativeTextIntents }), shown);
   // Neither another waiting request nor a group that already opened gets it.
   assert.deepEqual(await resumeCreatingBlock({ servers: [], nativeTextIntents: retained.nativeTextIntents }), nothing);

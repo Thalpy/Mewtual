@@ -8454,9 +8454,12 @@
   // the reader's cursor and visible bodies even after the final page.
   async function recheckNativeCapacity(current: () => boolean, retries = 2) {
     const page = nativeArchive;
-    if (!current() || !page || !unsettledActions.size || page.atCapacity || page.server !== activeServerId
+    if (!current() || !page || !unsettledActions.size || page.server !== activeServerId
       || page.channel !== cur?.active || page.context !== cur?.context) return;
     nativeArchive = { ...page, unsettled: true };
+    // The limit is known already. The reader still needs the line about the
+    // waiting change and its refresh button, but the index has no news.
+    if (page.atCapacity) return;
     if (nativeArchiveReading) {
       nativeCapacityPending = () => void recheckNativeCapacity(current, retries);
       return;
@@ -30458,8 +30461,9 @@
               {/if}
             {/each}
             {#if Object.values(nativeTextIntents).some(request => request.kind === "found")}
-              <!-- Fixed text, because a lock or a reload drops the error that gives this advice. -->
-              <small>Keep Mewtual open until this group appears. Closing it first can leave this vault unable to open.</small>
+              <!-- Fixed text, because a lock or a reload drops the error that gives this advice. One
+                   rare error says to close the app instead, and the group cannot appear before that. -->
+              <small>Keep Mewtual open until this group appears, unless an error asks you to close it. Closing it first can leave this vault unable to open.</small>
             {/if}
           {/if}
           {#if !v2}

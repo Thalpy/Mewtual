@@ -481,8 +481,9 @@ A contact can fill the received archive with valid signed messages. Nothing is
 evicted and no limit is raised. The row reports the full archive and stops
 fetching originals for five minutes at a time, so a full archive does not cause
 continuous fetches. Only a save that wrote a new record ends this pause early or
-clears the notice. Sending an already saved message again does neither, because
-that save succeeds without needing any space. The refusal is remembered only while
+clears the notice. An open chat shows that with its next archive read. Sending an
+already saved message again does neither, because that save succeeds without needing
+any space. The refusal is remembered only while
 the row stays mounted. After a restart the notice returns with the next refused
 save, or at once if the archive is at a limit.
 The same original route, proof, payment and retry bounds still apply.

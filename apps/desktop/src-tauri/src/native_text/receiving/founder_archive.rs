@@ -832,6 +832,13 @@ impl Recovery {
         self.peers.push_back(peer);
     }
 
+    /// Queue a holder whose reply expired unread. An own outbox keeps its place,
+    /// and nothing counts as a failure.
+    fn ask_again(&mut self, mut peer: Peer) {
+        peer.restart(SystemClock.monotonic_ms());
+        self.peers.push_back(peer);
+    }
+
     pub(super) fn take_live(&mut self) -> Option<NativeChatMemberGossipEvent> {
         self.pending_live.take()
     }
@@ -998,9 +1005,7 @@ impl Recovery {
             return Some(receiver);
         }
         if !reply.wire.is_current_cached() {
-            let mut peer = reply.peer;
-            peer.restart(SystemClock.monotonic_ms());
-            self.peers.push_back(peer);
+            self.ask_again(reply.peer);
             return Some(receiver);
         }
         let (receiver, mut reply, read) = self
@@ -1042,6 +1047,9 @@ impl Recovery {
             Err(V2MemberSaveRefusal::Busy) if reply.wire.is_current_cached() => {
                 self.reply = Some(reply);
             }
+            // The holder answered in time, but this device had no turn for the
+            // reply before it expired. That is no failure of the holder.
+            Err(V2MemberSaveRefusal::Busy) => self.ask_again(reply.peer),
             Err(_failure) => {
                 #[cfg(test)]
                 eprintln!("founder archive could not open inventory: {_failure:?}");

@@ -271,9 +271,11 @@ transport peers. A reply is sealed to the exact request ciphertext. Older
 peers can still serve exact-ID dependency requests and decline discovery.
 
 A page scans at most eight consecutive provider-local outbox ordinals.
-Its first reply freezes the exclusive end. The requester derives the next
-position from the window, including when all IDs in it were filtered out.
-Appends appear in a later sweep. The provider releases IDs only for the
+Its first reply proves the exclusive end, and each later window must carry that
+same end. The requester derives the next position from the window, including when
+all IDs in it were filtered out. A sweep can ask for a fresh end, which also brings
+in posts added since, and can read a few of the newest windows before the rest.
+`docs/MESSAGE-FLOW.md` describes that order. The provider releases IDs only for the
 requested channel and its current Admission, including submitted originals
 and ordinary edits and deletions. Held records stay local. An approved peer
 can observe the size of the scanned ordinal range. Page gaps and the end of
@@ -295,7 +297,8 @@ guarded read.
 
 The desktop runs one recovery worker per original joined row. It rotates
 through approved contacts and attempts at most one page or original in a
-turn. A slice yields after four pages and retains the exact earlier cursor.
+turn. A slice yields after four pages and retains the exact earlier cursor. An
+own-outbox sweep gives its page up after about eight and keeps only its position.
 An unavailable original keeps a rescan due while other originals and
 contacts can still progress. A failed connection, retired admission or
 replaced approval discards its old page. Each parked page retains bounded

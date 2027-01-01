@@ -397,8 +397,11 @@ that a loss hint brings forward. Own-outbox sweeps can use all eight.
 An own-outbox page also expires when its connection or approval changes. The sweep
 then keeps its position, and opens that page's window again if it may have unread
 entries. If the walk had ended and a hint was being answered, a new sweep starts
-instead. The next first page is a new request with every check repeated. A
-refused page, an end that moved backwards or a full archive starts the walk over.
+instead. The next first page is a new request with every check repeated. An
+approved contact that stays away keeps its position through those retries. A
+contact known only through Discovery, and the pinned founder's own outbox, leave
+the candidate list when they disconnect, so their walk starts over. So does one
+with a wrong page, an end that moved backwards or a full archive.
 A completed sweep rests for thirty seconds, or five if it left an entry behind,
 unless a hint brings it forward. Messages added after the sweep opened and older
 than the newest windows are left for the next sweep. Archive lists are ordered by
@@ -407,8 +410,9 @@ action ID and have no newest end.
 When the received archive reaches its record or byte limit, a save is refused
 before anything is written. The row then stops fetching originals for five
 minutes and tries again with the next one it needs. Only a save that wrote a new
-record ends the pause early and clears the notice. A message that was already
-saved still succeeds when it is offered again, even in a full archive, so it
+record ends the pause early and clears the notice. A chat that is already open
+keeps showing the warning until it next reads its archive index. A message that was
+already saved still succeeds when it is offered again, even in a full archive, so it
 proves no free space and changes neither. The refusal is remembered only while the
 row stays mounted. After a restart the notice returns with the next refused save,
 or at once if the archive is at a limit. Archive pages are still read, because

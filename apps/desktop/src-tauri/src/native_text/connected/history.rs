@@ -2337,7 +2337,10 @@ enum InventoryReply {
     Unavailable,
     /// The held page already was the last one.
     Finished,
-    /// The page or its reply no longer belongs to this row and contact.
+    /// The contact, its approval or the connection is gone for now, or a check
+    /// of them met a lock. That says nothing about the order of its outbox.
+    Retired,
+    /// The page or its reply was wrong, so its position cannot be trusted.
     Refused,
     TransportBusy,
     Lost {
@@ -2348,6 +2351,17 @@ enum InventoryReply {
         page: Option<Arc<NativeTextJoinedHistoryPage>>,
         own: Option<OwnSlice>,
     },
+}
+
+impl InventoryReply {
+    /// A malformed page and one from another sweep are both `Failed`. Only a
+    /// contact that cannot be checked right now is `Unavailable` or `Stale`.
+    fn from_refusal(failure: V2MemberSaveRefusal) -> Self {
+        match failure {
+            V2MemberSaveRefusal::Unavailable | V2MemberSaveRefusal::Stale => Self::Retired,
+            _ => Self::Refused,
+        }
+    }
 }
 
 /// Choose the next inventory request of a sweep, make it at most once and
@@ -2392,6 +2406,8 @@ async fn advance_inventory<F: Future<Output = InventoryReply>>(
     match request(step).await {
         InventoryReply::Unavailable => {}
         InventoryReply::Finished => sweep.finish_sweep(),
+        // An absent contact answers like this at every retry until it is back.
+        InventoryReply::Retired => sweep.expire_page(),
         InventoryReply::Refused => sweep.rescan_after(RETRY_MS),
         InventoryReply::TransportBusy => {
             sweep.due = SystemClock
@@ -2490,8 +2506,7 @@ async fn request_inventory(
         Some(Err(failure)) => {
             #[cfg(test)]
             eprintln!("chat history worker could not prepare page: {failure:?}");
-            let _ = failure;
-            return InventoryReply::Refused;
+            return InventoryReply::from_refusal(failure);
         }
     };
     #[cfg(test)]
@@ -2545,7 +2560,7 @@ async fn request_inventory(
             .as_ref()
             .is_some_and(|reply| reply.is_current_cached())
         {
-            return InventoryReply::Refused;
+            return InventoryReply::Retired;
         }
         // The blocking cut released its row. A new wire request would
         // discard the paid original and lose its place in this sweep.
@@ -2580,7 +2595,7 @@ async fn request_inventory(
             });
             if own.is_none() && !archive {
                 // The page retired between its opening and this read.
-                return InventoryReply::Refused;
+                return InventoryReply::Retired;
             }
             InventoryReply::Opened {
                 page: Some(Arc::new(page)),
@@ -2590,8 +2605,7 @@ async fn request_inventory(
         Err(failure) => {
             #[cfg(test)]
             eprintln!("chat history worker refused page: {failure:?}");
-            let _ = failure;
-            InventoryReply::Refused
+            InventoryReply::from_refusal(failure)
         }
     }
 }
@@ -4817,6 +4831,38 @@ mod tests {
         archive.total_pages = 5;
         archive.expire_page();
         assert_eq!(archive.next_step(), InventoryStep::First);
+    }
+
+    /// An absent contact refuses every request until it is back, which can take
+    /// much longer than one retry. Only a wrong page costs the position.
+    #[tokio::test]
+    async fn a_contact_that_stays_away_keeps_the_position_of_its_own_walk() {
+        use V2MemberSaveRefusal::{Failed, Stale, Unavailable};
+        let (mut sweep, mut outbox) = walked_to_32_of_80().await;
+        sweep.next_entry = OWN_PAGE_SPAN as usize;
+        let window = InventoryStep::Window(32, OwnWalk::Ascending);
+        // Four pages make a full slice, so this turn only rests.
+        let rest = inventory_turn(&mut sweep, None, |_| unreachable!("a rest asks nothing")).await;
+        assert_eq!((rest, sweep.next_step()), (None, window));
+        for (expected, failure) in [
+            (window, Stale),
+            (InventoryStep::First, Unavailable),
+            (InventoryStep::First, Stale),
+        ] {
+            let refused = |_| InventoryReply::from_refusal(failure);
+            let step = inventory_turn(&mut sweep, None, refused).await;
+            assert_eq!((step, sweep.resume), (Some(expected), 32));
+            assert!(!sweep.holds_page());
+            let now = SystemClock.monotonic_ms();
+            assert!(sweep.due > now && sweep.due <= now + RETRY_MS);
+        }
+        let step = inventory_turn(&mut sweep, None, |step| outbox.answer(step, false)).await;
+        assert_eq!(step, Some(InventoryStep::First));
+        assert_eq!(sweep.next_step(), window);
+
+        let refused = |_| InventoryReply::from_refusal(Failed);
+        let _ = inventory_turn(&mut sweep, None, refused).await;
+        assert_eq!((sweep.walk, sweep.resume), (OwnWalk::Opening, 0));
     }
 
     #[tokio::test]
