@@ -1350,6 +1350,52 @@ async fn native_server_profiles_save_solo_and_relay_the_latest_after_both_author
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_studio_two_members_share_new_score_without_founder_and_reopen() {
+    studio_score_recovery(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_studio_score_relay_after_editor_leaves() {
+    studio_score_recovery(false).await;
+}
+
+/// The first notice only means the entry exists. Keep the score permit
+/// independently so an update racing an index read cannot be lost.
+#[derive(Default)]
+struct ScoreNotices {
+    index: Notify,
+    score: Notify,
+}
+
+impl ScoreNotices {
+    fn observe(&self, target: Option<&Value>, expected: &str) {
+        match target {
+            Some(Value::Null) => self.index.notify_one(),
+            Some(Value::String(id)) if id == expected => self.score.notify_one(),
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn studio_index_notice_only_wakes_discovery() {
+    let notices = ScoreNotices::default();
+    notices.observe(Some(&Value::Null), "score");
+    notices.observe(Some(&json!("other")), "score");
+    tokio::select! {
+        biased;
+        _ = notices.score.notified() => panic!("unrelated update woke document read"),
+        _ = notices.index.notified() => {}
+        _ = std::future::ready(()) => panic!("missed index update"),
+    }
+    notices.observe(Some(&json!("score")), "score");
+    tokio::select! {
+        biased;
+        _ = notices.score.notified() => {}
+        _ = std::future::ready(()) => panic!("missed score update"),
+    }
+}
+
+async fn studio_score_recovery(editor_online: bool) {
     let root = tempfile::tempdir().unwrap();
     let group = "Studio member collaboration";
     let mut founder = Desktop::unlock(&root.path().join("founder"), None).await;
@@ -1420,46 +1466,106 @@ async fn native_studio_two_members_share_new_score_without_founder_and_reopen() 
     })
     .await
     .expect("the first desktop receives the second member's edit while founder remains offline");
+    // Exercise discovery with both holders and, separately, force a relay
+    // through the first member by retiring the original editor before dialing.
+    let reader_row = reader.row.clone();
+    let editor = if editor_online {
+        Some(reader)
+    } else {
+        reader.close().await;
+        None
+    };
     let returned = Desktop::reopen(&root.path().join("founder"), None, &founder_row).await;
     // Re-establish one approved connection to the returning founder. The Studio
     // tab must find the ordinary member's state without re-authoring the score.
     let founder_contact = returned.share().await;
     member.connect_once(&founder_contact).await;
+    // Follow the renderer's invalidation path. Even a negative read on a
+    // recovered founder takes the same member turn as the background pull.
+    // Subscribe before the first list selects the channel for Studio sync.
+    let notices = Arc::new(ScoreNotices::default());
+    let listener = returned.app.listen_any("studio-updated", {
+        let notices = notices.clone();
+        let server = returned.row["server"].clone();
+        let channel = returned.row["channel"].clone();
+        let score_id = object.clone();
+        move |event| {
+            if let Ok(event) = serde_json::from_str::<Value>(event.payload()) {
+                if event["server"] == server && event["channel"] == channel {
+                    notices.observe(event.get("object"), &score_id);
+                }
+            }
+        }
+    });
+    let mut stage = "initial list";
     let mut found_index = false;
     let mut last_title = serde_json::Value::Null;
     let recovered = timeout(Duration::from_secs(150), async {
         loop {
-            found_index = returned
-                .member_command("studio_list", membership::BUSY, list(&returned))
-                .await["content"]["objects"]
-                .get(&object)
-                .is_some();
+            if !found_index {
+                stage = "discover index";
+                found_index = returned
+                    .member_command("studio_list", membership::BUSY, list(&returned))
+                    .await["content"]["objects"]
+                    .get(&object)
+                    .is_some();
+            }
             if found_index {
-                let object = returned
+                // No index-only wake can queue a negative read ahead of
+                // the holder's object pull. Still recover missed notices.
+                stage = "await score";
+                tokio::select! {
+                    _ = notices.score.notified() => {}
+                    _ = SystemClock.sleep(Duration::from_secs(30)) => {}
+                }
+                stage = "read score";
+                let document = returned
                     .member_command("studio_read", membership::BUSY, read(&returned))
                     .await;
-                last_title = object
+                last_title = document
                     .pointer(TITLE)
                     .cloned()
                     .unwrap_or(serde_json::Value::Null);
                 if last_title.as_str() == Some("From the other member") {
-                    break;
+                    // A direct document read can outlive its index entry.
+                    // Require a fresh listing before reporting recovery.
+                    stage = "confirm listing";
+                    found_index = returned
+                        .member_command("studio_list", membership::BUSY, list(&returned))
+                        .await["content"]["objects"]
+                        .get(&object)
+                        .is_some();
+                    if found_index {
+                        break;
+                    }
                 }
             }
-            SystemClock.sleep(Duration::from_millis(700)).await;
+            if !found_index {
+                stage = "await index";
+                tokio::select! {
+                    _ = notices.index.notified() => {}
+                    _ = SystemClock.sleep(Duration::from_secs(12)) => {}
+                }
+            }
         }
     })
     .await;
+    returned.app.unlisten(listener);
     assert!(
         recovered.is_ok(),
-        "returning founder's Studio index contains Score: {found_index}, last title: {last_title}"
+        "Studio recovery stalled during {stage}, editor online {editor_online}, listed {found_index}, title {last_title}"
     );
     returned.close().await;
-    let reader_row = reader.row.clone();
+    if let Some(editor) = editor {
+        editor.close().await;
+    }
     let member_row = member.row.clone();
-    reader.close().await;
     member.close().await;
-    for (path, row) in [("reader", reader_row), ("member", member_row)] {
+    for (path, row) in [
+        ("reader", reader_row),
+        ("member", member_row),
+        ("founder", founder_row),
+    ] {
         let cold = Desktop::reopen(&root.path().join(path), None, &row).await;
         let held = cold
             .member_command("studio_read", membership::BUSY, read(&cold))
@@ -1806,15 +1912,7 @@ impl Desktop {
     }
 
     async fn close(self) {
-        {
-            let state = self.app.state::<AppState>();
-            let _close = register_vault_close(&state).await.unwrap();
-            sources::close_server_rows(&state, &SystemClock)
-                .await
-                .unwrap();
-            assert!(state.store.lock().await.is_none());
-            assert!(state.servers.lock().await.is_empty());
-        }
+        close_fixture_vault(&self.app).await;
         drop(self);
     }
 
