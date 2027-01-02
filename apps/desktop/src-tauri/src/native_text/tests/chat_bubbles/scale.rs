@@ -43,7 +43,17 @@ async fn scale_acceptance_observes_a_worker_panic_after_the_join_reply() {
         .is_panic());
 }
 
-async fn partitioned_members(size: usize) {
+mod liveness;
+
+struct Enrolled {
+    _temp: tempfile::TempDir,
+    founder: Desktop,
+    peers: Vec<(String, PathBuf, Desktop)>,
+    base: ActionId,
+    parent: Original,
+}
+
+async fn enroll_members(size: usize) -> Enrolled {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let group = "Independent chat bubbles";
@@ -173,6 +183,23 @@ async fn partitioned_members(size: usize) {
         );
     }
     eprintln!("native scale {size}: all peers verified the common parent");
+    Enrolled {
+        _temp: temp,
+        founder,
+        peers,
+        base,
+        parent,
+    }
+}
+
+async fn partitioned_members(size: usize) {
+    let Enrolled {
+        _temp,
+        founder,
+        mut peers,
+        base,
+        parent,
+    } = enroll_members(size).await;
     founder.close().await;
 
     let (left_label, left_path, left) = peers.remove(0);
