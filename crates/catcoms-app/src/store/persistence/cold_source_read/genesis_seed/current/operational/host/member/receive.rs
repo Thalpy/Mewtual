@@ -149,7 +149,7 @@ impl<T: MeshTransport, R: CryptoRngCore> PreparedV2TextHost<T, R> {
             FounderReceiveOperation::ArchiveRecovery(operation, session, transport) => {
                 if !store
                     .has_mounted_shared_history()
-                    .map_err(|_| Refusal::Busy)?
+                    .map_err(|error| Refusal::from_store(&error, Refusal::Unavailable))?
                 {
                     return Err(Refusal::Unavailable);
                 }
@@ -339,11 +339,7 @@ impl<T: MeshTransport, R: CryptoRngCore> PreparedV2TextHost<T, R> {
                             lane.admission,
                             lane.outbox_context(),
                         )?;
-                        let mount = store
-                            .member_outbox_mount()
-                            .map_err(|_| Refusal::Unavailable)?;
-                        let key = member_outbox_key(store).map_err(|_| Refusal::Unavailable)?;
-                        history.saved(&mount, &key, id, rng)
+                        history.saved_local(id, rng)
                     },
                 )?;
                 check_governed_member(&self.owner, governed, &lane.domain, verifier, store)
@@ -401,13 +397,7 @@ impl<T: MeshTransport, R: CryptoRngCore> PreparedV2TextHost<T, R> {
                     &mut received.ledger,
                     &received.view,
                     (store, history.scope, admit_mutation),
-                    |id| {
-                        let mount = store
-                            .member_outbox_mount()
-                            .map_err(|_| Refusal::Unavailable)?;
-                        let key = member_outbox_key(store).map_err(|_| Refusal::Unavailable)?;
-                        history.saved(&mount, &key, id, rng)
-                    },
+                    |id| history.saved_local(id, rng),
                     &mut require_current,
                 );
                 if status == Err(Refusal::ReceiveCapacity) {
@@ -446,15 +436,13 @@ impl<T: MeshTransport, R: CryptoRngCore> PreparedV2TextHost<T, R> {
                         NativeTextFounderFrameOutcome::Unresolved,
                     ));
                 }
-                let archived = history
-                    .save(&original, &received.ledger, rng, || {
-                        require_current().map_err(|_| refused())
-                    })
-                    .unwrap_or(Some(false));
+                let archive = history.save(&original, &received.ledger, rng, || {
+                    require_current().map_err(|_| refused())
+                });
                 require_current()?;
                 Ok(FounderReceiveOutcome::Frame(
                     NativeTextFounderFrameOutcome::Retained(
-                        NativeTextFounderReceived::from_original(&original, archived),
+                        NativeTextFounderReceived::from_original(&original, archive),
                     ),
                 ))
             }
@@ -463,7 +451,7 @@ impl<T: MeshTransport, R: CryptoRngCore> PreparedV2TextHost<T, R> {
                 if response.is_archive_recovery()
                     && !store
                         .has_mounted_shared_history()
-                        .map_err(|_| Refusal::Busy)?
+                        .map_err(|error| Refusal::from_store(&error, Refusal::Unavailable))?
                 {
                     return Err(Refusal::Unavailable);
                 }
@@ -512,13 +500,7 @@ impl<T: MeshTransport, R: CryptoRngCore> PreparedV2TextHost<T, R> {
                     &mut received.ledger,
                     &received.view,
                     (store, history.scope, admit_mutation),
-                    |id| {
-                        let mount = store
-                            .member_outbox_mount()
-                            .map_err(|_| Refusal::Unavailable)?;
-                        let key = member_outbox_key(store).map_err(|_| Refusal::Unavailable)?;
-                        history.saved(&mount, &key, id, rng)
-                    },
+                    |id| history.saved_local(id, rng),
                     &mut require_current,
                 );
                 if status == Err(Refusal::ReceiveCapacity) {
@@ -557,15 +539,13 @@ impl<T: MeshTransport, R: CryptoRngCore> PreparedV2TextHost<T, R> {
                         NativeTextFounderFrameOutcome::Unresolved,
                     ));
                 }
-                let archived = history
-                    .save(&original, &received.ledger, rng, || {
-                        require_current().map_err(|_| refused())
-                    })
-                    .unwrap_or(Some(false));
+                let archive = history.save(&original, &received.ledger, rng, || {
+                    require_current().map_err(|_| refused())
+                });
                 require_current()?;
                 Ok(FounderReceiveOutcome::Recovered(
                     NativeTextFounderFrameOutcome::Retained(
-                        NativeTextFounderReceived::from_original(&original, archived),
+                        NativeTextFounderReceived::from_original(&original, archive),
                     ),
                 ))
             }
@@ -594,7 +574,7 @@ impl<T: MeshTransport, R: CryptoRngCore> PreparedV2TextHost<T, R> {
             | FounderReceiveOperation::TargetMessage(create) => {
                 let archived = store
                     .has_mounted_shared_history()
-                    .map_err(|_| Refusal::Busy)?;
+                    .map_err(|error| Refusal::from_store(&error, Refusal::Unavailable))?;
                 if !archived && matches!(operation, FounderReceiveOperation::TargetMessage(_)) {
                     return lane.read_live_projection(channel, create, pool);
                 }
@@ -646,7 +626,7 @@ impl<T: MeshTransport, R: CryptoRngCore> PreparedV2TextHost<T, R> {
                 }
                 let target = store
                     .selected_shared_history_target(history.scope, action)
-                    .map_err(|_| Refusal::Failed)?;
+                    .map_err(|error| Refusal::from_store(&error, Refusal::Failed))?;
                 check_governed_member(&self.owner, governed, &lane.domain, verifier, store)
                     .map_err(|_| Refusal::Stale)?;
                 if signal.is_cancelled() {

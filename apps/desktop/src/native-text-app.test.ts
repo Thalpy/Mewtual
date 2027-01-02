@@ -220,7 +220,9 @@ for (const partial of [true, false]) {
       app.syncRetry();
       await settle();
       assert.equal(app.nativeOwn().calls.length, reads, "neither waiting nor active writer competes with receipt reads");
-      assert.deepEqual(app.nativeOwn().messages, {});
+      assert.deepEqual(app.nativeOwn().messages, partial ? {}
+        : { [row.action]: { scanning: false, item: edited.item, refreshPending: true } },
+      "a receipt keeps only a finished selection while it waits to be read again");
       const added = { ...row, action: "ef".repeat(32), ordinal: "4" };
       app.nativeHistory({ backend: "text-v2", scope: "own-saved-originals", next: "5", end_exclusive: "5", items: [
         { ...row, ordinal: "2", action: firstRevision, body: { kind: "edit", create: row.action, text: "updated" } },
@@ -865,7 +867,7 @@ test("real App reads saved received bodies and suppresses them after a live chan
   app.nativeArchivePages(index, new Error("A received change is waiting to be saved."));
   await app.nativeArchiveRefresh();
   assert.deepEqual(app.archive().items, []);
-  assert.match(app.archive().note, /could not be loaded/);
+  assert.deepEqual([app.archive().unsettled, app.archive().note], [true, null], "a change that is being saved is not unreadable");
 
   const retired = deferred<unknown>();
   app.nativeArchivePages(index, retired.promise);
@@ -1025,20 +1027,23 @@ test("the capped archive window can revisit its first posts after paging past 64
   const app = pendingManagerApp({});
   await app.hydrate();
   app.nativeConversation(7,"9",context);
-  const page = (start: number) => {
-    const ids = Array.from({length:8}, (_,i) => (start+i).toString(16).padStart(64,"0"));
-    app.nativeArchivePages({backend:"text-v2",scope:"received-archive-index",available:true,ids,more:start<64},
-      ...ids.map(action=>({backend:"text-v2",scope:"received-archive",item:{action,text:action,certainty:"proven"}})));
-  };
+  const id = (n: number) => n.toString(16).padStart(64,"0");
+  const body = (action: string) => ({backend:"text-v2",scope:"received-archive",item:{action,text:action,certainty:"proven"}});
   for (let start=0; start<=64; start+=8) {
-    page(start);
+    const ids = Array.from({length:8}, (_,i) => id(start+i));
+    app.nativeArchivePages({backend:"text-v2",scope:"received-archive-index",available:true,ids,more:start<64}, ...ids.map(body));
     await app.nativeArchiveRefresh(start>0);
   }
   assert.equal(app.archive().truncated,true);
   assert.equal(app.archive().items.length,64);
-  page(0);
-  await app.nativeArchiveRefresh(false);
-  assert.equal(app.archive().items[0].action,"0".repeat(64));
+  assert.ok(!app.archive().items.some((item: {action: string}) => item.action === id(0)));
+  // A rescan leaves rows outside the window alone. Only a wider window asks for
+  // them, and rows without a signed time go by ActionId from the highest.
+  app.olderArchive();
+  app.nativeArchivePages(...Array.from({length:8}, (_,i) => body(id(7-i))));
+  await app.nativeArchiveRefresh(true);
+  assert.equal(app.archive().items.length,72);
+  assert.ok(app.archive().items.some((item: {action: string}) => item.action === id(0)));
   assert.equal(app.archive().truncated,false);
   app.done();
 });
@@ -1091,7 +1096,8 @@ test("receipt debt coalesces, leaves Busy to viewport backoff and retires on a v
     app.syncRetry(); await settle();
     app.syncRetry(); await settle();
     assert.equal(app.nativeOwn().calls.length, 2, "only one receipt attempt after the initial read");
-    assert.equal(app.nativeOwn().messages[row.action], undefined);
+    const hidden = { scanning: false, item: null, refreshPending: true };
+    assert.deepEqual(app.nativeOwn().messages[row.action], hidden, "a deleted message stays hidden");
 
     const late = deferred<unknown>();
     app.nativeOwnHistory(late.promise);
@@ -1104,7 +1110,8 @@ test("receipt debt coalesces, leaves Busy to viewport backoff and retires on a v
     await settle();
     app.syncRetry(); await settle();
     assert.equal(app.nativeOwn().calls.length, 3, "a queued notice cannot select against the new view");
-    assert.deepEqual(app.nativeOwn().messages, {});
+    // This fixture's navigation does not clear the selections, as App's does.
+    assert.deepEqual(app.nativeOwn().messages, { [row.action]: hidden }, "the old view's late text is not shown");
   } finally { app.done(); }
 });
 

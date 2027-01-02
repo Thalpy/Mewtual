@@ -96,9 +96,9 @@ fn prepare_history(
     let store = layout
         .checked_store()
         .map_err(|_| V2MemberSaveRefusal::Unavailable)?;
-    let mount = store
-        .member_outbox_mount()
-        .map_err(|_| V2MemberSaveRefusal::Unavailable)?;
+    let mount = store.member_outbox_mount().map_err(|error| {
+        V2MemberSaveRefusal::from_store(&error, V2MemberSaveRefusal::Unavailable)
+    })?;
     // This fee covers the owned context/group scratch before locking the
     // cell, then follows the returned page. No uncharged request copy.
     let payment = mount
@@ -134,7 +134,10 @@ fn prepare_history(
         }
     };
     let id = context.id();
-    let cell = mount.cell(id).map_err(|_| V2MemberSaveRefusal::Busy)?;
+    // A short account passes. A full or poisoned table lasts as long as the mount.
+    let cell = mount.cell(id).map_err(|error| {
+        V2MemberSaveRefusal::from(&error).busy_or(V2MemberSaveRefusal::Unavailable)
+    })?;
     let mut guard = cell.lock_recovering();
     if matches!(guard.custody, Some(MemberOriginalCustody::Running { .. })) {
         return Err(V2MemberSaveRefusal::Busy);

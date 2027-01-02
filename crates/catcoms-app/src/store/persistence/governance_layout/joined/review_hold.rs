@@ -16,7 +16,7 @@ use crate::store::persistence::v2_review_hold::{
     },
     HeldAuditObservation, HeldCase, HoldScope, NativeTextHeldReviewContinuation,
 };
-use crate::store::persistence::v2_shared_history::SharedHistoryScope;
+use crate::store::persistence::v2_shared_history::{disk::SelectedRead, SharedHistoryScope};
 use catcoms_replication::chat::{
     SignedAction, V2GeneralPrefixVerifier, V2RemovedCreateEvidence, V2RemovedCreateRecord,
 };
@@ -133,7 +133,7 @@ impl ServerStore {
         case: HeldCase,
         review: impl FnOnce() -> Result<T, AppError>,
     ) -> Result<T, AppError> {
-        self.with_selected_shared_history(scope, None, |ordinary, _, key, pool| {
+        self.with_selected_shared_history(scope, SelectedRead::Strict, |ordinary, _, key, pool| {
             let selected = ordinary.read(
                 key,
                 case.action,
@@ -283,7 +283,7 @@ impl ServerStore {
             return Err(denied());
         }
 
-        self.with_selected_shared_history(scope, None, |ordinary, _, key, pool| {
+        self.with_selected_shared_history(scope, SelectedRead::Strict, |ordinary, _, key, pool| {
             // A missing, busy, corrupt or uncertain archive is not an
             // absence proof. A strictly selected matching original wins.
             if let Some(saved) = ordinary.read(

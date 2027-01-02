@@ -34,12 +34,24 @@ use catcoms_sync::owner_v2::{
 const INGRESS_FEE: usize = 2 * MAX_V2_MEMBER_TRANSPORT_BYTES + 8192;
 const FRAME_FEE: usize = 5 * MAX_V2_MEMBER_TRANSPORT_BYTES + 4096;
 
-fn receive_refusal(failure: V2MemberSaveRefusal) -> AppError {
+pub(super) fn receive_refusal(failure: V2MemberSaveRefusal) -> AppError {
     match failure {
         V2MemberSaveRefusal::Busy => AppError::ChatV2ArchiveBusy,
         V2MemberSaveRefusal::ReceiveCapacity => AppError::ChatV2ReceiveCapacity,
         _ => refused(),
     }
+}
+
+/// Name an error met before the message was authenticated. A brief local
+/// shortage may be retried. Everything else stays `Failed`, which names nobody.
+fn before_proof(error: AppError) -> V2MemberSaveRefusal {
+    V2MemberSaveRefusal::from_store(&error, V2MemberSaveRefusal::Failed)
+}
+
+/// Name an error met after the message was authenticated. This founder's own
+/// state changed underneath it, which says nothing against the sender.
+fn after_proof(error: AppError) -> V2MemberSaveRefusal {
+    V2MemberSaveRefusal::from_store(&error, V2MemberSaveRefusal::Stale)
 }
 
 #[derive(Debug)]
@@ -112,6 +124,23 @@ impl NativeTextColdFounderMemberReceiver {
 }
 
 impl NativeTextColdFounderSource {
+    /// Leave the shared account one byte short of receiving one frame.
+    #[cfg(test)]
+    pub(in crate::store::critical_namespaces::native_registry) fn spend_frame_credit_for_test(
+        &self,
+    ) -> CatalogReadReservation {
+        self.work
+            .with_recovered_founder_store(&self.selection, &self.source, |store| {
+                let policy = store
+                    .archive_bootstrap_policy
+                    .as_ref()
+                    .ok_or_else(refused)?;
+                let pool = &policy.pending.pool;
+                pool.try_reserve(pool.capacity() - pool.charged_for_test() - (FRAME_FEE - 1))
+            })
+            .unwrap()
+    }
+
     pub(in crate::store::critical_namespaces::native_registry) fn run_archive_recovery(
         &mut self,
         channel: u128,
@@ -526,10 +555,14 @@ impl NativeTextColdFounderSource {
                 frame,
                 (None, admit_mutation),
                 rng,
-            )?
+            )
+            .map_err(receive_refusal)?
             .retained())
     }
 
+    /// Receive one live frame. The refusal keeps local causes apart from a bad
+    /// frame: `Busy` is worth another try, and `Failed` covers every signature
+    /// and membership failure.
     pub(in crate::store::critical_namespaces::native_registry) fn receive_selected_member_frame(
         &mut self,
         channel: u128,
@@ -540,20 +573,30 @@ impl NativeTextColdFounderSource {
             &dyn crate::store::FounderArchiveAdmission,
         ),
         rng: &mut impl CryptoRngCore,
-    ) -> Result<NativeTextFounderFrameOutcome, AppError> {
-        let ingress = self.runtime_ingress()?.1;
-        if !ingress.owns_frame(frame) {
-            return Err(refused());
+    ) -> Result<NativeTextFounderFrameOutcome, V2MemberSaveRefusal> {
+        use V2MemberSaveRefusal as Refusal;
+        if session.signal.is_cancelled() {
+            return Err(Refusal::Cancelled);
         }
-        self.restore_first_add(&session.signal)?;
-        let scope = self.history_scope(channel)?;
-        let governing = self.governed.as_ref().ok_or_else(refused)?;
-        let (verifier, group) = governing.member_parts()?;
-        let retired = governing.retired_member_history()?;
-        let sdk = self.sdk.as_ref().ok_or_else(refused)?;
-        let (mount, _payment) = self.work.recovered_founder_resources(FRAME_FEE)?;
-        let (topic, _, wire) = frame.current_data().ok_or_else(refused)?;
-        let original = sdk.open_member_envelope(verifier, channel, topic, wire, mount)?;
+        let ingress = self.runtime_ingress().map_err(before_proof)?.1;
+        if !ingress.owns_frame(frame) {
+            return Err(Refusal::Stale);
+        }
+        self.restore_first_add(&session.signal)
+            .map_err(before_proof)?;
+        let scope = self.history_scope(channel).map_err(before_proof)?;
+        let governing = self.governed.as_ref().ok_or(Refusal::Failed)?;
+        let (verifier, group) = governing.member_parts().map_err(before_proof)?;
+        let retired = governing.retired_member_history().map_err(before_proof)?;
+        let sdk = self.sdk.as_ref().ok_or(Refusal::Failed)?;
+        let (mount, _payment) = self
+            .work
+            .recovered_founder_resources(FRAME_FEE)
+            .map_err(before_proof)?;
+        let (topic, _, wire) = frame.current_data().ok_or(Refusal::Stale)?;
+        let original = sdk
+            .open_member_envelope(verifier, channel, topic, wire, mount)
+            .map_err(|_| Refusal::Failed)?;
         let selection = &self.selection;
         let source = &self.source;
         let work = &self.work;
@@ -564,37 +607,38 @@ impl NativeTextColdFounderSource {
             || {
                 work.recovered_founder_resources(FOUNDER_RECEIVE_LEDGER_FEE)
                     .map(|(_, fee)| fee)
-                    .map_err(|_| V2MemberSaveRefusal::Busy)
+                    .map_err(after_proof)
             },
             |ledger| {
                 ledger
                     .begin_projection_view_in(group)
-                    .map_err(|_| V2MemberSaveRefusal::Unavailable)
+                    .map_err(|_| Refusal::Unavailable)
             },
-        )
-        .map_err(receive_refusal)?;
+        )?;
         let check_lifetime = || {
             if session.signal.is_cancelled() || frame.current_data().is_none() {
-                return Err(refused());
+                return Err(Refusal::Stale);
             }
             work.require_recovered_founder_source(selection, source)
+                .map_err(after_proof)
         };
-        let status = work.with_recovered_founder_store(selection, source, |store| {
-            project_founder_member(
-                &original,
-                (verifier, retired),
-                &mut ledger.ledger,
-                &ledger.view,
-                (store, scope, admit_mutation),
-                |id| {
-                    let context = history::outbox_context(selection, source);
-                    history::saved_dependency(store, context, source, scope, id, rng)
-                },
-                || check_lifetime().map_err(|_| V2MemberSaveRefusal::Stale),
-            )
-            .map_err(receive_refusal)
-        });
-        if matches!(status, Err(AppError::ChatV2ReceiveCapacity)) {
+        let status = work
+            .with_recovered_founder_store(selection, source, |store| {
+                Ok(project_founder_member(
+                    &original,
+                    (verifier, retired),
+                    &mut ledger.ledger,
+                    &ledger.view,
+                    (store, scope, admit_mutation),
+                    |id| {
+                        let context = history::outbox_context(selection, source);
+                        history::saved_dependency(store, context, source, scope, id, rng)
+                    },
+                    check_lifetime,
+                ))
+            })
+            .map_err(after_proof)?;
+        if status == Err(Refusal::ReceiveCapacity) {
             check_lifetime()?;
             self.received = None;
         }
@@ -603,9 +647,11 @@ impl NativeTextColdFounderSource {
             check_lifetime()?;
             let (mount, fee) = self
                 .work
-                .recovered_founder_resources(FOUNDER_DEPENDENCY_REPLY_FEE)?;
-            let access =
-                sdk.select_member_dependency_access(verifier, channel, self.local.0, mount)?;
+                .recovered_founder_resources(FOUNDER_DEPENDENCY_REPLY_FEE)
+                .map_err(after_proof)?;
+            let access = sdk
+                .select_member_dependency_access(verifier, channel, self.local.0, mount)
+                .map_err(|_| Refusal::Unavailable)?;
             let request = prepare_founder_dependency_exchange(
                 (access, verifier),
                 carrier,
@@ -614,62 +660,65 @@ impl NativeTextColdFounderSource {
                 id,
                 fee,
                 rng,
-            )
-            .map_err(|_| refused())?;
-            self.restore_first_add(&session.signal)?;
+            )?;
+            self.restore_first_add(&session.signal)
+                .map_err(after_proof)?;
             return Ok(NativeTextFounderFrameOutcome::NeedsDependency(request));
         }
         if status != V2OrdinaryReceiveStatus::Retained(ActionState::Valid) {
             return Ok(NativeTextFounderFrameOutcome::Unresolved);
         }
-        self.restore_first_add(&session.signal)?;
+        self.restore_first_add(&session.signal)
+            .map_err(after_proof)?;
         let ledger = self
             .received
             .as_ref()
             .filter(|ledger| Arc::ptr_eq(&ledger.session.identity, &session.identity))
-            .ok_or_else(refused)?;
-        let governed = self.governed.as_mut().ok_or_else(refused)?;
-        let archived = self
-            .work
-            .with_recovered_founder_store(&self.selection, &self.source, |store| {
-                governed.with_checked_member_parts(
-                    store,
-                    &self.source,
-                    |verifier, _, _, require| {
-                        archive_founder_member(
-                            (store, scope),
-                            &original,
-                            (&ledger.ledger, verifier),
-                            rng,
-                            |dependency, rng| {
-                                let context =
-                                    history::outbox_context(&self.selection, &self.source);
-                                history::saved_dependency(
-                                    store,
-                                    context,
-                                    &self.source,
-                                    scope,
-                                    dependency,
-                                    rng,
-                                )
-                            },
-                            || {
-                                if session.signal.is_cancelled() || frame.current_data().is_none() {
-                                    return Err(refused());
-                                }
-                                require()
-                            },
-                        )
-                    },
-                )
-            })
-            .unwrap_or(Some(false));
-        self.restore_first_add(&session.signal)?;
+            .ok_or(Refusal::Stale)?;
+        let governed = self.governed.as_mut().ok_or(Refusal::Stale)?;
+        let archive =
+            self.work
+                .with_recovered_founder_store(&self.selection, &self.source, |store| {
+                    governed.with_checked_member_parts(
+                        store,
+                        &self.source,
+                        |verifier, _, _, require| {
+                            archive_founder_member(
+                                (store, scope),
+                                &original,
+                                (&ledger.ledger, verifier),
+                                rng,
+                                |dependency, rng| {
+                                    let context =
+                                        history::outbox_context(&self.selection, &self.source);
+                                    history::saved_dependency(
+                                        store,
+                                        context,
+                                        &self.source,
+                                        scope,
+                                        dependency,
+                                        rng,
+                                    )
+                                },
+                                || {
+                                    if session.signal.is_cancelled()
+                                        || frame.current_data().is_none()
+                                    {
+                                        return Err(refused());
+                                    }
+                                    require()
+                                },
+                            )
+                        },
+                    )
+                });
+        self.restore_first_add(&session.signal)
+            .map_err(after_proof)?;
         if !ingress.owns_frame(frame) {
-            return Err(refused());
+            return Err(Refusal::Stale);
         }
         Ok(NativeTextFounderFrameOutcome::Retained(
-            NativeTextFounderReceived::from_original(&original, archived),
+            NativeTextFounderReceived::from_original(&original, archive),
         ))
     }
 
@@ -683,26 +732,28 @@ impl NativeTextColdFounderSource {
             &dyn crate::store::FounderArchiveAdmission,
         ),
         rng: &mut impl CryptoRngCore,
-    ) -> Result<NativeTextFounderFrameOutcome, AppError> {
-        let require_response = || response.require_current(session).map_err(|_| refused());
+    ) -> Result<NativeTextFounderFrameOutcome, V2MemberSaveRefusal> {
+        use V2MemberSaveRefusal as Refusal;
+        // A response that is no longer current is `Stale`.
+        let require_response = || response.require_current(session);
         require_response()?;
-        self.restore_first_add(&session.signal)?;
-        let scope = self.history_scope(channel)?;
-        let (verifier, group) = self.governed.as_ref().ok_or_else(refused)?.member_parts()?;
-        let sdk = self.sdk.as_ref().ok_or_else(refused)?;
-        let (mount, _fee) = self.work.recovered_founder_resources(FRAME_FEE)?;
-        let access = sdk.select_member_dependency_access(verifier, channel, self.local.0, mount)?;
-        let Some(original) = response
-            .open(access, verifier, session)
-            .map_err(|_| refused())?
-        else {
+        self.restore_first_add(&session.signal)
+            .map_err(before_proof)?;
+        let scope = self.history_scope(channel).map_err(before_proof)?;
+        let governing = self.governed.as_ref().ok_or(Refusal::Failed)?;
+        let (verifier, group) = governing.member_parts().map_err(before_proof)?;
+        let retired = governing.retired_member_history().map_err(before_proof)?;
+        let sdk = self.sdk.as_ref().ok_or(Refusal::Failed)?;
+        let (mount, _fee) = self
+            .work
+            .recovered_founder_resources(FRAME_FEE)
+            .map_err(before_proof)?;
+        let access = sdk
+            .select_member_dependency_access(verifier, channel, self.local.0, mount)
+            .map_err(|_| Refusal::Failed)?;
+        let Some(original) = response.open(access, verifier, session)? else {
             return Ok(NativeTextFounderFrameOutcome::Unresolved);
         };
-        let retired = self
-            .governed
-            .as_ref()
-            .ok_or_else(refused)?
-            .retired_member_history()?;
         let selection = &self.selection;
         let source = &self.source;
         let work = &self.work;
@@ -713,49 +764,52 @@ impl NativeTextColdFounderSource {
             || {
                 work.recovered_founder_resources(FOUNDER_RECEIVE_LEDGER_FEE)
                     .map(|(_, fee)| fee)
-                    .map_err(|_| V2MemberSaveRefusal::Busy)
+                    .map_err(after_proof)
             },
             |ledger| {
                 ledger
                     .begin_projection_view_in(group)
-                    .map_err(|_| V2MemberSaveRefusal::Unavailable)
+                    .map_err(|_| Refusal::Unavailable)
             },
-        )
-        .map_err(receive_refusal)?;
-        let status = work.with_recovered_founder_store(selection, source, |store| {
-            if response.is_archive_recovery() && !store.has_mounted_shared_history()? {
-                return Err(refused());
-            }
-            project_founder_member(
-                &original,
-                (verifier, retired),
-                &mut ledger.ledger,
-                &ledger.view,
-                (store, scope, admit_mutation),
-                |id| {
-                    let context = history::outbox_context(selection, source);
-                    history::saved_dependency(store, context, source, scope, id, rng)
-                },
-                || {
-                    require_response().map_err(|_| V2MemberSaveRefusal::Stale)?;
-                    work.require_recovered_founder_source(selection, source)
-                        .map_err(|_| V2MemberSaveRefusal::Stale)?;
-                    require_response().map_err(|_| V2MemberSaveRefusal::Stale)
-                },
-            )
-            .map_err(receive_refusal)
-        });
-        if matches!(status, Err(AppError::ChatV2ReceiveCapacity)) {
+        )?;
+        let check_lifetime = || {
             require_response()?;
-            work.require_recovered_founder_source(selection, source)?;
+            work.require_recovered_founder_source(selection, source)
+                .map_err(after_proof)?;
+            require_response()
+        };
+        let status = work
+            .with_recovered_founder_store(selection, source, |store| {
+                if response.is_archive_recovery() && !store.has_mounted_shared_history()? {
+                    return Ok(Err(Refusal::Unavailable));
+                }
+                Ok(project_founder_member(
+                    &original,
+                    (verifier, retired),
+                    &mut ledger.ledger,
+                    &ledger.view,
+                    (store, scope, admit_mutation),
+                    |id| {
+                        let context = history::outbox_context(selection, source);
+                        history::saved_dependency(store, context, source, scope, id, rng)
+                    },
+                    check_lifetime,
+                ))
+            })
+            .map_err(after_proof)?;
+        if status == Err(Refusal::ReceiveCapacity) {
+            check_lifetime()?;
             self.received = None;
         }
         let status = status?;
         if let (Some(carrier), Some(id)) = (carrier, first_founder_missing(&status)) {
             require_response()?;
-            let (mount, fee) = work.recovered_founder_resources(FOUNDER_DEPENDENCY_REPLY_FEE)?;
-            let access =
-                sdk.select_member_dependency_access(verifier, channel, self.local.0, mount)?;
+            let (mount, fee) = work
+                .recovered_founder_resources(FOUNDER_DEPENDENCY_REPLY_FEE)
+                .map_err(after_proof)?;
+            let access = sdk
+                .select_member_dependency_access(verifier, channel, self.local.0, mount)
+                .map_err(|_| Refusal::Unavailable)?;
             let request = prepare_founder_dependency_exchange(
                 (access, verifier),
                 carrier,
@@ -764,59 +818,60 @@ impl NativeTextColdFounderSource {
                 id,
                 fee,
                 rng,
-            )
-            .map_err(|_| refused())?;
-            self.restore_first_add(&session.signal)?;
+            )?;
+            self.restore_first_add(&session.signal)
+                .map_err(after_proof)?;
             return Ok(NativeTextFounderFrameOutcome::NeedsDependency(request));
         }
         if status != V2OrdinaryReceiveStatus::Retained(ActionState::Valid) {
             return Ok(NativeTextFounderFrameOutcome::Unresolved);
         }
-        self.restore_first_add(&session.signal)?;
+        self.restore_first_add(&session.signal)
+            .map_err(after_proof)?;
         let ledger = self
             .received
             .as_ref()
             .filter(|ledger| Arc::ptr_eq(&ledger.session.identity, &session.identity))
-            .ok_or_else(refused)?;
-        let governed = self.governed.as_mut().ok_or_else(refused)?;
-        let archived = self
-            .work
-            .with_recovered_founder_store(&self.selection, &self.source, |store| {
-                governed.with_checked_member_parts(
-                    store,
-                    &self.source,
-                    |verifier, _, _, require| {
-                        archive_founder_member(
-                            (store, scope),
-                            &original,
-                            (&ledger.ledger, verifier),
-                            rng,
-                            |dependency, rng| {
-                                let context =
-                                    history::outbox_context(&self.selection, &self.source);
-                                history::saved_dependency(
-                                    store,
-                                    context,
-                                    &self.source,
-                                    scope,
-                                    dependency,
-                                    rng,
-                                )
-                            },
-                            || {
-                                require_response()?;
-                                require()?;
-                                require_response()
-                            },
-                        )
-                    },
-                )
-            })
-            .unwrap_or(Some(false));
-        self.restore_first_add(&session.signal)?;
+            .ok_or(Refusal::Stale)?;
+        let governed = self.governed.as_mut().ok_or(Refusal::Stale)?;
+        let archive =
+            self.work
+                .with_recovered_founder_store(&self.selection, &self.source, |store| {
+                    governed.with_checked_member_parts(
+                        store,
+                        &self.source,
+                        |verifier, _, _, require| {
+                            archive_founder_member(
+                                (store, scope),
+                                &original,
+                                (&ledger.ledger, verifier),
+                                rng,
+                                |dependency, rng| {
+                                    let context =
+                                        history::outbox_context(&self.selection, &self.source);
+                                    history::saved_dependency(
+                                        store,
+                                        context,
+                                        &self.source,
+                                        scope,
+                                        dependency,
+                                        rng,
+                                    )
+                                },
+                                || {
+                                    require_response().map_err(|_| refused())?;
+                                    require()?;
+                                    require_response().map_err(|_| refused())
+                                },
+                            )
+                        },
+                    )
+                });
+        self.restore_first_add(&session.signal)
+            .map_err(after_proof)?;
         require_response()?;
         Ok(NativeTextFounderFrameOutcome::Retained(
-            NativeTextFounderReceived::from_original(&original, archived),
+            NativeTextFounderReceived::from_original(&original, archive),
         ))
     }
 

@@ -93,13 +93,19 @@ fn shared_history_disk_selects_exact_originals_and_finishes_only_its_authenticat
     );
     let (retry, resealed) = encode(&scope, &first, admission, &mut rng);
     assert_ne!(retry, expected);
-    assert_eq!(
-        disk.prepare_save(&KEY, retry, &resealed, &mut rng, &session, pay())
-            .unwrap()
-            .commit(&disk, &KEY)
-            .unwrap(),
-        expected
-    );
+    let mut repeated = disk
+        .prepare_save(&KEY, retry, &resealed, &mut rng, &session, pay())
+        .unwrap();
+    // A reader that holds the gate for a moment must not look like a failed save.
+    let reader = disk.gate.try_lock().unwrap();
+    assert!(matches!(
+        repeated.commit(&disk, &KEY),
+        Err(AppError::ChatV2ArchiveBusy)
+    ));
+    assert!(!repeated.has_wal());
+    drop(reader);
+    assert_eq!(repeated.commit(&disk, &KEY).unwrap(), expected);
+    drop(repeated);
     let (conflict, altered) = encode(&scope, &first, OwnerFactId::from_bytes([19; 32]), &mut rng);
     assert!(disk
         .prepare_save(&KEY, conflict, &altered, &mut rng, &session, pay())

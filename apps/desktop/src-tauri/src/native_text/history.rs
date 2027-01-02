@@ -543,6 +543,43 @@ fn current(
                 && row.data().channel == call.read.channel
         })
 }
+/// Read a shared capture helper's answer. The chat repeats only this module's
+/// BUSY, so brief contention must not arrive under another command's text.
+fn capture_refusal(error: impl Into<String>) -> String {
+    let error = error.into();
+    if sending::is_capture_busy(&error) {
+        BUSY.into()
+    } else {
+        error
+    }
+}
+
+/// What the chat is told when the founder's captured command cannot start.
+/// Another job can hold its registry for a moment, which changes no session.
+fn start_refusal(refusal: V2MemberSaveRefusal) -> &'static str {
+    match refusal {
+        V2MemberSaveRefusal::Busy => BUSY,
+        _ => STALE,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_founder_read_that_only_met_contention_asks_for_another_try() {
+    for busy in [sending::BUSY, founding::BUSY, membership::BUSY] {
+        assert_eq!(capture_refusal(busy), BUSY);
+    }
+    assert_eq!(capture_refusal(STALE), STALE);
+    assert_eq!(start_refusal(V2MemberSaveRefusal::Busy), BUSY);
+    for lasting in [
+        V2MemberSaveRefusal::Unavailable,
+        V2MemberSaveRefusal::Stale,
+        V2MemberSaveRefusal::Failed,
+    ] {
+        assert_eq!(start_refusal(lasting), STALE);
+    }
+}
+
 async fn capture(state: &AppState, call: &Invocation) -> Result<Preparation, String> {
     let mut budget = if call.selection.founder().is_some() {
         Some(
@@ -559,13 +596,7 @@ async fn capture(state: &AppState, call: &Invocation) -> Result<Preparation, Str
     let mut ui = Some(
         founding::ui_capture(state, call.generation, &call.target)
             .await
-            .map_err(|error| {
-                if error == founding::BUSY {
-                    BUSY.to_owned()
-                } else {
-                    error
-                }
-            })?,
+            .map_err(capture_refusal)?,
     );
     let mut founder = None;
     let mut joined = None;
@@ -588,10 +619,7 @@ async fn capture(state: &AppState, call: &Invocation) -> Result<Preparation, Str
             }
         }
     };
-    result.map_err(|error| match error {
-        founding::BUSY | membership::BUSY => BUSY.to_owned(),
-        _ => error.to_owned(),
-    })?;
+    result.map_err(capture_refusal)?;
     match (&call.selection, founder, joined) {
         (server_table::NativeSelection::Founder(_), Some(original), _) => {
             Ok(Preparation::Founder(original))
@@ -906,10 +934,7 @@ fn read_archived_target(
     .map_err(|failure| {
         #[cfg(test)]
         eprintln!("native archive lookup refused (founder {founder}): {failure:?}");
-        match failure {
-            V2MemberSaveRefusal::Busy => BUSY.to_owned(),
-            _ => "Saved received messages could not be read. Try again.".to_owned(),
-        }
+        archive_refusal(failure)
     })?;
     // A selected change can retire its exact slot while other changes
     // still block this target. Never retire unresolved debt by association.
@@ -930,6 +955,31 @@ fn read_archived_target(
         return Err(INCOMPLETE.into());
     }
     Ok(projection)
+}
+
+/// What the chat is told when the saved received messages refuse a read.
+///
+/// The chat counts every answer but `BUSY` as a fault and gives a list up after
+/// six of them, which hides whatever is behind it. Short contention must
+/// therefore keep its own text, for the list as well as for each message.
+fn archive_refusal(refusal: V2MemberSaveRefusal) -> &'static str {
+    match refusal {
+        V2MemberSaveRefusal::Busy => BUSY,
+        _ => "Saved received messages could not be read. Try again.",
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_busy_archive_is_never_reported_as_a_fault() {
+    assert_eq!(archive_refusal(V2MemberSaveRefusal::Busy), BUSY);
+    for lasting in [
+        V2MemberSaveRefusal::Unavailable,
+        V2MemberSaveRefusal::Stale,
+        V2MemberSaveRefusal::Failed,
+    ] {
+        assert_ne!(archive_refusal(lasting), BUSY);
+    }
 }
 
 async fn execute_archive(
@@ -953,7 +1003,7 @@ async fn execute_archive(
                     original.archived_action_page(&row, channel, after, limit, &scope)
                 }
             }
-            .map_err(|_| "Saved received messages could not be read. Try again.")?;
+            .map_err(archive_refusal)?;
             let ids = page.as_ref().map_or_else(Vec::new, |page| {
                 page.actions()
                     .iter()
@@ -1048,7 +1098,7 @@ impl Work {
                 },
             ) => original
                 .finish()
-                .map_err(|_| STALE)?
+                .map_err(start_refusal)?
                 .prepare_member_history(start, end, maximum, &self.scope),
             (
                 Preparation::Joined(original, row),
@@ -1067,14 +1117,14 @@ impl Work {
             ),
             (Preparation::Founder(original), OwnRead::Latest { maximum }) => original
                 .finish()
-                .map_err(|_| STALE)?
+                .map_err(start_refusal)?
                 .prepare_member_history_tail(maximum, &self.scope),
             (Preparation::Joined(original, row), OwnRead::Latest { maximum }) => {
                 original.prepare_member_history_tail(&row, maximum, &self.scope, &mut OsCryptoRng)
             }
             (Preparation::Founder(original), OwnRead::Revision(target)) => original
                 .finish()
-                .map_err(|_| STALE)?
+                .map_err(start_refusal)?
                 .prepare_own_message_revision(self.channel, target, &self.scope),
             (Preparation::Joined(original, row), OwnRead::Revision(target)) => original
                 .prepare_own_message_revision(

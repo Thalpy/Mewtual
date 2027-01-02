@@ -204,6 +204,27 @@ impl From<&MemberOutboxError> for V2MemberSaveRefusal {
     }
 }
 
+impl V2MemberSaveRefusal {
+    /// Name a store error for a caller that may retry. Only errors that are typed as brief
+    /// where they arise become retryable. A generic refusal can also mean a bad signature or
+    /// lost membership, so the caller names what every other error means at its step.
+    pub(in crate::store) fn from_store(error: &AppError, otherwise: Self) -> Self {
+        match error {
+            AppError::ChatV2RegistryBusy | AppError::ChatV2ArchiveBusy => Self::Busy,
+            AppError::ChatV2ReceiveCapacity => Self::ReceiveCapacity,
+            _ => otherwise,
+        }
+    }
+
+    /// Keep a brief refusal and report every other one as `otherwise`.
+    pub(in crate::store) fn busy_or(self, otherwise: Self) -> Self {
+        match self {
+            Self::Busy => Self::Busy,
+            _ => otherwise,
+        }
+    }
+}
+
 /// The stable member-outbox context of this host's original owner, from historical DATA only:
 /// the mounted layout, the canonical identity of the EXACT authenticated original pin
 /// ciphertext, the Profile ID, its initial tenure, the Profile's creation nonce (never the local
@@ -495,9 +516,9 @@ impl<T: MeshTransport, R: CryptoRngCore> MemberSavePath<'_, T, R> {
         let store = layout
             .checked_store()
             .map_err(|_| V2MemberSaveRefusal::Unavailable)?;
-        let mount = store
-            .member_outbox_mount()
-            .map_err(|_| V2MemberSaveRefusal::Unavailable)?;
+        let mount = store.member_outbox_mount().map_err(|error| {
+            V2MemberSaveRefusal::from_store(&error, V2MemberSaveRefusal::Unavailable)
+        })?;
         let key = member_outbox_key(store).map_err(|_| V2MemberSaveRefusal::Failed)?;
         // Fund the lookup BEFORE deriving the context or copying canonical request DATA.
         let lookup_fee = mount
@@ -519,7 +540,10 @@ impl<T: MeshTransport, R: CryptoRngCore> MemberSavePath<'_, T, R> {
         }
         .digest(id)
         .map_err(|_| V2MemberSaveRefusal::Signing)?;
-        let cell = mount.cell(id).map_err(|_| V2MemberSaveRefusal::Busy)?;
+        // Only a short account passes. A full or damaged table stays that way for this mount.
+        let cell = mount.cell(id).map_err(|error| {
+            V2MemberSaveRefusal::from(&error).busy_or(V2MemberSaveRefusal::Unavailable)
+        })?;
         let mut guard = cell.lock_recovering();
         // Move the vector into a binding declared AFTER the lock: all of this call's
         // slot-funded scratch must drop before unlocking for the next phase-1 caller.
@@ -817,7 +841,9 @@ impl<T: MeshTransport, R: CryptoRngCore> MemberSavePath<'_, T, R> {
             None => SavedDependency::Received(
                 env.store
                     .read_selected_shared_history_ancestor(archive.ok_or(Refusal::Signing)?, id)
-                    .map_err(|_| Refusal::Failed)?
+                    // Another reader can hold the archive for a moment. A damaged
+                    // original stays Failed and a missing one stays Signing.
+                    .map_err(|error| Refusal::from_store(&error, Refusal::Failed))?
                     .ok_or(Refusal::Signing)?,
             ),
         };
@@ -1790,6 +1816,61 @@ impl<T, R> PreparedV2TextHost<T, R> {
         let state = cell.lock().ok()?;
         state.custody.as_ref().map(|custody| format!("{custody:?}"))
     }
+    /// Shrink the open owner's queue so that one unsent message fills it.
+    #[cfg(windows)]
+    pub(in crate::store) fn limit_member_outbox_for_test(
+        &self,
+        layout: &V2CurrentLayoutStore,
+        max_pending: u64,
+    ) {
+        let cell = self.member_cell_for_test(layout).unwrap();
+        let mut state = cell.lock().unwrap();
+        state
+            .owner
+            .as_mut()
+            .unwrap()
+            .set_max_pending_for_test(max_pending);
+    }
+    /// Publish the front message through the REAL mount calls the outbox worker makes, while
+    /// this context's next original is parked. Transport itself is replaced by the mark that
+    /// follows an accepted submission. Returns the checkpointed front.
+    #[cfg(windows)]
+    pub(in crate::store) fn checkpoint_front_beside_parked_original_for_test(
+        &self,
+        layout: &V2CurrentLayoutStore,
+        rng: &mut dyn CryptoRngCore,
+    ) -> Result<u64, MemberOutboxError> {
+        // This source signs everything under one Admission, so the parked original names the
+        // one the front must still match. The cell unlocks before the mount takes it.
+        let admission = {
+            let cell = self.member_cell_for_test(layout).unwrap();
+            let state = cell.lock().unwrap();
+            match state.custody.as_ref() {
+                Some(MemberOriginalCustody::Prepared(prepared)) => {
+                    prepared.signed_original().admission()
+                }
+                Some(MemberOriginalCustody::Unresolved { original, .. }) => original.admission(),
+                other => panic!("no original is parked beside this checkpoint: {other:?}"),
+            }
+        };
+        let store = layout.checked_store().unwrap();
+        let mount = store.member_outbox_mount().unwrap();
+        let key = member_outbox_key(store).unwrap();
+        let context = || {
+            member_outbox_context(
+                &self.owner.borrow_current().unwrap(),
+                mount.capability().current_layout_data(),
+            )
+            .unwrap()
+        };
+        let mut batch = mount
+            .read_publication_debt(store, context(), &key, admission, rng)?
+            .expect("the front message is still unsent");
+        batch.record_submitted(0)?;
+        mount
+            .checkpoint_publication_debt(store, context(), &key, &mut Some(batch), rng, || true)
+            .map(|saved| saved.front)
+    }
     /// Whether the Store cell holds an idle exclusive owner.
     pub(in crate::store) fn member_save_owner_idle_for_test(
         &self,
@@ -1829,5 +1910,52 @@ impl<T, R> PreparedV2TextHost<T, R> {
     #[cfg(windows)]
     pub(in crate::store) fn drop_member_lane_for_test(&mut self) {
         drop(self.member.take());
+    }
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+
+    #[test]
+    fn only_typed_brief_store_errors_ask_for_a_retry() {
+        use V2MemberSaveRefusal as Refusal;
+        for otherwise in [Refusal::Failed, Refusal::Unavailable, Refusal::Stale] {
+            for (error, expected) in [
+                (AppError::ChatV2RegistryBusy, Refusal::Busy),
+                (AppError::ChatV2ArchiveBusy, Refusal::Busy),
+                (AppError::ChatV2ReceiveCapacity, Refusal::ReceiveCapacity),
+                // A generic refusal can hide a bad signature or lost
+                // membership, so it must never look worth repeating.
+                (refused(), otherwise),
+                (AppError::ChatV2MemberRequestConflict, otherwise),
+                (AppError::ChatV2MembershipRemoved, otherwise),
+                (AppError::ChatV2LocalDeparture, otherwise),
+            ] {
+                assert_eq!(Refusal::from_store(&error, otherwise), expected, "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_short_outbox_payment_stays_busy_and_other_refusals_do_not() {
+        use V2MemberSaveRefusal as Refusal;
+        for brief in [MemberOutboxRefusal::Busy, MemberOutboxRefusal::Payment] {
+            let error = MemberOutboxError::from(brief);
+            assert_eq!(
+                Refusal::from(&error).busy_or(Refusal::Failed),
+                Refusal::Busy
+            );
+        }
+        for lasting in [
+            MemberOutboxRefusal::Incomplete,
+            MemberOutboxRefusal::Foreign,
+        ] {
+            let error = MemberOutboxError::from(lasting);
+            assert_eq!(
+                Refusal::from(&error).busy_or(Refusal::Failed),
+                Refusal::Failed
+            );
+        }
     }
 }

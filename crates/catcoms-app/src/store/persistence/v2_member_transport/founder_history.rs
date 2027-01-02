@@ -281,7 +281,7 @@ pub(in crate::store) fn selected_author_copy(
     workspace_files::reserve_author_copy(grant, SystemClock.monotonic_ms())?;
     let selected = if store
         .has_mounted_shared_history()
-        .map_err(|_| Refusal::Busy)?
+        .map_err(|error| Refusal::from_store(&error, Refusal::Unavailable))?
     {
         store
             .read_selected_shared_history_record(scope, query.action())

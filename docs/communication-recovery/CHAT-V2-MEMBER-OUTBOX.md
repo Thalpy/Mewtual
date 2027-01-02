@@ -355,6 +355,17 @@ submission, the debt stays pending and a fresh attempt can settle it. The
 durable writer checks cancellation again after preparing the checkpoint and
 before entering its first file effect.
 
+A checkpoint deliberately runs beside a `Prepared` or `Unresolved` original parked in the
+same cell. A full outbox signs and parks the message it must refuse with `Pressure`, and only
+a checkpoint can free that slot. Refusing the checkpoint once left each waiting on the other.
+A checkpoint changes neither custody, `next_ordinal`, tokens nor action rows. A moved head
+makes the old seal `Stale` before any write, and the same original is then sealed again.
+`Running` custody is still refused. Membership changes keep the stricter quiescence check, so
+a founder alone with a full outbox and a parked message still cannot admit its first member.
+
+A busy founder checkpoint leaves the receipt with its caller until the runtime is borrowed,
+so the retry settles the same submission.
+
 The mounted joined source reads at most one item per attempt without creating an absent
 namespace. The ordinary envelope uses a read-only MLS exporter. The original native
 scope, Core Admission and selected MLS fence are checked at the original driver's queue
@@ -449,8 +460,7 @@ gates remain incomplete. [Current evidence](../HANDOVER.md).
   only the namespace5 declaration and mount work there today.
 - Pool sizing and the independent pool credits; these invoices are not measured fits.
 - Transport: resealing under the current envelope, persisting sender state before export,
-  and calling `record_submitted` only after transport accepts an envelope. Checkpoints are
-  not yet routed through the cell (a checkpoint must take the idle owner the same way).
+  and calling `record_submitted` only after transport accepts an envelope.
 - Removing the module's dead-code allowance once transport consumes the publication half.
 - A durable per-attempt epoch record is not kept; add one only if diagnostics need it.
 - Two-device or native acceptance of the outbox is not covered by these storage tests.

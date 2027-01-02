@@ -265,7 +265,9 @@ It cannot measure public relay reachability.
   connection wake saved-route checks. Quiet timers still cover missed events.
 * **C04, C05** — Publication yields between durable checkpoints and pauses
   after four consecutive successes. The durable pending limit is 512 with
-  independent object, byte and checkpoint limits. The composer distinguishes
+  independent object, byte and checkpoint limits. Earlier builds stop at 256.
+  From reading the code, such a build still opens a longer queue and refuses
+  new saves until it drains. No test pins that downgrade. The composer distinguishes
   local contention, capacity and unavailable storage. The separate UI retry
   journal keeps its existing limits.
 * **C01, C08** — A checked archive page can report saturation. Both ordinary
@@ -288,6 +290,13 @@ direct connectivity restricted. Exercise full archives and cold recovery at
 10,000, 100,000 and one million operations as the successor becomes available.
 There is no always-online mailbox. Peers still need overlapping connectivity
 with an eligible holder.
+
+Two limits of the chat window are known and left for later:
+
+- The place on screen can move when only received history grows after "Earlier
+  messages".
+- The first opening of a long chat reads every archived message in the
+  background to learn its time.
 
 ## V2 server profiles
 
@@ -1363,7 +1372,8 @@ A joined worker tracks distinct authenticated gossip publishers from dropped
 frames in arrival order. It can move the oldest eligible publisher's
 own-outbox inventory turn forward. Repeat hints keep their original place.
 An aged hint is pruned after 30 seconds if its publisher is absent from the
-current contacts. The ordinary sweep handles work beyond the queue bound.
+current contacts. A full queue drops such publishers at once, and a loss that
+found no room brings the ordinary sweeps forward, at most every 30 seconds.
 The usual approval, backoff, paid-page and exact-replay rules apply.
 A normal discovery turn follows a nominated turn. The real TCP regression
 filled the native inbox, observed the publisher hint and then read the

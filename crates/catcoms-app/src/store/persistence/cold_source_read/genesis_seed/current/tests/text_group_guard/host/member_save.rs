@@ -839,6 +839,67 @@ fn a_same_token_retry_with_changed_data_is_a_conflict_in_every_custody_state() {
     ));
 }
 
+/// A short account passes, so the send may try again. A full context table never empties while
+/// its mount lives, so that send must be told the truth instead of waiting.
+#[test]
+fn a_full_context_table_is_unavailable_and_a_short_account_is_busy() {
+    use crate::store::critical_namespaces::archive_bootstrap::founder::FounderAccess;
+    use crate::store::persistence::v2_member_outbox::{
+        MemberHistoryRead, MemberOutboxContextId, MEMBER_OUTBOX_HISTORY_FEE,
+        MEMBER_OUTBOX_LOOKUP_FEE,
+    };
+    let mut f = saving(0x7fbc8);
+    let live = session();
+    let body = create("the first message of this context");
+    let mount = f
+        .layout
+        .checked_store()
+        .unwrap()
+        .member_outbox_mount()
+        .unwrap();
+    let dispatches = member_sign_dispatches_for_test();
+    // Reading this member's own messages needs the same table entry.
+    let read = |f: &mut SaveFixture, read| {
+        f.host
+            .prepare_member_history_with_access(
+                &f.layout,
+                read,
+                &live.cancellation,
+                &mut f.rng,
+                FounderAccess::Library,
+            )
+            .map(|_| ())
+    };
+    let latest = || MemberHistoryRead::Latest { maximum: 1 };
+
+    // Leave exactly enough for the lookup, so that only the table entry is unpaid.
+    let pool = mount.pool_for_test();
+    let free = pool.capacity() - pool.charged_for_test();
+    let held = pool.try_reserve(free - MEMBER_OUTBOX_LOOKUP_FEE).unwrap();
+    assert_eq!(
+        f.prepare([0xf3; 32], &body, &live),
+        Err(V2MemberSaveRefusal::Busy)
+    );
+    drop(held);
+    let held = pool.try_reserve(free - MEMBER_OUTBOX_HISTORY_FEE).unwrap();
+    assert_eq!(read(&mut f, latest()), Err(V2MemberSaveRefusal::Busy));
+    drop(held);
+
+    let full = (1..=u8::MAX)
+        .find_map(|n| mount.cell(MemberOutboxContextId::from_bytes([n; 32])).err())
+        .expect("the table has a fixed size");
+    assert!(full.refusal().is_none(), "the table is full, not unpaid");
+    assert_eq!(
+        f.prepare([0xf3; 32], &body, &live),
+        Err(V2MemberSaveRefusal::Unavailable)
+    );
+    assert_eq!(
+        read(&mut f, latest()),
+        Err(V2MemberSaveRefusal::Unavailable)
+    );
+    assert_eq!(member_sign_dispatches_for_test(), dispatches);
+}
+
 #[test]
 fn another_tokens_retained_original_is_named_rather_than_reported_busy() {
     let mut f = saving(0x7fbb0);
@@ -872,6 +933,151 @@ fn another_tokens_retained_original_is_named_rather_than_reported_busy() {
         f.prepare([0xd1; 32], &first, &live),
         Err(V2MemberSaveRefusal::Retained { token: [0xd2; 32] })
     );
+}
+
+/// A full outbox signs and parks the message it has to refuse. Only a checkpoint can free the
+/// slot that message waits for, so the parked original must never block one. When it did, the
+/// front message was sent again and again and nothing behind it ever left the device.
+#[test]
+fn a_full_outbox_drains_past_the_message_it_refused_and_then_saves_it_once() {
+    let mut f = saving(0x7fbc1);
+    let live = session();
+    f.save([0xa1; 32], &create("fills the outbox"));
+    f.host.limit_member_outbox_for_test(&f.layout, 1);
+
+    let refused = create("refused while the outbox is full");
+    assert_eq!(
+        f.prepare([0xa2; 32], &refused, &live),
+        Err(V2MemberSaveRefusal::Pressure)
+    );
+    assert_eq!(f.custody().as_deref(), Some("Unresolved { lost: false }"));
+    let original = f.host.member_save_original_for_test(&f.layout).unwrap();
+    let dispatches = member_sign_dispatches_for_test();
+    // Retrying cannot help while the outbox is full, and still never signs again.
+    assert_eq!(
+        f.prepare([0xa2; 32], &refused, &live),
+        Err(V2MemberSaveRefusal::Pressure)
+    );
+
+    assert_eq!(
+        f.host
+            .checkpoint_front_beside_parked_original_for_test(&f.layout, &mut f.rng)
+            .unwrap(),
+        1
+    );
+    // The checkpoint left the parked original exactly as it was.
+    assert_eq!(f.custody().as_deref(), Some("Unresolved { lost: false }"));
+    assert_eq!(
+        f.host.member_save_original_for_test(&f.layout).unwrap(),
+        original
+    );
+    let V2MemberSaveOutcome::Saved { action, ordinal } = f.save([0xa2; 32], &refused) else {
+        panic!("the retried message is saved");
+    };
+    assert_eq!(ordinal, 1);
+    assert_eq!(
+        action,
+        catcoms_replication::chat::SignedAction::decode(&original)
+            .unwrap()
+            .id()
+    );
+    assert_eq!(member_sign_dispatches_for_test(), dispatches);
+
+    // The same cycle repeats for the next message, so the queue drains one by one. Its
+    // ordinal shows that the refused message was stored once.
+    let next = create("the message after it");
+    assert_eq!(
+        f.prepare([0xa3; 32], &next, &live),
+        Err(V2MemberSaveRefusal::Pressure)
+    );
+    assert_eq!(
+        f.host
+            .checkpoint_front_beside_parked_original_for_test(&f.layout, &mut f.rng)
+            .unwrap(),
+        2
+    );
+    assert!(matches!(
+        f.save([0xa3; 32], &next),
+        V2MemberSaveOutcome::Saved { ordinal: 2, .. }
+    ));
+}
+
+/// A checkpoint can land between a send's seal and its final admission. The old seal must then
+/// be refused rather than committed over the newer head, and the same original sealed again.
+/// The second pass interrupts the checkpoint itself after its commit point.
+#[test]
+fn a_checkpoint_beside_a_presealed_message_makes_it_seal_the_same_original_again() {
+    for interrupted in [false, true] {
+        let mut f = saving(0x7fbc2 + u64::from(interrupted));
+        let live = session();
+        f.save([0xb1; 32], &create("waiting to be published"));
+        let body = create("presealed before the checkpoint");
+        assert_eq!(
+            f.prepare([0xb2; 32], &body, &live),
+            Ok(V2MemberSaveOutcome::Ready)
+        );
+        let original = f.host.member_save_original_for_test(&f.layout).unwrap();
+        let dispatches = member_sign_dispatches_for_test();
+
+        if interrupted {
+            member_outbox_crash_at_for_test(MemberOutboxTestCut::FirstOutput);
+        }
+        let checkpoint = f
+            .host
+            .checkpoint_front_beside_parked_original_for_test(&f.layout, &mut f.rng);
+        member_outbox_disarm_for_test();
+        if interrupted {
+            assert!(checkpoint.is_err());
+        } else {
+            assert_eq!(checkpoint.unwrap(), 1);
+        }
+
+        // The stale seal writes nothing, and hands the native custody back unreleased.
+        let files = f.outbox_files();
+        let (admission, released) = native(&live);
+        let (returned, refusal) = f
+            .host
+            .admit_member_save(&f.layout, [0xb2; 32], admission)
+            .unwrap_err();
+        assert_eq!(refusal, V2MemberSaveRefusal::Stale);
+        assert!(!released.load(Ordering::SeqCst));
+        drop(returned);
+        assert_eq!(f.custody().as_deref(), Some("Prepared"));
+        assert_eq!(f.outbox_files(), files);
+
+        assert_eq!(
+            f.prepare([0xb2; 32], &body, &live),
+            Ok(V2MemberSaveOutcome::Ready)
+        );
+        assert_eq!(
+            f.host.member_save_original_for_test(&f.layout).unwrap(),
+            original
+        );
+        let V2MemberSaveOutcome::Saved { action, ordinal } = f.save([0xb2; 32], &body) else {
+            panic!("the presealed message is saved");
+        };
+        assert_eq!(ordinal, 1);
+        assert_eq!(
+            action,
+            catcoms_replication::chat::SignedAction::decode(&original)
+                .unwrap()
+                .id()
+        );
+        assert_eq!(member_sign_dispatches_for_test(), dispatches);
+
+        // The front has passed only the first message, in the interrupted case through
+        // recovery. One more checkpoint therefore settles exactly the second.
+        assert_eq!(
+            f.prepare([0xb3; 32], &create("parked after both"), &live),
+            Ok(V2MemberSaveOutcome::Ready)
+        );
+        assert_eq!(
+            f.host
+                .checkpoint_front_beside_parked_original_for_test(&f.layout, &mut f.rng)
+                .unwrap(),
+            2
+        );
+    }
 }
 
 #[test]

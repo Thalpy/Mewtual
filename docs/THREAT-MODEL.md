@@ -62,7 +62,11 @@ names to this dialer. Resolver cleanup is outside the key-task drain guarantee.
 Network changes and verified Discovery can bring forward a saved-route
 check. Each loop coalesces notifications behind a three-second floor after
 its initial pass. Dial and consent checks remain in force. Gossip loss hints
-only reorder checks for independently eligible history peers. A stalled
+only reorder checks for independently eligible history peers. Their publisher
+is a gossip signing key, which anyone able to publish on the topic can invent.
+Filling the hint queues with such keys cannot hide a member's loss: it only
+brings the ordinary sweeps of current contacts forward, at most once every 30
+seconds. A stalled
 dependency can occupy one exchange and two queued paid originals per joined
 receiver. Overflow can delay display until an authorized holder is reachable.
 At the received archive limit, unconfirmed changes can still prevent
@@ -294,6 +298,31 @@ Received archive results pass their existing per-body publication checks before
 display. A matching invalidation retires an already displayed body and prevents
 an in-flight page from restoring it. A queued Create reuses its continuity
 seal only on first dispatch in the same mounted UI session.
+
+A Chat V2 message carries the time that its author signed. The signature proves
+who wrote that time, and nothing checks that the time is true. A member with a
+wrong or dishonest clock can:
+
+- place a message anywhere among the older ones, or up to five minutes ahead;
+- have messages dated further ahead alternate with the newest messages of
+  others when a conversation is opened, one above each;
+- sort its own replies and mentions first in the reader's Inbox, which goes by
+  signed time.
+
+Such a member cannot keep a message at the end of an open conversation: a row
+dated more than five minutes ahead keeps a fixed place, and newer messages go
+below it. Visits to the Inbox, files or wiki do not change that place. Choosing
+a group in the server list and a lock do forget it. Nor can such a member take
+the share of the 64 row window that is kept for the other authors, or change
+what is verified, delivered or allowed. In a chat with more authors than places
+in the shared half, not every author has a share. The reader sees
+the signed time of day, the signed date when a calendar can show it, and a mark
+that the sender's clock looks wrong. The mark compares that time with the
+reader's own clock, so a reader whose clock is slow can see it on honest
+messages. It is no evidence of bad intent. For a reader whose clock is fast, the
+fixed place is ahead of the true time, so such a row can stay below newer
+messages until the real time reaches it.
+
 Staging a paid own-outbox reply can also read one bounded slice of the
 selected local ancestry. The first-admission path holds and rechecks its
 original registry files before releasing the private result. Rejoined rows

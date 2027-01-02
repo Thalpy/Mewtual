@@ -145,7 +145,8 @@ impl NativeChatMemberIngress {
             _ => INBOX_SLOTS,
         };
         let (sender, receiver) = mpsc::channel(slots);
-        let (loss, loss_receiver) = watch::channel(None);
+        let (loss, loss_receiver) = watch::channel(());
+        let losses = Arc::new(PendingLosses::default());
         let (reply, opened) = oneshot::channel();
         let (interested, subscribers) = watch::channel(false);
         let registration = Registration {
@@ -159,6 +160,7 @@ impl NativeChatMemberIngress {
             original: original.clone(),
             sender,
             loss,
+            losses: losses.clone(),
             _permit: permit,
         };
         commands
@@ -179,6 +181,7 @@ impl NativeChatMemberIngress {
             _owner: owner,
             receiver,
             loss: loss_receiver,
+            losses,
             subscribers,
             original,
         })
@@ -213,13 +216,68 @@ impl Original {
     }
 }
 
+/// Publishers whose dropped frames the receiver has not been told about yet.
+///
+/// A receiver saving one frame can miss losses from several publishers. Each
+/// one needs its own recovery turn, so a later loss must not overwrite an
+/// earlier one. Every entry is a scheduling hint that grants nothing.
+#[derive(Default)]
+struct PendingLosses(std::sync::Mutex<PendingLossSet>);
+
+#[derive(Default)]
+struct PendingLossSet {
+    // Oldest first, without repeats, so a noisy publisher holds one place.
+    publishers: std::collections::VecDeque<PeerId>,
+    // A loss with no usable publisher, or one that arrived at capacity. The
+    // receiver answers it with an ordinary sweep.
+    unattributed: bool,
+}
+
+impl PendingLosses {
+    // Enough for every member of a large group to lose a frame during one
+    // slow save. Publishers are remote input, so the queue needs a limit.
+    const MAX_PUBLISHERS: usize = 64;
+
+    // No critical section can panic part way through an update, so a poisoned
+    // lock still holds usable hints.
+    fn lock(&self) -> std::sync::MutexGuard<'_, PendingLossSet> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn note(&self, publisher: Option<PeerId>) {
+        let mut pending = self.lock();
+        match publisher {
+            Some(peer) if pending.publishers.contains(&peer) => {}
+            Some(peer) if pending.publishers.len() < Self::MAX_PUBLISHERS => {
+                pending.publishers.push_back(peer);
+            }
+            _ => pending.unattributed = true,
+        }
+    }
+
+    /// The outer option says whether a hint was waiting. The inner one is its
+    /// publisher, when that is known.
+    fn take(&self) -> Option<Option<PeerId>> {
+        let mut pending = self.lock();
+        if let Some(peer) = pending.publishers.pop_front() {
+            return Some(Some(peer));
+        }
+        std::mem::take(&mut pending.unattributed).then_some(None)
+    }
+}
+
 /// Original subscribed inbox. Dropping it revokes already handed-off packets
 /// before dropping queued data. The actor removes this subscription on wake.
 pub struct NativeChatMemberGossip {
     _owner: watch::Sender<()>,
     subscribers: watch::Receiver<bool>,
     receiver: mpsc::Receiver<NativeChatMemberFrame>,
-    loss: watch::Receiver<Option<PeerId>>,
+    // Wakes `next`. The hints themselves are in `losses`, which is always
+    // updated before this signal.
+    loss: watch::Receiver<()>,
+    losses: Arc<PendingLosses>,
     original: Arc<Original>,
 }
 
@@ -231,17 +289,29 @@ pub enum NativeChatMemberGossipEvent {
 }
 
 impl NativeChatMemberGossip {
+    /// Waits for the next frame or recovery hint. Hints come first, one per
+    /// call. Dropping the future loses neither, because a hint is only taken
+    /// when it is returned.
     pub async fn next(&mut self) -> Option<NativeChatMemberGossipEvent> {
-        tokio::select! {
-            biased;
-            _ = self.original.retired() => None,
-            result = self.loss.changed() => result.ok().map(|()| {
-                NativeChatMemberGossipEvent::RecoveryNeeded(*self.loss.borrow_and_update())
-            }),
-            frame = self.receiver.recv() => frame.map(|mut frame|{
-                frame._publisher_slot.take();
-                NativeChatMemberGossipEvent::Frame(frame)
-            }),
+        loop {
+            // Retirement outranks hints that were already waiting.
+            if !self.original.is_current_cached() {
+                return None;
+            }
+            // Several losses can share one wake, so drain them before waiting.
+            if let Some(publisher) = self.losses.take() {
+                return Some(NativeChatMemberGossipEvent::RecoveryNeeded(publisher));
+            }
+            tokio::select! {
+                biased;
+                _ = self.original.retired() => return None,
+                // This wake can belong to a hint taken above, so check again.
+                result = self.loss.changed() => result.ok()?,
+                frame = self.receiver.recv() => return frame.map(|mut frame| {
+                    frame._publisher_slot.take();
+                    NativeChatMemberGossipEvent::Frame(frame)
+                }),
+            }
         }
     }
 }
@@ -631,7 +701,8 @@ pub(super) struct Registration {
     maximum: usize,
     pub(super) original: Arc<Original>,
     sender: mpsc::Sender<NativeChatMemberFrame>,
-    loss: watch::Sender<Option<PeerId>>,
+    loss: watch::Sender<()>,
+    losses: Arc<PendingLosses>,
     _permit: OwnedSemaphorePermit,
 }
 
@@ -762,7 +833,9 @@ impl Registration {
             Some(())
         })();
         if delivered.is_none() {
-            self.loss.send_replace(carrier.and(publisher));
+            // Record before waking, so the receiver always finds the hint.
+            self.losses.note(carrier.and(publisher));
+            self.loss.send_replace(());
         }
     }
 }
@@ -852,6 +925,110 @@ mod tests {
             };
             assert_eq!(frame.current_data(), Some((&topic, elected, expected)));
         }
+    }
+
+    /// Publishers come from remote input. A flood must neither grow the queue
+    /// nor push out hints that are already waiting.
+    #[test]
+    fn pending_losses_stay_bounded_and_fall_back_to_one_ordinary_sweep() {
+        let losses = PendingLosses::default();
+        assert_eq!(losses.take(), None);
+        let maximum = u64::try_from(PendingLosses::MAX_PUBLISHERS).unwrap();
+        for peer in 0..maximum + 10 {
+            losses.note(Some(PeerId::from_u64(peer)));
+        }
+        // A publisher that already holds a place needs no fallback sweep.
+        losses.note(Some(PeerId::from_u64(0)));
+        for peer in 0..maximum {
+            assert_eq!(losses.take(), Some(Some(PeerId::from_u64(peer))));
+        }
+        assert_eq!(losses.take(), Some(None));
+        assert_eq!(losses.take(), None);
+        // An unattributed loss does not hide one with a known publisher.
+        losses.note(Some(PeerId::from_u64(1)));
+        losses.note(None);
+        assert_eq!(losses.take(), Some(Some(PeerId::from_u64(1))));
+        assert_eq!(losses.take(), Some(None));
+        assert_eq!(losses.take(), None);
+    }
+
+    /// A receiver saving one frame can miss losses from several publishers.
+    /// Each needs its own recovery turn, so the latest cannot stand in for
+    /// the rest. Repeats from one noisy publisher still coalesce.
+    #[tokio::test]
+    async fn every_publisher_that_loses_a_frame_leaves_its_own_recovery_hint() {
+        let (commands, mut driver) = mpsc::channel(1);
+        let slot = Arc::new(Semaphore::new(1));
+        let ingress = NativeChatMemberIngress {
+            lane: GossipLane::Chat,
+            commands: commands.downgrade(),
+            slot: Arc::downgrade(&slot),
+        };
+        let topic = Topic::new(vec![82; 32]);
+        let (_owner, life) = watch::channel(false);
+        let opening = ingress.open(topic, 64, RequestCancellation::new(life, None));
+        let driver_open = async {
+            let Some(Command::OpenNativeChatMemberGossip {
+                registration,
+                reply,
+            }) = driver.recv().await
+            else {
+                panic!("missing chat registration")
+            };
+            reply.send(Ok(())).unwrap();
+            registration
+        };
+        let (receiver, registration) = tokio::join!(opening, driver_open);
+        let mut receiver = receiver.unwrap();
+        let carrier = ConnectionLease::default();
+        let budget = event_dispatch::Budget::shared();
+        let relay = PeerId::from_u64(1);
+        let deliver = |publisher| {
+            registration.deliver(
+                Some(publisher),
+                vec![7],
+                Some((relay, carrier.clone())),
+                &budget,
+            )
+        };
+        for _ in 0..INBOX_SLOTS {
+            deliver(relay);
+        }
+        let lost = [
+            PeerId::from_u64(2),
+            PeerId::from_u64(3),
+            PeerId::from_u64(4),
+        ];
+        for publisher in lost {
+            deliver(publisher);
+            deliver(publisher);
+        }
+        // Keep arrival order, since the oldest loss has waited longest.
+        for expected in lost {
+            assert!(matches!(
+                receiver.next().await,
+                Some(NativeChatMemberGossipEvent::RecoveryNeeded(Some(peer))) if peer == expected
+            ));
+        }
+        // The hints neither replaced a queued original nor repeat afterwards.
+        for _ in 0..INBOX_SLOTS {
+            assert!(matches!(
+                receiver.next().await,
+                Some(NativeChatMemberGossipEvent::Frame(_))
+            ));
+        }
+        // A publisher whose hint was already taken can report a later loss.
+        for _ in 0..=INBOX_SLOTS {
+            deliver(lost[0]);
+        }
+        assert!(matches!(
+            receiver.next().await,
+            Some(NativeChatMemberGossipEvent::RecoveryNeeded(Some(peer))) if peer == lost[0]
+        ));
+        assert!(matches!(
+            receiver.next().await,
+            Some(NativeChatMemberGossipEvent::Frame(_))
+        ));
     }
 
     #[tokio::test]

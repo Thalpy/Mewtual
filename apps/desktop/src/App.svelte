@@ -2,7 +2,6 @@
   import ChatAdminLedger from "./ChatAdminLedger.svelte";
   import NativeTextAudit from "./NativeTextAudit.svelte";
   import NativeDepartedHistory from "./NativeDepartedHistory.svelte";
-  import { decodeNativeReviewRemovals, nativeLeaveHistoryDisclosure, openNativeDepartedArchive, type NativeDepartedArchive, type NativeReviewRemoval } from "./native-text-history.ts";
   import NativeTextFounderRoute from "./NativeTextFounderRoute.svelte";
   import type { LedgerReads } from "./chat-admin-ledger.ts";
   import { memberRole, identityForRoleLabel } from "./member-role.ts";
@@ -222,15 +221,23 @@
   import NativeLabelSetting from "./NativeLabelSetting.svelte";
   import { changeNativeLabel, type NativeLocalLabels, type NativeLabelField } from "./native-local-labels";
   import { MAX_DRAFT_CHARS, planLegacyReadMarkMigration, sanitizeUiContinuity } from "./ui-continuity";
-  import { nativeTextJournalFull, type NativeReviewChoice, type NativeTextIntent, type NativeTextIntents, type NativeTextReviewIntent } from "./native-text-intents";
+  import { nativeTextJournalFull, nativeTextTooLong, type NativeReviewChoice, type NativeTextIntent, type NativeTextIntents, type NativeTextReviewIntent } from "./native-text-intents";
   import { createNativeTextDriver, type NativeReviewDisposition, type NativeSaveIssue } from "./native-text-driver";
   import { decodeNativeMembershipNotice, decodeRestoredChatSession, type NativeTextServer } from "./native-text-session";
-  import { decodeNativeReceived, decodeNativeReceivedNotice, isNativeHistoryBusy, readNativeOriginals, readNativeOwnMessage, readNativeReceivedArchive, readNativeReceivedIndex, readNativeReviewedArchive, updateNativeReceived, type NativeHeldPost, type NativeHistoryTarget, type NativeOriginal, type NativeOwnMessage, type NativeReceived } from "./native-text-history";
+  import {
+    decodeNativeReceived, decodeNativeReceivedNotice, decodeNativeReviewRemovals, foundNativeReceived, isNativeHistoryBusy,
+    isNativeSaveWaiting, keepNewestReceived, mergeNativeArchive, mergeNativeOriginalWindow, missNativeReceived, NATIVE_RECEIVED_BUSY_MS, retryNativeArchiveGaps,
+    NATIVE_ARCHIVE_REREADS, NATIVE_ORIGINAL_PAGE_SIZE, NATIVE_RECEIVED_LIMIT,
+    NATIVE_RECEIVED_WINDOW, nativeArchiveGaps, nativeInboxEntries, nativeLeaveHistoryDisclosure, openNativeDepartedArchive,
+    readNativeArchivedActions, readNativeCreateExtension, readNativeOriginals, readNativeOwnMessage, readNativeReceivedArchive,
+    readNativeReceivedIndex, readNativeReviewedArchive, NativeTimelineOrder, removeNativeReceived,
+    type NativeArchiveGaps, type NativeDepartedArchive, type NativeHeldPost, type NativeHistoryTarget, type NativeOriginal,
+    type NativeOwnMessage, type NativeReceived, type NativeReceivedClaims, type NativeReviewRemoval,
+  } from "./native-text-history.ts";
   import { memberProfile, initialServerProfile, type MemberProfile, type ServerProfile } from "./native-server-profile.ts";
   import NativeSavedChat from "./NativeSavedChat.svelte";
   import { NativeComposer, earlierCreatePending, type ComposerPress } from "./native-composer";
   import { NativeRemovalRecovery } from "./native-removal-recovery";
-  import { mergeNativeOriginalWindow, NATIVE_ORIGINAL_PAGE_SIZE, nativeInboxEntries, readNativeCreateExtension } from "./native-text-history";
   import {
     captureLockContinuity, closeContinuityAcknowledgement, NativeVaultLockCoordinator, type NativeVaultCloseOutcome, type NativeVaultLockOutcome,
   } from "./window-close";
@@ -443,13 +450,28 @@
   let nativeReceived = $state.raw<NativeReceived[]>([]);
   let nativeReceivedScope = $state.raw<{ server: number; channel: string; context: string } | null>(null);
   let nativeReceivedRevision = 0;
-  const nativeReceivedReads = new Map<string, { dirty: boolean; current: () => boolean; read: () => Promise<void> }>();
+  const nativeReceivedReads = new Map<string, { dirty: boolean; current: () => boolean; read: () => Promise<void>;
+    /** When the quick repeats of a busy read end. Set by its first busy answer. */
+    busyUntil: number | null }>();
   let nativeReceivedPump: Promise<void> | null = null;
   let nativeArchive = $state.raw<{
     server: number; channel: string; context: string; items: NativeReceived[]; reviewed: NativeReceived[];
     after: string | null; more: boolean; reviewedAfter: string | null | undefined;
     loading: boolean; note: string | null; retry?: boolean; truncated?: boolean; atCapacity?: boolean; capacityRetryAt?: number; unsettled?: boolean;
+    limit?: number; gaps?: NativeArchiveGaps;
+    /** False for a group whose received messages are held in memory only. */
+    available?: boolean;
+    /** The window had no room for at least one approved post that was read. */
+    reviewedCut?: boolean;
+    // Signed times by action, so that a rescan need not reread rows outside the
+    // window. They live and die with this object: a switch, lock or removal
+    // drops them. `wanted` rows belong in the window but still need a body from
+    // native, and `fill` keeps the scan going until they have one.
+    known: NativeReceivedClaims; wanted: string[]; fill: boolean;
   } | null>(null);
+  // The fixed places of rows dated ahead, for the one conversation that is open.
+  // The Inbox, files and wiki unmount the chat pane, so they are kept here.
+  let nativeOrder: { scope: string; order: NativeTimelineOrder } | null = null;
   let nativeArchiveRevision = 0;
   let nativeArchiveFirstPage = $state(false);
   let nativeArchiveReading = $state(false);
@@ -7794,6 +7816,14 @@
       createSaved: (intent, action) => {
         if (current()) nativeChatPane?.finishEcho(intent.token, action);
       },
+      // The text on screen is out of date from here on. It goes before the journal
+      // cleanup and before the next queued change, which can each take seconds.
+      // Without a selection left, a notice has nothing to put back. A row that is
+      // already known to be deleted has no text and stays hidden.
+      mutationSaved: intent => {
+        if (current() && nativeOwnMessages[intent.messageId]?.item)
+          invalidateNativeOwnMessages({ server: intent.server, channel: intent.channel, context: intent.expectedContext }, [intent.messageId]);
+      },
       createSealFailed: intent => { nativeUnsealedCreates[intent.token] = true; },
       saveIssue: (token, issue) => {
         if (!current()) return;
@@ -7870,10 +7900,16 @@
   function nativeDraftRetirement(server:number,channel:string,context:string,text:string,replyTo:string|null=null) {
     const key=chatScopeKey(server,channel),revision=draftRevisions[key]??0;
     const original=activeServerId===server && cur?.active===channel ? draft : drafts[key]??"";
+    const view=viewGeneration;
     const current=()=>{
       if(original.trim()!==text || (draftRevisions[key]??0)!==revision || servers.find(row=>row.id===server)?.context!==context)return false;
       const active=activeServerId===server && cur?.active===channel && cur?.context===context;
-      return active ? draft===original && (replyingTo || null)===replyTo : replyTo===null && drafts[key]===original;
+      if(!active)return drafts[key]===original;
+      // Navigation always drops the reply target and only stashes the text. An
+      // unedited draft is still this press's draft, also after coming back with
+      // no target. A target chosen since then belongs to a new message.
+      const target=replyingTo || null;
+      return draft===original && (target===replyTo || (target===null && view!==viewGeneration));
     };
     return { key, current, retire:()=>{
       drafts={...drafts,[key]:""};draftRevisions[key]=revision+1;
@@ -8084,13 +8120,27 @@
         // for the rest of a 16-request scan. Yield only after a partial reply;
         // the normal session-scoped writer effect owns dispatch and backoff.
         nativeWriterWaiting);
-      if (result && latest()) nativeOwnMessages = { ...nativeOwnMessages, [action]: result };
+      if (result && latest()) {
+        // An unfinished viewport poll has selected nothing. Keep the readable
+        // row and let the pane continue the scan instead of blanking it. A row
+        // hidden by a deletion stays hidden in the same way.
+        const shown = refreshTick && result.scanning ? nativeOwnMessages[action] : null;
+        const kept: NativeOwnMessage | null = shown && !shown.scanning ? { ...shown, refreshPending: true } : null;
+        // Tell the pane to finish this scan first. Nothing continues a hidden row.
+        if (kept?.item) kept.partial = true;
+        nativeOwnMessages = { ...nativeOwnMessages, [action]: kept ?? result };
+      }
     } catch (failure) {
       if (latest()) {
         // This viewport-only poll has no evidence the displayed revision changed.
-        // Keep it readable through contention; a receipt invalidation still clears it.
-        const busy = isNativeHistoryBusy(failure);
-        if (refreshTick && nativeOwnMessages[action]?.refreshPending && busy) return;
+        // Keep it readable through contention. A change made here still clears it.
+        // A checked deletion is final, so no failed reread may bring its row back.
+        const busy = isNativeHistoryBusy(failure), shown = nativeOwnMessages[action];
+        if (refreshTick && shown && !shown.scanning && (busy || !shown.item)) {
+          // A failed scan no longer goes first, so that other rows get a turn.
+          if (shown.partial) nativeOwnMessages = { ...nativeOwnMessages, [action]: { scanning: false, item: shown.item, refreshPending: true } };
+          return;
+        }
         if (!busy) nativeChatPane?.dismissEchoAction(action);
         const next = { ...nativeOwnMessages };
         delete next[action];
@@ -8142,22 +8192,51 @@
     }
   }
 
+  /** The revisions that an edit or deletion queued on this device will replace.
+   * Native refuses a change for good once its message has moved on to another
+   * revision. Naming revisions, not messages, keeps such a leftover request from
+   * blocking every later edit or deletion of its message. */
+  function nativeChangingRevisions(context: string | undefined): string[] {
+    return Object.values(nativeTextIntents).flatMap(intent =>
+      (intent.kind === "edit" || intent.kind === "delete") && intent.expectedContext === context ? [intent.expectedRevision] : []);
+  }
+
+  function nativeChangeRetained(context: string, action: string, revision: string, text: string | null) {
+    return Object.values(nativeTextIntents).some(intent => (intent.kind === "edit" || intent.kind === "delete")
+      && (intent.kind === "edit" ? intent.text : null) === text
+      && intent.expectedContext === context && intent.messageId === action && intent.expectedRevision === revision);
+  }
+
+  // The driver journals a change before its first await, so the caller learns
+  // in the same turn whether its form may let go of the typed text.
+  function submitNativeOwnChange(action: string, revision: string, text: string | null): boolean {
+    void changeNativeOwnMessage(action, revision, text);
+    return !!cur?.context && nativeChangeRetained(cur.context, action, revision, text);
+  }
+
   async function changeNativeOwnMessage(action: string, revision: string, text: string | null) {
     const selected = cur, server = activeServerId;
     if (server === null || selected?.backend !== "text-v2" || !selected.context || locked || !uiStateReady
       || uiSessionRetired || windowCloseInFlight || busy || sending || nativeHistoryLoading || nativeOwnLoading
       || nativeConversationRemoved(server, selected.context) || nativeRetryGeneration !== null || nativeOwnMessages[action]?.item?.revision !== revision) return;
+    if (text !== null && nativeTextTooLong(text)) {
+      error = "Shorten the edit to 8,192 UTF-8 bytes or fewer.";
+      return;
+    }
+    let retained = false;
     const session = uiStateLoadGeneration, view = viewGeneration, history = nativeHistoryRevision, operation = ++pendingSendNonce;
     const target = { server, channel: selected.active, expectedContext: selected.context, messageId: action, expectedRevision: revision };
     const data = text === null ? { ...target, kind: "delete" as const } : { ...target, kind: "edit" as const, text };
     sending = true;
     error = "";
     try {
-      await nativeTextDriver(session).change(data);
+      const change = nativeTextDriver(session).change(data);
+      retained = nativeChangeRetained(target.expectedContext, action, revision, text);
+      await change;
     } catch (failure) {
       if (!locked && session === uiStateLoadGeneration && view === viewGeneration) {
         // Only a retained, exact operation has an automatic retry owner.
-        if (Object.values(nativeTextIntents).some(intent => intent.kind === data.kind && intent.expectedContext === target.expectedContext && intent.messageId === action && intent.expectedRevision === revision))
+        if (nativeChangeRetained(target.expectedContext, action, revision, text))
           nativeChatDiagnostic = errorText(failure).slice(0,512);
         else error = errorText(failure);
       }
@@ -8167,7 +8246,8 @@
         if (!locked && session === uiStateLoadGeneration) {
           if (view !== viewGeneration || activeServerId !== server || cur?.active !== target.channel || cur.context !== target.expectedContext) {
             await refreshNativeHistory();
-          } else if (history === nativeHistoryRevision) {
+          } else if (retained && history === nativeHistoryRevision) {
+            // A refused change altered nothing, so its row and form stay put.
             await refreshNativeOwnMessages(new Set([action]), true);
           }
         }
@@ -8176,16 +8256,23 @@
   }
 
   function resumeNativeOwnReceipt() {
-    const [action, current] = nativeOwnReceiptReads.entries().next().value!;
-    nativeOwnReceiptReads.delete(action);
-    if (current()) void refreshNativeOwnMessages(new Set([action]), false, current);
+    const unfinished = Object.values(nativeOwnMessages).some(message => message.partial);
+    for (const [action, current] of nativeOwnReceiptReads) {
+      nativeOwnReceiptReads.delete(action);
+      // Reading another message would start an unfinished native scan over. A row
+      // that is still shown is already marked, so the pane reads it in its turn.
+      const shown = nativeOwnMessages[action];
+      if (unfinished && shown?.refreshPending && !shown.partial) continue;
+      if (current()) void refreshNativeOwnMessages(new Set([action]), false, current);
+      return;
+    }
   }
 
   async function refreshNativeReceived(payload: unknown) {
     let target;
     try { target = decodeNativeReceivedNotice(payload); }
     catch { return; }
-    const { server, channel, context, action } = target;
+    const { server, channel, context, action, own } = target;
     const session = uiStateLoadGeneration, view = viewGeneration, revision = nativeReceivedRevision;
     const current = () => !locked && !uiSessionRetired && uiStateReady && !windowCloseInFlight
       && session === uiStateLoadGeneration && view === viewGeneration && activeServerId === server
@@ -8201,13 +8288,30 @@
     // Only an already loaded own Create can enqueue a receipt read. Keep this
     // bounded by the timeline window, separately from the incoming archive queue:
     // its overflow rescan cannot reselect our outbox. Include a first read in flight.
-    if (nativeOriginals.some(row => row.action === action && row.body.kind === "create")) {
+    const ownRow = nativeOriginals.some(row => row.action === action && row.body.kind === "create");
+    const receivedCopy = unsettledActions.has(action) || nativeReceivedReads.has(action)
+      || [nativeReceived, nativeArchive?.items ?? [], nativeArchive?.reviewed ?? []].some(rows => rows.some(row => row.action === action));
+    if (ownRow) {
       // Retire the old reply immediately, even if a writer owns admission.
       // Keep only the notice across a same-view history replacement. The
       // eventual read must use the new window and its own revision guard.
+      const shown = nativeOwnMessages[action];
       invalidateNativeOwnMessages({server, channel, context}, [action]);
+      // Every checkpoint sends this notice, and most of them move only the tick.
+      // A finished selection therefore stays while it is read again: text stays
+      // readable, and a deleted row stays hidden. Only this device can change
+      // the text. While such a change is still queued, the old text may already
+      // be out of date, so that text goes at once. A saved change has already
+      // taken its row's selection away, so there is nothing left to put back.
+      // The notice itself never says that anyone received the message.
+      if (shown && !shown.scanning && (!shown.item || !nativeChangingRevisions(context).includes(shown.item.revision)))
+        nativeOwnMessages = { ...nativeOwnMessages, [action]: { ...shown, refreshPending: true } };
       nativeOwnReceiptReads.set(action, current);
     }
+    // A checkpoint of our own message changes nothing that was received. Without
+    // a held copy there is nothing more to do, loaded row or not. A long outbox
+    // can drain while a page is being read, and must not restart that scan.
+    if (own && !receivedCopy) return;
     if (nativeArchive) {
       // Preserve unaffected results in the current page. The targeted read
       // owns each changed ID and any older page body for that ID is retired.
@@ -8220,15 +8324,14 @@
       } else {
         changed?.add(action);
       }
-      nativeArchive = {
-        ...nativeArchive,
-        items: nativeArchive.items.filter(item => item.action !== action),
-        reviewed: nativeArchive.reviewed.filter(item => item.action !== action),
-      };
+      nativeArchive = mergeNativeArchive(nativeArchive, [], [action]);
     }
     if (nativeReceivedScope?.server === server && nativeReceivedScope.channel === channel && nativeReceivedScope.context === context) {
-      nativeReceived = updateNativeReceived(nativeReceived, action, null);
+      nativeReceived = removeNativeReceived(nativeReceived, action);
     }
+    // An own row is reselected above. A received read could only find a copy that
+    // this view does not hold.
+    if (ownRow && !receivedCopy) return;
     const earlier = nativeReceivedReads.get(action);
     if (earlier?.current()) { earlier.dirty = true; return; }
     if (earlier) nativeReceivedReads.delete(action);
@@ -8241,16 +8344,13 @@
     const work = {
       dirty: false,
       current,
+      busyUntil: null,
       async read() {
         const raw = await invoke<unknown>("get_message_page", {
           server, channel, expectedContext: context, receivedAction: action, presentation: "signed-reply",
         });
         if (!current() || work.dirty || nativeReceivedReads.get(action) !== work) return;
-        const sameScope = nativeReceivedScope?.server === server && nativeReceivedScope.channel === channel
-          && nativeReceivedScope.context === context;
-        nativeReceived = updateNativeReceived(sameScope ? nativeReceived : [], action, decodeNativeReceived(raw, action));
-        nativeReceivedScope = { server, channel, context };
-        settleReceivedAction(action);
+        showNativeReceived({ server, channel, context }, action, decodeNativeReceived(raw, action));
       },
     };
     nativeReceivedReads.set(action, work);
@@ -8258,22 +8358,47 @@
     await nativeReceivedPump;
   }
 
+  /** Put the checked live answer for one message among the live rows. `null` is a
+   * deleted or hidden message, which then has no row and is not missing. */
+  function showNativeReceived(target: { server: number; channel: string; context: string }, action: string, item: NativeReceived | null) {
+    const sameScope = nativeReceivedScope?.server === target.server && nativeReceivedScope.channel === target.channel
+      && nativeReceivedScope.context === target.context;
+    const rows = [...(sameScope ? nativeReceived : []).filter(row => row.action !== action), ...(item ? [item] : [])];
+    const kept = keepNewestReceived(rows);
+    nativeReceived = kept;
+    nativeReceivedScope = target;
+    // The archive cursor may already be past an evicted row. Hand it over,
+    // so it stays on screen or behind "Earlier messages".
+    if (nativeArchive && kept.length < rows.length)
+      nativeArchive = mergeNativeArchive(nativeArchive, rows.filter(row => !kept.includes(row)));
+    if (nativeArchive) {
+      const gaps = foundNativeReceived(nativeArchive.gaps, action);
+      if (gaps !== nativeArchive.gaps) nativeArchive = { ...nativeArchive, gaps };
+    }
+    settleReceivedAction(action);
+  }
+
+  /** Remember that a change to this message is not saved yet. The notice that
+   * follows its save settles it. Bound this independently of the timeline: an
+   * overflow stays uncertain until the conversation is reopened. */
+  function noteUnsettledAction(action: string) {
+    if (unsettledActions.size < 64) unsettledActions.add(action);
+    else if (!unsettledActions.has(action)) unsettledActions.add("overflow");
+  }
+
   async function drainNativeReceived() {
     try {
       for (const [action, work] of nativeReceivedReads) {
-        let busy = false;
+        let busy = false, missed = false;
         work.dirty = false;
         if (work.current()) {
           try { await work.read(); }
           catch (failure) {
-            const message = failure instanceof Error ? failure.message : failure;
-            busy = message === "Chat history is busy. Try again.";
-            if (message === "A received change is waiting to be saved." && work.current()
-              && nativeReceivedReads.get(action) === work) {
-              // Bound diagnostics independently of the timeline. Overflow
-              // stays uncertain until the conversation is reopened.
-              if (unsettledActions.size < 64) unsettledActions.add(action);
-              else if (!unsettledActions.has(action)) unsettledActions.add("overflow");
+            const waiting = isNativeSaveWaiting(failure);
+            busy = isNativeHistoryBusy(failure);
+            missed = !busy && !waiting;
+            if (waiting && work.current() && nativeReceivedReads.get(action) === work) {
+              noteUnsettledAction(action);
               // Subscription replacement advances nativeReceivedRevision.
               // Diagnostics belong to the conversation, not that attachment.
               const server = activeServerId, channel = cur?.active, context = cur?.context;
@@ -8289,9 +8414,19 @@
         }
         if (nativeReceivedReads.get(action) !== work) continue;
         nativeReceivedReads.delete(action);
-        if (work.current() && (busy || work.dirty)) {
+        // Contention normally ends within these repeats. If it lasts, the slower
+        // rereads of the scan take over, beside its next page or after its last one.
+        const now = performance.now();
+        work.busyUntil = busy ? work.busyUntil ?? now + NATIVE_RECEIVED_BUSY_MS : null;
+        const repeat = work.busyUntil !== null && now < work.busyUntil;
+        if (work.current() && (repeat || work.dirty)) {
           nativeReceivedReads.set(action, work);
           if (busy) await new Promise<void>(resolve => setTimeout(resolve, 100));
+        } else if ((missed || busy) && work.current() && nativeArchive) {
+          // The notice took this row off the screen, and the scan may already be
+          // past it. Its bounded rereads bring it back, or tell the reader. Without
+          // an archive the opening scan is still to come and finds it anyway.
+          nativeArchive = { ...nativeArchive, gaps: missNativeReceived(nativeArchive.gaps, action), retry: true };
         }
       }
     } finally {
@@ -8372,9 +8507,22 @@
     nativeCapacityTimer = undefined;
     unsettledActions.clear();
     nativeArchive = null;
+    nativeOrder = null;
     nativeCapacityPending = null;
     nativeArchiveReadChanges = null;
     nativeArchiveFirstPage = false;
+  }
+
+  /** The timeline order of one conversation. A single order is kept, and never
+   * for another conversation, also if a switch had no archive to reset. */
+  function nativeTimelineOrder(server: number | null, channel: string, context: string | undefined) {
+    // Choosing the open group again resets the archive under a pane that stays
+    // mounted. Without this it would keep the old order until something unrelated
+    // ran this again, and rows would change places in front of the reader.
+    void nativeArchive;
+    const scope = `${server}:${channel}:${context}`;
+    if (nativeOrder?.scope !== scope) nativeOrder = { scope, order: new NativeTimelineOrder() };
+    return nativeOrder.order;
   }
 
   function requestNativeArchive() {
@@ -8387,14 +8535,49 @@
       // True view retirement calls resetNativeArchive independently.
       nativeArchiveRevision++;
       nativeArchiveReadChanges = null;
-      nativeArchive = page && unsettledActions.size ? {
+      // Keep how far the reader had widened the window, and the signed times
+      // already read. Neither can put a row on screen: every body is dropped
+      // here and comes from native again.
+      nativeArchive = page && (unsettledActions.size || page.limit || page.known.size) ? {
         server: page.server, channel: page.channel, context: page.context,
         items: [], reviewed: [], after: null, reviewedAfter: null, more: false,
-        loading: false, note: null, unsettled: true, capacityRetryAt: page.capacityRetryAt,
+        loading: false, note: null, unsettled: unsettledActions.size > 0, capacityRetryAt: page.capacityRetryAt,
         atCapacity: page.atCapacity,
+        limit: page.limit, truncated: page.truncated, known: page.known, wanted: [], fill: false,
       } : null;
     }
     nativeArchiveFirstPage = true;
+  }
+
+  // Widen the window and keep the rows on screen. The scan remembered when each
+  // row was signed, so only the bodies of the newly wanted rows are read. The
+  // native record limit bounds the window. A running scan keeps its progress:
+  // it ends with "Earlier messages" on offer if there is more to show.
+  function extendNativeArchive() {
+    const page = nativeArchive;
+    if (!page || page.loading || page.more || page.fill || nativeArchiveFirstPage) return;
+    if (!page.truncated) { retryNativeReceived(); return; }
+    nativeArchive = mergeNativeArchive({ ...page, truncated: false,
+      limit: Math.min((page.limit ?? NATIVE_RECEIVED_WINDOW) + NATIVE_RECEIVED_WINDOW, NATIVE_RECEIVED_LIMIT),
+      // Approved posts have no index of their own. Only another pass over their
+      // list can bring back one that the narrower window had dropped.
+      ...(page.reviewedCut ? { reviewedAfter: null, reviewedCut: false } : {}),
+      // What an earlier scan gave up on gets another turn too, and so does a
+      // change that waits for its save. Only the first 64 of those have names.
+      ...retryNativeArchiveGaps(page.gaps, [...unsettledActions].filter(action => action !== "overflow")) }, []);
+  }
+
+  /** Give what the scan gave up on another turn, and read the changes that wait for
+   * their save, whose notice may have been lost. Every row stays on screen and the
+   * pane then asks for the reads. Returns false if only a new scan can help. */
+  function retryNativeReceived(): boolean {
+    const page = nativeArchive;
+    if (!page || page.loading || page.server !== activeServerId
+      || page.channel !== cur?.active || page.context !== cur?.context) return false;
+    // Nothing to read by name, or more changes wait than can be named.
+    if ((!page.gaps?.missing && !unsettledActions.size) || unsettledActions.has("overflow")) return false;
+    nativeArchive = { ...page, ...retryNativeArchiveGaps(page.gaps, unsettledActions) };
+    return true;
   }
 
   function loadRequestedNativeArchive() {
@@ -8420,51 +8603,101 @@
       && session === uiStateLoadGeneration && view === viewGeneration && revision === nativeArchiveRevision
       && activeServerId === server && cur?.backend === "text-v2" && cur.active === channel && cur.context === context
       && !nativeConversationRemoved(server, context);
-    const base = append && nativeArchive?.server === server && nativeArchive.channel === channel && nativeArchive.context === context
+    const same = nativeArchive?.server === server && nativeArchive.channel === channel && nativeArchive.context === context
       ? nativeArchive : null;
+    const base = append ? same : null;
+    // A new scan of the same conversation starts without bodies, but keeps the
+    // reader's window size and the signed times.
     const previous = { server, channel, context, items: base?.items ?? [], after: base?.after ?? null, more: base?.more ?? false,
       atCapacity: base?.atCapacity, capacityRetryAt: nativeArchive?.capacityRetryAt, unsettled: unsettledActions.size > 0,
-      reviewed: base?.reviewed ?? [], reviewedAfter: base ? base.reviewedAfter : null };
+      // A burst of notices can retire this read before it ends. Skipped records
+      // must still have their turn then, and only this flag asks for it.
+      retry: base?.retry,
+      truncated: base?.truncated, limit: same?.limit, gaps: base?.gaps, available: base?.available,
+      known: same?.known ?? new Map(), wanted: base?.wanted ?? [], fill: base?.fill ?? false,
+      reviewed: base?.reviewed ?? [], reviewedAfter: base ? base.reviewedAfter : null, reviewedCut: base?.reviewedCut };
     const changed = new Set<string>();
     nativeArchiveReadChanges = changed;
     // An invalidated page loses visible ownership immediately. Its physical
     // read keeps the single archive slot until the original reply retires.
     nativeArchiveReading = true;
-    nativeArchive = { ...previous, note: null, loading: true };
+    nativeArchive = mergeNativeArchive({ ...previous, note: null, loading: true }, []);
     try {
       let retries = 3;
       const invokePage = async (_command: string, args: Record<string, unknown>) => {
         while (current()) {
           try { return await invoke<unknown>("get_message_page", args); }
           catch (failure) {
-            if (!isNativeHistoryBusy(failure) || retries-- === 0) throw failure;
+            // The whole turn shares these retries, so a later read can start
+            // with none left. It then gets its one try and holds its own list.
+            if (!isNativeHistoryBusy(failure) || retries-- <= 0) throw failure;
             await new Promise<void>(resolve => setTimeout(resolve, 100));
           }
         }
         return null;
       };
       const target = { server, channel, context };
-      const page = !base || previous.more
-        ? await readNativeReceivedArchive(invokePage, target, current, previous.after, (action, item) => {
-          const visible = nativeArchive;
-          if (!current() || !visible || changed.has(action)) return;
-          // Each body has cleared its native publication guard. Publish it
-          // now and retire any older live result for the same action. The
-          // page cursor advances only after the full bounded page settles.
-          nativeReceivedReads.delete(action);
-          if (nativeReceivedScope?.server === server && nativeReceivedScope.channel === channel && nativeReceivedScope.context === context) {
-            nativeReceived = updateNativeReceived(nativeReceived, action, null);
-          }
-          nativeArchive = {
-            ...visible,
-            items: updateNativeReceived(visible.items, action, item),
-            reviewed: updateNativeReceived(visible.reviewed, action, null),
-          };
-        })
-        : null;
+      const publish = (action: string, item: NativeReceived | null) => {
+        const visible = nativeArchive;
+        if (!current() || !visible || changed.has(action)) return;
+        // Each body has cleared its native publication guard. Publish it
+        // now and retire any older live result for the same action. The
+        // page cursor advances only after the full bounded page settles.
+        nativeReceivedReads.delete(action);
+        if (nativeReceivedScope?.server === server && nativeReceivedScope.channel === channel && nativeReceivedScope.context === context) {
+          nativeReceived = removeNativeReceived(nativeReceived, action);
+        }
+        // Most bodies of a long archive are older than the window. Those leave
+        // the same object behind, so the timeline is not rebuilt for them.
+        nativeArchive = mergeNativeArchive(visible, item ? [item] : [], [action]);
+      };
+      // An earlier scan already dated this row outside the window, or the row is
+      // on screen. A save warning still needs a checked read to settle it.
+      const skip = (action: string) => {
+        const visible = nativeArchive;
+        return !!visible?.known.has(action) && !visible.wanted.includes(action) && !unsettledActions.has(action);
+      };
+      const paging = !base || previous.more;
+      let page: Awaited<ReturnType<typeof readNativeReceivedArchive>> = null, listFailed = false;
+      if (paging) {
+        try { page = await readNativeReceivedArchive(invokePage, target, current, previous.after, publish, skip); }
+        catch (failure) {
+          // Contention says nothing about the list. It holds the scan below.
+          if (isNativeHistoryBusy(failure)) throw failure;
+          listFailed = true;
+        }
+      }
+      // Read the wanted rows that no page brought in, such as the next ones after
+      // a deletion or a wider window. A rescan knows them from the start, so they
+      // come in newest first beside its pages instead of in the order of the index.
+      const held = listFailed || (page && (page.blocked || page.incomplete));
+      // Records that were left behind get another turn once both lists have ended.
+      // One that had no such turn yet gets a first one beside the next page. A
+      // notice may have taken it off the screen, and a long scan runs for minutes.
+      // A record that the page itself has just read needs no second read.
+      const listing = paging || previous.reviewedAfter !== undefined;
+      const behind = held ? [] : (previous.gaps?.skipped ?? [])
+        .filter(row => !(listing && row.early) && !(paging && row.tries) && !page?.covered.includes(row.action));
+      // Beside a page both kinds share the places, and one is kept for these.
+      const wanted = held ? [] : (nativeArchive?.wanted ?? [])
+        .slice(0, NATIVE_ARCHIVE_REREADS - Number(!!page && behind.length > 0));
+      // Without an archive, known rows can only still be among the live messages.
+      const live = (page ? page.available : previous.available) === false;
+      // These belong to this window, so a live body goes there as well.
+      const filled = wanted.length ? await readNativeArchivedActions(invokePage, target, wanted, current, publish, live) : null;
+      const read = page ?? filled;
+      const left = filled && (!page || filled.blocked) ? []
+        : behind.slice(0, NATIVE_ARCHIVE_REREADS - wanted.length).map(row => row.action);
+      const publishLive = (action: string, item: NativeReceived | null) => {
+        if (!current() || changed.has(action)) return;
+        nativeReceivedReads.delete(action);
+        showNativeReceived(target, action, item);
+      };
+      const again = left.length
+        ? await readNativeArchivedActions(invokePage, target, left, current, live ? publishLive : publish, live) : null;
       if (!current()) return;
       let reviewed: Awaited<ReturnType<typeof readNativeReviewedArchive>> = null;
-      let reviewFailed = false;
+      let reviewFailed = false, reviewBusy = false;
       let resetReviewed = false;
       if (previous.reviewedAfter !== undefined) {
         try {
@@ -8473,49 +8706,78 @@
             resetReviewed = true;
             reviewed = await readNativeReviewedArchive(invokePage, target, current, null);
           }
-        } catch { reviewFailed = true; }
+        } catch (failure) { reviewFailed = true; reviewBusy = isNativeHistoryBusy(failure); }
       }
       if (!current()) return;
-      const ordinaryCovered = new Set(page?.covered ?? []);
+      // Nothing below waits, so `changed` is complete from here on. A notice
+      // retired the answer above for its record, and the read for that notice may
+      // have failed. Only that read may then say that the record was found.
+      const unchanged = (actions: string[]) => actions.filter(action => !changed.has(action));
+      const reread = again && { ...again, covered: unchanged(again.covered), failed: unchanged(again.failed),
+        waiting: unchanged(again.waiting) };
+      const reviewTurn = previous.reviewedAfter === undefined ? null
+        : reviewBusy ? { covered: [], failed: [], incomplete: false, blocked: true }
+        : reviewFailed || reviewed?.status === "stale" ? "failed" : reviewed;
+      // A live answer already has its row, which an archived one would replace.
+      const ordinaryCovered = new Set([page, filled, live ? null : reread].flatMap(part => part?.covered ?? []));
       const reviewedCovered = new Set(reviewed?.covered ?? []);
       const covered = new Set([...ordinaryCovered, ...reviewedCovered].filter(action => !changed.has(action)));
       for (const action of covered) {
         nativeReceivedReads.delete(action);
         if (ordinaryCovered.has(action)) settleReceivedAction(action);
       }
+      // An edit or a deletion of these records is not saved yet, so their old
+      // text must not stay. They are not missing: a notice follows the save.
+      const waiting = new Set(unchanged([page, filled, reread, reviewed].flatMap(part => part?.waiting ?? [])));
+      for (const action of waiting) noteUnsettledAction(action);
       if (nativeReceivedScope?.server === server && nativeReceivedScope.channel === channel && nativeReceivedScope.context === context) {
-        nativeReceived = nativeReceived.filter(item => !covered.has(item.action));
+        nativeReceived = nativeReceived.filter(item => !covered.has(item.action) && !waiting.has(item.action));
       }
-      const retryPage = !!(page?.blocked || page?.incomplete);
-      const retryReview = !!(reviewFailed || reviewed?.blocked || reviewed?.incomplete || reviewed?.status === "stale");
-      const note = page?.blocked ? "Saved received messages could not be loaded. Try again."
-        : page?.incomplete ? "Some saved received messages could not be loaded."
+      // A notice read can add or settle a record while this page is being read.
+      let known = nativeArchive ? nativeArchive.gaps : previous.gaps;
+      // The page may have brought a queued record in, which is then not missing.
+      for (const action of unchanged(read?.covered ?? [])) known = foundNativeReceived(known, action);
+      // A wanted row that failed beside a page joins the queue. Left in front of
+      // the other wanted rows, it would be read in vain beside every page.
+      const failedBeside = page ? unchanged(filled?.failed ?? []) : [];
+      for (const action of failedBeside) known = missNativeReceived(known, action, true);
+      const { gaps, hold: retryPage, ended, holdReview: retryReview, reviewEnded } =
+        nativeArchiveGaps(known, listFailed ? "failed" : read, reread, reviewTurn);
+      const more = listFailed ? !ended : page ? retryPage || page.more : previous.more;
+      const note = read?.blocked ? "Saved received messages could not be loaded. Try again."
+        : retryPage || gaps.skipped.length || gaps.missing ? "Some saved received messages could not be loaded."
         : reviewFailed || reviewed?.blocked || reviewed?.incomplete ? "Some approved posts could not be loaded."
         : page && !page.available ? "This group has no received-message archive available."
         : null;
       const reviewedBase = resetReviewed || reviewed?.status === "unavailable" ? [] : previous.reviewed;
-      const reviewedAfter = reviewed?.status === "unavailable" ? undefined
+      const reviewedAfter = reviewEnded || reviewed?.status === "unavailable" ? undefined
         : reviewed?.status === "current" && !retryReview ? reviewed.next ?? undefined
         : resetReviewed ? null : previous.reviewedAfter;
-      const items = [...previous.items.filter(item => !ordinaryCovered.has(item.action)), ...(page?.items ?? [])]
-        .filter(item => !changed.has(item.action));
+      // Checked bodies, notices and evicted live rows already updated this
+      // window during the read. Rebuilding it from the start would lose them.
+      // Forget a record this scan now leaves to `gaps`, or it would be wanted forever.
+      const lost = [...(retryPage ? [] : unchanged(read?.failed ?? [])), ...failedBeside, ...waiting];
+      const visible = mergeNativeArchive(nativeArchive ?? previous, [], lost);
       const approved = [...reviewedBase.filter(item => !reviewedCovered.has(item.action) && !ordinaryCovered.has(item.action)), ...(reviewed?.items ?? [])]
-        .filter(item => !changed.has(item.action));
+        .filter(item => !changed.has(item.action) && !waiting.has(item.action));
+      const keptApproved = keepNewestReceived(approved, previous.limit);
       nativeArchive = {
         ...previous,
-        items: items.slice(-64), reviewed: approved.slice(-64),
-        truncated: base?.truncated || items.length > 64 || approved.length > 64,
+        items: visible.items, reviewed: keptApproved, gaps,
+        wanted: visible.wanted, fill: visible.fill,
+        truncated: !!visible.truncated || keptApproved.length < approved.length,
+        reviewedCut: !!previous.reviewedCut || keptApproved.length < approved.length,
         atCapacity: page ? page.atCapacity : previous.atCapacity, unsettled: unsettledActions.size > 0,
+        available: page ? page.available : previous.available,
         reviewedAfter,
         after: !page || retryPage ? previous.after : page.ids.at(-1) ?? previous.after,
-        more: retryPage || (!page ? previous.more : page.more),
-        note, retry: retryPage || retryReview,
+        more,
+        note, retry: retryPage || retryReview || (!more && gaps.skipped.length > 0),
         loading: false,
       };
     } catch {
-      if (current()) nativeArchive = { ...previous, unsettled: unsettledActions.size > 0,
-        items: previous.items.filter(item => !changed.has(item.action)),
-        reviewed: previous.reviewed.filter(item => !changed.has(item.action)), more: !base || previous.more, truncated: base?.truncated,
+      if (current()) nativeArchive = { ...(nativeArchive ?? previous), unsettled: unsettledActions.size > 0,
+        more: !base || previous.more,
         retry: true, note: "Saved received messages could not be loaded. Try again.", loading: false };
     } finally {
       if (nativeArchiveReadChanges === changed) nativeArchiveReadChanges = null;
@@ -8525,7 +8787,7 @@
   }
   async function sendNativeText(text:string,server:number,channel:string,manual:boolean):Promise<SendOutcome> {
     const selected=cur;if(selected?.backend!=="text-v2" || !selected.context || nativeConversationRemoved(server, selected.context))return "refused";
-    if (new TextEncoder().encode(text).length > 8192) {
+    if (nativeTextTooLong(text)) {
       error = "Shorten the message to 8,192 UTF-8 bytes or fewer.";
       return "refused";
     }
@@ -8960,6 +9222,13 @@
   // Add a member you share a server with as a friend: found a 1:1 DM and deliver its invite to them
   // IN-BAND over the shared server (they get a pending friend request). Stays on the current server.
   async function startDmWithMember(fp: string) {
+    // Chat V2 still shows this action on member menus and cards. Give the
+    // reason here, because native refuses to create a direct message group.
+    if (chatBackend === "text-v2") {
+      menu = null;
+      error = "Direct messages are not available in Chat V2 yet.";
+      return;
+    }
     const sourceServer = activeServerId;
     if (sourceServer === null) return;
     const name = nameOf(fp);
@@ -23581,7 +23850,9 @@
   const draftRevisions: Record<string, number> = {};
   function saveDraftFor(key: string | null) {
     if (!key) return;
-    draftRevisions[key] = (draftRevisions[key] ?? 0) + 1;
+    // Navigation also stashes text nobody touched. Only a real change may stop
+    // a send that is still being sealed from clearing the draft it came from.
+    if ((drafts[key] ?? "") !== (draft.trim() ? draft : "")) draftRevisions[key] = (draftRevisions[key] ?? 0) + 1;
     if (draft.trim()) drafts[key] = draft;
     else delete drafts[key];
     scheduleUiStateSave();
@@ -30892,7 +31163,7 @@
                     <span class="inbox-where">{cur?.name} · #{activeName()}</span>
                   </span>
                   <span class="inbox-body"><strong class="inbox-author">{entry.message.presentation?.signer.slice(0, 12) ?? "Member"}</strong>
-                    <span class="inbox-text">{nativeMessagePreview(entry.message.text, 180)}</span></span>
+                    <span class="inbox-text">{nativeMessagePreview(entry.message.text, 180) || "Empty message"}</span></span>
                 </button></li>
               {/each}
             </ul>
@@ -31221,7 +31492,7 @@
           <p class="muted" role="status">You were removed from this conversation.</p>
         {:else if cur?.backend === "text-v2" && view === "chat"}
           {@const archive = nativeArchive !== null && nativeArchive.server === activeServerId && nativeArchive.channel === cur.active && nativeArchive.context === cur.context
-            ? { ...nativeArchive, more: nativeArchive.more || nativeArchive.reviewedAfter !== undefined,
+            ? { ...nativeArchive, more: nativeArchive.more || nativeArchive.fill || nativeArchive.reviewedAfter !== undefined,
                 items: [...new Map([...nativeArchive.reviewed, ...nativeArchive.items].map(item => [item.action, item])).values()] }
             : null}
           <h2 class="chan-head">
@@ -31276,18 +31547,21 @@
               saveIssues={nativeSaveIssues}
               saveFailed={Object.keys(nativeUnsealedCreates).some(token => { const i=nativeTextIntents[token]; return i?.kind==="create" && i.server===activeServerId && i.channel===cur?.active && i.expectedContext===cur?.context; })}
               pending={Object.values(nativeTextIntents).filter(intent => (intent.kind === "create" || intent.kind === "edit" || intent.kind === "delete") && intent.server === activeServerId && intent.expectedContext === cur?.context && intent.channel === cur?.active).map(intent => intent.token)}
+              changing={nativeChangingRevisions(cur.context)} order={nativeTimelineOrder(activeServerId, cur.active, cur.context)}
               earlier={!!archive?.truncated || (!!nativeCursor && nativeCursor.start !== "0")} ownStart={nativeCursor?.start} ownEnd={nativeCursor?.end}
               documentVisible={documentVisible}
               readEarlier={async (background = false) => {
+                // Received rows belong between the user's own, so one press
+                // widens both. The quiet search only looks for own rows.
+                if (!background) extendNativeArchive();
                 if (nativeCursor && nativeCursor.start !== "0") await refreshNativeHistory(false, !background, true);
-                else if (archive?.truncated) requestNativeArchive();
               }}
               retryFailed={retryFailedNativeHistory}
               debug={nativeChatDebug} ownCursor={nativeCursor?.next} readOwn={refreshNativeOwnMessage}
-              mutate={(action, revision, text) => {void changeNativeOwnMessage(action, revision, text);}}
+              mutate={submitNativeOwnChange}
               received={nativeReceivedScope !== null && nativeReceivedScope.server === activeServerId && nativeReceivedScope.channel === cur.active && nativeReceivedScope.context === cur.context ? nativeReceived : []}
               loading={nativeHistoryLoading} loaded={nativeHistoryLoaded} failure={nativeHistoryError} more={!!nativeCursor && nativeCursor.next!==nativeCursor.end}
-              {archive} readArchive={refreshNativeArchive}
+              {archive} archiveOwed={nativeArchiveFirstPage && !nativeSelectedRemoved} readArchive={refreshNativeArchive} retryReceived={retryNativeReceived}
               text={draft} busy={busy || sending || nativeHistoryLoading || nativeOwnLoading || nativeQueueSeal!==null || nativeRetryGeneration!==null} send={()=>{void send(true);}} refresh={()=>refreshNativeHistory()} loadMore={()=>refreshNativeHistory(true)}
               replyTo={replyingTo || null} reply={(action)=>{replyingTo=action ?? "";}}
               change={(value)=>{draft=value;saveDraftFor(chanKey());}} />

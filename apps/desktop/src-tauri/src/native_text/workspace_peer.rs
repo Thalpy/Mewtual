@@ -8,8 +8,109 @@ use super::{
 use catcoms_app::store::{
     NativeWorkspacePage, NativeWorkspaceQuery, V2MemberSaveRefusal as Refusal,
 };
-use catcoms_rt::PeerId;
-use std::{sync::Arc, time::Duration};
+use catcoms_rt::{PeerId, TransportError};
+use std::{
+    future::Future,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+
+/// Why an exchange ended without a page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ExchangeMiss {
+    /// Other local work held the row, its vault or the one outbound request
+    /// slot before any request left. The peer was never asked.
+    LocallyBusy,
+    /// The peer answered, but this device could not open the reply in time.
+    Unopened,
+    /// The peer was asked and gave no usable answer, or the route retired.
+    Unanswered,
+}
+
+impl From<TransportError> for ExchangeMiss {
+    fn from(error: TransportError) -> Self {
+        match error {
+            // The transport reports this only before a request enters its driver.
+            TransportError::Busy => Self::LocallyBusy,
+            _ => Self::Unanswered,
+        }
+    }
+}
+
+/// Tracks when an exchange is really waiting for its peer. The caller's own
+/// deadline also covers local preparation and opening the reply. Running out
+/// of time there must not look like a silent peer.
+#[derive(Default)]
+pub(super) struct PeerWait {
+    asked: AtomicBool,
+    answered: AtomicBool,
+}
+
+impl PeerWait {
+    pub(super) async fn answer<T>(
+        &self,
+        request: impl Future<Output = Result<T, TransportError>>,
+    ) -> Result<T, ExchangeMiss> {
+        // Dropping this future at the deadline leaves the flag set, which is
+        // how `timed_out` can tell that the peer still owed an answer.
+        self.asked.store(true, Ordering::Relaxed);
+        let answer = request.await;
+        self.asked.store(false, Ordering::Relaxed);
+        self.answered.store(answer.is_ok(), Ordering::Relaxed);
+        answer.map_err(ExchangeMiss::from)
+    }
+
+    pub(super) fn timed_out(&self) -> ExchangeMiss {
+        if self.asked.load(Ordering::Relaxed) {
+            ExchangeMiss::Unanswered
+        } else if self.answered.load(Ordering::Relaxed) {
+            ExchangeMiss::Unopened
+        } else {
+            ExchangeMiss::LocallyBusy
+        }
+    }
+}
+
+/// What ends an exchange whose own local step keeps finding this device busy.
+///
+/// The wait for the peer does not count here. Neither does the wait for the
+/// founder's row in `foreground_founder`, which comes before each step: every
+/// peer needs that same row, so moving on to another one would not help.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LocalWait {
+    /// The caller drops the exchange at a deadline of its own. Ending it sooner
+    /// would throw away a reply that the peer has already sent.
+    UntilCallerStops,
+    /// The caller has no deadline. An interrupted removal keeps the registry
+    /// busy until somebody settles it, and a Studio scan would ask twice a
+    /// second until then and never reach its next peer.
+    Limited,
+}
+
+/// How often a `Limited` step may find this device busy. The pauses between the
+/// tries add up to less than five seconds. Contention normally ends much sooner.
+const LOCAL_TRIES: u32 = 13;
+
+/// Wait before a busy local step is tried again, or end the exchange with
+/// `miss` once its tries are used up.
+async fn pause_local_step(
+    scope: &catcoms_rt::RequestCancellation,
+    delay: &mut Duration,
+    tries: &mut u32,
+    limit: LocalWait,
+    miss: ExchangeMiss,
+) -> Result<(), ExchangeMiss> {
+    *tries = tries.saturating_add(1);
+    if limit == LocalWait::Limited && *tries >= LOCAL_TRIES {
+        return Err(miss);
+    }
+    wait_for_workspace(scope, delay)
+        .await
+        .map_err(|_| ExchangeMiss::Unanswered)
+}
 
 pub(super) async fn holders(
     source: &Source,
@@ -40,18 +141,46 @@ pub(super) async fn founder_exchange(
     peer: PeerId,
     query: NativeWorkspaceQuery,
     previous: Option<Arc<NativeWorkspacePage>>,
+    limit: LocalWait,
 ) -> Option<NativeWorkspacePage> {
+    let waiting = PeerWait::default();
+    founder_exchange_observed(source, state, peer, query, previous, limit, &waiting)
+        .await
+        .ok()
+}
+
+/// The same exchange for a caller that keeps a record of each peer's answers.
+/// File and Studio reads keep no such record: any miss moves them on to their
+/// next holder or pass, so they need only the page.
+pub(super) async fn founder_exchange_observed(
+    source: &Source,
+    state: &AppState,
+    peer: PeerId,
+    query: NativeWorkspaceQuery,
+    previous: Option<Arc<NativeWorkspacePage>>,
+    limit: LocalWait,
+    waiting: &PeerWait,
+) -> Result<NativeWorkspacePage, ExchangeMiss> {
+    use ExchangeMiss::{LocallyBusy, Unanswered, Unopened};
     let holder = source
-        .founder_archive_candidates()?
-        .into_iter()
-        .find(|p| p.peer() == peer)?;
+        .founder_archive_candidates()
+        .and_then(|peers| peers.into_iter().find(|p| p.peer() == peer))
+        .ok_or(Unanswered)?;
     let scope = source.negative();
     let channel = source.channel();
-    let mut delay = Duration::from_millis(40);
+    let first = Duration::from_millis(40);
+    let (mut delay, mut tries) = (first, 0);
     let exchange = loop {
-        let turn = source.member_work().foreground(scope.clone()).await?;
-        let (turn, ready) = source.foreground_founder(state, turn).await.ok()?;
-        let (holder, query, pass, scope) = (
+        let turn = source
+            .member_work()
+            .foreground(scope.clone())
+            .await
+            .ok_or(Unanswered)?;
+        let (turn, ready) = source
+            .foreground_founder(state, turn)
+            .await
+            .map_err(|_| Unanswered)?;
+        let (holder, query, pass, caller) = (
             holder.clone(),
             query.clone(),
             previous.clone(),
@@ -64,11 +193,11 @@ pub(super) async fn founder_exchange(
                 &holder,
                 query,
                 pass.as_deref(),
-                &scope,
+                &caller,
             )
         })
         .await
-        .ok()?;
+        .map_err(|_| Unanswered)?;
         match result {
             Ok(exchange) => break exchange,
             Err(Refusal::Busy) => {}
@@ -79,25 +208,30 @@ pub(super) async fn founder_exchange(
                 );
                 #[cfg(test)]
                 eprintln!("founder workspace prepare: {reason:?}");
-                return None;
+                return Err(Unanswered);
             }
         }
-        wait_for_workspace(&source.negative(), &mut delay)
-            .await
-            .ok()?;
+        pause_local_step(&scope, &mut delay, &mut tries, limit, LocallyBusy).await?;
     };
-    let mut reply = exchange
-        .receive()
+    let mut reply = waiting
+        .answer(exchange.receive())
         .await
         .inspect_err(|_reason| {
             tracing::debug!("workspace holder reply unavailable");
             #[cfg(test)]
             eprintln!("founder workspace receive: {_reason:?}");
-        })
-        .ok()?;
+        })?;
+    (delay, tries) = (first, 0);
     loop {
-        let turn = source.member_work().foreground(scope.clone()).await?;
-        let (turn, ready) = source.foreground_founder(state, turn).await.ok()?;
+        let turn = source
+            .member_work()
+            .foreground(scope.clone())
+            .await
+            .ok_or(Unanswered)?;
+        let (turn, ready) = source
+            .foreground_founder(state, turn)
+            .await
+            .map_err(|_| Unanswered)?;
         let caller = scope.clone();
         let (result, held) = tauri::async_runtime::spawn_blocking(move || {
             let _turn = turn;
@@ -105,9 +239,9 @@ pub(super) async fn founder_exchange(
             (result, reply)
         })
         .await
-        .ok()?;
+        .map_err(|_| Unanswered)?;
         match result {
-            Ok(page) => return Some(page),
+            Ok(page) => return Ok(page),
             Err(Refusal::Busy) => reply = held,
             Err(reason) => {
                 tracing::debug!(
@@ -116,9 +250,71 @@ pub(super) async fn founder_exchange(
                 );
                 #[cfg(test)]
                 eprintln!("founder workspace open: {reason:?}");
-                return None;
+                return Err(Unanswered);
             }
         }
-        wait_for_workspace(&scope, &mut delay).await.ok()?;
+        pause_local_step(&scope, &mut delay, &mut tries, limit, Unopened).await?;
     }
+}
+
+/// A step that stays busy must end for a caller without a deadline. A caller
+/// with one keeps its exchange, and with it a reply that has already arrived.
+#[cfg(test)]
+#[tokio::test]
+async fn only_a_limited_local_step_ends_its_exchange() {
+    let (_live, signal) = tokio::sync::watch::channel(false);
+    let scope = catcoms_rt::RequestCancellation::new(signal, None);
+    for miss in [ExchangeMiss::LocallyBusy, ExchangeMiss::Unopened] {
+        for (limit, last) in [
+            (LocalWait::Limited, Err(miss)),
+            (LocalWait::UntilCallerStops, Ok(())),
+        ] {
+            let mut tries = 0;
+            for _ in 1..LOCAL_TRIES {
+                // Start each pause short. Only the count decides here.
+                let mut delay = Duration::from_millis(1);
+                assert_eq!(
+                    pause_local_step(&scope, &mut delay, &mut tries, limit, miss).await,
+                    Ok(())
+                );
+            }
+            let mut delay = Duration::from_millis(1);
+            assert_eq!(
+                pause_local_step(&scope, &mut delay, &mut tries, limit, miss).await,
+                last,
+                "{limit:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn only_an_asked_peer_can_leave_an_exchange_unanswered() {
+    use std::future::{pending, ready};
+    let waiting = PeerWait::default();
+    // The deadline passed while this device was still preparing.
+    assert_eq!(waiting.timed_out(), ExchangeMiss::LocallyBusy);
+    assert_eq!(
+        waiting
+            .answer(ready(Err::<(), _>(TransportError::Busy)))
+            .await,
+        Err(ExchangeMiss::LocallyBusy)
+    );
+    for silent in [TransportError::NoResponse, TransportError::Cancelled] {
+        assert_eq!(
+            waiting.answer(ready(Err::<(), _>(silent))).await,
+            Err(ExchangeMiss::Unanswered)
+        );
+    }
+    // A paid reply still waiting to be opened says nothing bad about the peer,
+    // but asking again would make it answer a second time.
+    assert_eq!(waiting.answer(ready(Ok(7))).await, Ok(7));
+    assert_eq!(waiting.timed_out(), ExchangeMiss::Unopened);
+
+    let unanswered = waiting.answer(pending::<Result<(), TransportError>>());
+    assert!(tokio::time::timeout(Duration::ZERO, unanswered)
+        .await
+        .is_err());
+    assert_eq!(waiting.timed_out(), ExchangeMiss::Unanswered);
 }

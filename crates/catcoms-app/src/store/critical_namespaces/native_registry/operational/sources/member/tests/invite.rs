@@ -7,6 +7,15 @@ use crate::store::critical_namespaces::{
     current_layout::set_after_original_source_hook_for_test, governance_layout::GOVERNANCE_MARKER,
     ARCHIVE_BOOTSTRAP_ROOT,
 };
+use crate::store::persistence::governance_layout::joined::{
+    shared_history::{
+        with_ancestor_fault_for_test, with_display_fault_for_test, with_save_fault_for_test,
+        AncestorFault,
+    },
+    with_history_mount_fault_for_test, HistoryMountFault,
+};
+use crate::store::persistence::v2_member_outbox::MemberHistoryRead;
+use crate::store::persistence::v2_member_transport::with_spent_archive_account_for_test;
 use crate::store::NativeTextInviteRecovery;
 use catcoms_replication::chat::ActionId;
 use catcoms_rt::{Clock, SystemClock};
@@ -18,6 +27,25 @@ mod indexed_relay;
 mod review_projection;
 mod warm_review_authority;
 mod warm_review_mutation;
+
+/// What a receiving caller is told about each state of the archive mount.
+/// Busy repeats the frame for two seconds, so a broken mount must not say it.
+const HISTORY_MOUNT_ANSWERS: [(HistoryMountFault, V2MemberSaveRefusal); 2] = [
+    (HistoryMountFault::Held, V2MemberSaveRefusal::Busy),
+    (
+        HistoryMountFault::Poisoned,
+        V2MemberSaveRefusal::Unavailable,
+    ),
+];
+
+/// What a local read is told when one archive step meets another user of it.
+/// Only damage may count as a record that cannot be read.
+const ARCHIVE_STEP_ANSWERS: [(AncestorFault, V2MemberSaveRefusal); 4] = [
+    (AncestorFault::Mount, V2MemberSaveRefusal::Busy),
+    (AncestorFault::Gate, V2MemberSaveRefusal::Busy),
+    (AncestorFault::Account, V2MemberSaveRefusal::Busy),
+    (AncestorFault::Damaged, V2MemberSaveRefusal::Failed),
+];
 
 struct TestArchiveAdmission;
 
@@ -68,6 +96,17 @@ fn only_named(root: &std::path::Path, name: &str) -> std::path::PathBuf {
         "expected one {name} under {root:?}: {paths:?}"
     );
     paths.pop().unwrap()
+}
+
+/// Leave the outbox account one byte short of a checkpoint. That is also too
+/// little to read the owed message. Smaller reads can still be paid.
+#[cfg(windows)]
+fn spend_checkpoint_credit(
+    pool: &crate::store::CriticalCatalogReadPool,
+) -> crate::store::critical_namespaces::read_pool::CatalogReadReservation {
+    let short = crate::store::persistence::v2_member_outbox::MEMBER_OUTBOX_CHECKPOINT_FEE - 1;
+    pool.try_reserve(pool.capacity() - pool.charged_for_test() - short)
+        .unwrap()
 }
 
 #[test]
@@ -1707,6 +1746,27 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
             Err(V2MemberSaveRefusal::Busy)
         ));
         drop(held_metadata);
+        // Nothing has been sent yet, so a spent outbox account only delays it.
+        #[cfg(windows)]
+        {
+            let pool = founder_capture()
+                .work
+                .as_ref()
+                .unwrap()
+                .cached_founder_save_layout()
+                .unwrap()
+                .checked_store()
+                .unwrap()
+                .member_outbox_mount()
+                .unwrap()
+                .pool_for_test();
+            let spent = spend_checkpoint_credit(&pool);
+            assert!(matches!(
+                founder_capture().prepare_founder_member_publication(fresh.clone()),
+                Err(V2MemberSaveRefusal::Busy)
+            ));
+            drop(spent);
+        }
 
         let (cancel, signal) = tokio::sync::watch::channel(false);
         let cancelled = founder_capture()
@@ -1762,20 +1822,72 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
             })
             .await
             .expect("bounded founder publication through both actual TCP actors");
+        // The message is already on the wire. Another metadata reader at this
+        // moment must not cost the receipt, or the same message is sent again.
+        let mut receipt = Some(receipt);
+        let contended = founder_capture();
+        let held_metadata = contended.work.as_ref().unwrap().metadata().unwrap();
+        assert_eq!(
+            contended.checkpoint_founder_member_publication(&mut receipt, &fresh),
+            Err(V2MemberSaveRefusal::Busy)
+        );
+        drop(held_metadata);
+        assert!(receipt.is_some());
         assert_eq!(
             founder_capture()
-                .checkpoint_founder_member_publication(receipt, &fresh)
+                .checkpoint_founder_member_publication(&mut receipt, &fresh)
                 .unwrap(),
             1
         );
+        assert!(receipt.is_none(), "one receipt records one publication");
         assert!(founder_capture()
             .prepare_founder_member_publication(fresh.clone())
             .unwrap()
             .is_none());
-        assert!(inspect()
+        if successor.is_none() {
+            for (fault, expected) in HISTORY_MOUNT_ANSWERS {
+                let (refused, reached) = with_history_mount_fault_for_test(fault, 0, || {
+                    inspect().archive_received_member(&ledger, &original, &fresh, &mut rng)
+                });
+                assert!(reached);
+                assert_eq!(refused.err(), Some(expected), "{fault:?}");
+                let (refused, reached) = with_history_mount_fault_for_test(fault, 0, || {
+                    inspect().archived_action_page(&view, channel, None, 8, &fresh)
+                });
+                assert!(reached);
+                assert_eq!(refused.err(), Some(expected), "reading, {fault:?}");
+            }
+            // Here only the write itself is refused, after every check passed.
+            for (fault, expected) in [
+                (AncestorFault::Mount, V2MemberSaveRefusal::Busy),
+                (AncestorFault::Damaged, V2MemberSaveRefusal::Failed),
+            ] {
+                let (refused, reached) = with_save_fault_for_test(fault, || {
+                    inspect().archive_received_member(&ledger, &original, &fresh, &mut rng)
+                });
+                assert!(reached, "{fault:?}");
+                assert_eq!(refused, Err(expected), "{fault:?}");
+            }
+        }
+        let archived = inspect()
             .archive_received_member(&ledger, &original, &fresh, &mut rng)
-            .unwrap()
-            .is_some());
+            .unwrap();
+        assert!(archived.is_some());
+        if successor.is_none() {
+            // The disk is open now, so its own gate and account can be busy too.
+            for fault in [AncestorFault::Gate, AncestorFault::Account] {
+                let (refused, reached) = with_save_fault_for_test(fault, || {
+                    inspect().archive_received_member(&ledger, &original, &fresh, &mut rng)
+                });
+                assert!(reached, "{fault:?}");
+                assert_eq!(refused, Err(V2MemberSaveRefusal::Busy), "{fault:?}");
+            }
+            // The receiver repeats the same original, which adds no second record.
+            assert_eq!(
+                inspect().archive_received_member(&ledger, &original, &fresh, &mut rng),
+                Ok(archived)
+            );
+        }
         founder_archived = Some(original.action_id_data());
         founder_archive_digest = Some(original.original_digest_for_test());
         if matches!(
@@ -1823,7 +1935,7 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                 .await
                 .unwrap();
                 founder_capture()
-                    .checkpoint_founder_member_publication(receipt, &fresh)
+                    .checkpoint_founder_member_publication(&mut Some(receipt), &fresh)
                     .unwrap();
                 original
             };
@@ -1985,7 +2097,7 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
             .expect("the founder edit reached the holder before the next Add");
             assert_eq!(
                 founder_capture()
-                    .checkpoint_founder_member_publication(receipt, &fresh)
+                    .checkpoint_founder_member_publication(&mut Some(receipt), &fresh)
                     .unwrap(),
                 2
             );
@@ -2009,6 +2121,59 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
             parents: std::slice::from_ref(&parent),
             dependencies: &[],
         };
+        if successor.is_none() {
+            // The parent is a received message. A reader or writer that holds
+            // its archive for a moment asks for a retry. Damage does not.
+            for (fault, expected) in ARCHIVE_STEP_ANSWERS {
+                let (refused, reached) = with_ancestor_fault_for_test(fault, || {
+                    inspect().prepare_member_save(&view, reply_request(), &fresh, &mut rng)
+                });
+                assert!(reached, "{fault:?}");
+                assert_eq!(refused, Err(expected), "{fault:?}");
+                // The chat reads the same archive for its list and for a body.
+                let (refused, reached) = with_display_fault_for_test(fault, || {
+                    inspect().archived_action_page(&view, channel, None, 8, &fresh)
+                });
+                assert!(reached, "list, {fault:?}");
+                assert_eq!(refused.err(), Some(expected), "list, {fault:?}");
+                let (refused, reached) = with_display_fault_for_test(fault, || {
+                    inspect().archived_message_projection(
+                        &view,
+                        channel,
+                        parent,
+                        fresh.clone(),
+                        &mut rng,
+                    )
+                });
+                assert!(reached, "body, {fault:?}");
+                assert_eq!(refused.err(), Some(expected), "body, {fault:?}");
+            }
+            assert!(inspect()
+                .archived_message_projection(&view, channel, parent, fresh.clone(), &mut rng)
+                .unwrap()
+                .is_some());
+            let missing = ActionId::from_bytes([0xb1; 32]);
+            let unknown = catcoms_replication::chat::Body::Create {
+                text: "Reply to a message this device does not have".into(),
+                reply_to: Some(missing),
+            };
+            assert_eq!(
+                inspect().prepare_member_save(
+                    &view,
+                    V2MemberSignRequest {
+                        token: [0xb1; 32],
+                        channel,
+                        body: &unknown,
+                        parents: std::slice::from_ref(&missing),
+                        dependencies: &[],
+                    },
+                    &fresh,
+                    &mut rng,
+                ),
+                Err(V2MemberSaveRefusal::Signing),
+                "a missing parent is not worth another try"
+            );
+        }
         assert_eq!(
             inspect()
                 .prepare_member_save(&view, reply_request(), &fresh, &mut rng)
@@ -2027,12 +2192,15 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
         )
         .unwrap();
         assert_eq!(job.run(), MemberSaveJobReport::SavedLocal);
-        let Some((reply_id, _)) = inspect()
+        let Some((reply_id, reply_ordinal)) = inspect()
             .lookup_saved_member(&view, &reply_request(), &fresh, &mut rng)
             .unwrap()
         else {
             panic!("the original joined reply must be saved");
         };
+        if successor.is_none() {
+            assert_eq!(reply_ordinal, 0, "the refused tries saved nothing");
+        }
         drop(original);
         let mut founder_receiver = founder_capture()
             .prepare_founder_member_ingress(channel, fresh.clone())
@@ -2040,6 +2208,52 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
             .open()
             .await
             .unwrap();
+        // Nothing has been sent yet, so a spent outbox account only delays the
+        // reply. The loop below prepares the same one.
+        #[cfg(windows)]
+        {
+            let pool = inspect().member_outbox_pool_for_test(&view);
+            let spent = spend_checkpoint_credit(&pool);
+            assert!(matches!(
+                inspect().prepare_member_publication(&view, fresh.clone(), &mut rng),
+                Err(V2MemberSaveRefusal::Busy)
+            ));
+            drop(spent);
+            // A later frame can name this reply as its parent. Reading it from
+            // the outbox must ask for another try, not call that frame bad.
+            if successor.is_none() {
+                let mut waiting = inspect()
+                    .prepare_member_ledger(&view, channel, fresh.clone())
+                    .unwrap();
+                let spent = pool
+                    .try_reserve(pool.capacity() - pool.charged_for_test())
+                    .unwrap();
+                assert_eq!(
+                    inspect()
+                        .read_member_dependency(&view, channel, reply_id, &fresh, &mut rng)
+                        .err(),
+                    Some(V2MemberSaveRefusal::Busy)
+                );
+                assert_eq!(
+                    inspect().replay_saved_member_dependency(
+                        &mut waiting,
+                        reply_id,
+                        &fresh,
+                        &mut rng
+                    ),
+                    Err(V2MemberSaveRefusal::Busy)
+                );
+                drop(spent);
+                assert!(inspect()
+                    .read_member_dependency(&view, channel, reply_id, &fresh, &mut rng)
+                    .unwrap()
+                    .is_some());
+                assert!(inspect()
+                    .replay_saved_member_dependency(&mut waiting, reply_id, &fresh, &mut rng)
+                    .unwrap()
+                    .is_some());
+            }
+        }
         let receipt = tokio::time::timeout(std::time::Duration::from_secs(15), async {
             let receipt = loop {
                 let prepared = inspect()
@@ -2060,6 +2274,56 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
             else {
                 panic!("expected the original joined reply at the founder");
             };
+            // The first mount check opens the projection and the second reads
+            // the saved parent. Each must tell a held mount from a broken one.
+            // The steps below then receive this same frame.
+            if successor.is_none() {
+                for earlier in [0, 1] {
+                    for (fault, expected) in HISTORY_MOUNT_ANSWERS {
+                        let (refused, reached) =
+                            with_history_mount_fault_for_test(fault, earlier, || {
+                                founder_capture().receive_founder_member(
+                                    &founder_receiver,
+                                    &frame,
+                                    &TestArchiveAdmission,
+                                )
+                            });
+                        assert!(reached, "{fault:?} after {earlier} checks");
+                        assert_eq!(
+                            refused.err(),
+                            Some(expected),
+                            "{fault:?} after {earlier} checks"
+                        );
+                    }
+                }
+                for (fault, expected) in HISTORY_MOUNT_ANSWERS {
+                    let (refused, reached) = with_history_mount_fault_for_test(fault, 0, || {
+                        founder_capture().archived_founder_message_projection(
+                            channel, parent, &fresh,
+                        )
+                    });
+                    assert!(reached);
+                    assert_eq!(refused.err(), Some(expected), "{fault:?}");
+                    let (refused, reached) = with_history_mount_fault_for_test(fault, 0, || {
+                        founder_capture().archived_founder_action_page(channel, None, 8, &fresh)
+                    });
+                    assert!(reached);
+                    assert_eq!(refused.err(), Some(expected), "paging, {fault:?}");
+                }
+            }
+            // A short archive account passes in a moment. The answer must say
+            // so, and the same frame must then reach the archive write again.
+            let (busy, reached) = with_spent_archive_account_for_test(|| {
+                founder_capture().receive_founder_member(
+                    &founder_receiver,
+                    &frame,
+                    &TestArchiveAdmission,
+                )
+            });
+            assert!(reached);
+            let busy = busy.unwrap().unwrap();
+            assert_eq!((busy.action, busy.archived), (reply_id, Some(false)));
+            assert!(busy.archive_busy);
             let unsettled = successor == Some(MountedSuccessor::UnsettledCreate);
             if unsettled {
                 crate::store::persistence::governance_layout::joined::shared_history::fail_next_history_wal_write_for_test();
@@ -2071,6 +2335,10 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
             assert_eq!(received.action, reply_id);
             assert_eq!(received.projection_target, reply_id);
             assert_eq!(received.archived, Some(!unsettled));
+            assert!(
+                !received.archive_busy,
+                "a write with an unknown result is not a brief refusal"
+            );
             receipt
         })
         .await
@@ -2123,11 +2391,42 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                 catcoms_replication::chat::GuardedProjection::Held { .. }
             ))
             .unwrap());
+        // The reply is already on the wire. Another user of the mounted row,
+        // or of the outbox account, must not cost the receipt, or the same
+        // reply is sent again.
+        let mut receipt = Some(receipt);
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            assert_eq!(
+                inspect().hold_history_runtime_for_test(|row| {
+                    row.checkpoint_member_publication(&mut receipt, &fresh, &mut rng)
+                }),
+                Err(V2MemberSaveRefusal::Busy)
+            );
+            assert!(receipt.is_some());
+        }
+        #[cfg(windows)]
+        {
+            let pool = inspect().member_outbox_pool_for_test(&view);
+            let spent = spend_checkpoint_credit(&pool);
+            assert_eq!(
+                inspect().checkpoint_member_publication(&mut receipt, &fresh, &mut rng),
+                Err(V2MemberSaveRefusal::Busy)
+            );
+            assert!(receipt.is_some());
+            drop(spent);
+        }
         assert_eq!(
             inspect()
-                .checkpoint_member_publication(receipt, &fresh, &mut rng)
+                .checkpoint_member_publication(&mut receipt, &fresh, &mut rng)
                 .unwrap(),
             1
+        );
+        assert!(receipt.is_none(), "one receipt records one publication");
+        assert_eq!(
+            inspect().checkpoint_member_publication(&mut receipt, &fresh, &mut rng),
+            Err(V2MemberSaveRefusal::Stale),
+            "a spent receipt cannot drive a second checkpoint"
         );
         if successor == Some(MountedSuccessor::ReceiveCapacity) {
             use catcoms_replication::chat::GuardedProjection;
@@ -2226,7 +2525,7 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                 .unwrap();
                 assert_eq!(
                     inspect()
-                        .checkpoint_member_publication(completed, &fresh, &mut rng)
+                        .checkpoint_member_publication(&mut Some(completed), &fresh, &mut rng)
                         .unwrap(),
                     ordinal + 1,
                 );
@@ -2368,7 +2667,7 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                 .unwrap();
                 assert_eq!(
                     inspect()
-                        .checkpoint_member_publication(completed, &fresh, &mut rng)
+                        .checkpoint_member_publication(&mut Some(completed), &fresh, &mut rng)
                         .unwrap(),
                     ordinal + 1,
                 );
@@ -2418,6 +2717,20 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
             .read_founder_member_projection(channel, reply_id, &fresh)
             .unwrap()
             .is_none());
+        if successor.is_none() {
+            for (fault, expected) in ARCHIVE_STEP_ANSWERS {
+                let (refused, reached) = with_display_fault_for_test(fault, || {
+                    founder_capture().archived_founder_action_page(channel, None, 8, &fresh)
+                });
+                assert!(reached, "list, {fault:?}");
+                assert_eq!(refused.err(), Some(expected), "list, {fault:?}");
+                let (refused, reached) = with_display_fault_for_test(fault, || {
+                    founder_capture().archived_founder_message_projection(channel, reply_id, &fresh)
+                });
+                assert!(reached, "body, {fault:?}");
+                assert_eq!(refused.err(), Some(expected), "body, {fault:?}");
+            }
+        }
         let page = founder_capture()
             .archived_founder_action_page(channel, None, 8, &fresh)
             .unwrap()
@@ -2469,8 +2782,16 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                         .unwrap();
                 };
                 let (answer, ()) = tokio::join!(exchange.receive(), serve);
+                // The one request is answered by now. A row that is busy at
+                // this moment leaves the answer with its caller, so the next
+                // try opens the same one and the peer is not asked again.
+                let answer = answer.unwrap();
+                let refused = inspect().hold_history_runtime_for_test(|row| {
+                    row.open_exact_dependency_reply(&view, &answer, &fresh)
+                });
+                assert_eq!(refused.err(), Some(V2MemberSaveRefusal::Busy));
                 let opened = inspect()
-                    .open_dependency_response(&view, answer.unwrap(), &fresh)
+                    .open_exact_dependency_reply(&view, &answer, &fresh)
                     .unwrap();
                 assert_eq!(opened.map(|original| original.action_id_data()), expected);
             }
@@ -2564,7 +2885,7 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                 };
                 assert_eq!(
                     inspect()
-                        .checkpoint_member_publication(receipt, &fresh, &mut rng)
+                        .checkpoint_member_publication(&mut Some(receipt), &fresh, &mut rng)
                         .unwrap(),
                     ordinal + 1
                 );
@@ -2620,6 +2941,26 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                             panic!("addressed founder dependency round {round} did not finish")
                         });
                     let response = response.unwrap();
+                    if round == 1 {
+                        // The same reply must reach the archive write again
+                        // after a short account refused it.
+                        let (busy, reached) = with_spent_archive_account_for_test(|| {
+                            founder_capture().recover_founder_dependency_with_followup(
+                                &receiver,
+                                &response,
+                                true,
+                                &TestArchiveAdmission,
+                            )
+                        });
+                        assert!(reached);
+                        let crate::store::NativeTextFounderFrameOutcome::Retained(busy) =
+                            busy.unwrap()
+                        else {
+                            panic!("a short archive account must not undo the live message");
+                        };
+                        assert_eq!((Some(busy.action), busy.archived), (skipped, Some(false)));
+                        assert!(busy.archive_busy);
+                    }
                     match founder_capture()
                         .recover_founder_dependency_with_followup(
                             &receiver,
@@ -2637,7 +2978,9 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                         crate::store::NativeTextFounderFrameOutcome::Retained(receipt)
                             if round == 1 =>
                         {
-                            assert_eq!(Some(receipt.action), skipped)
+                            assert_eq!(Some(receipt.action), skipped);
+                            assert_eq!(receipt.archived, Some(true));
+                            assert!(!receipt.archive_busy);
                         }
                         _ => panic!("unexpected outcome while restoring the two signed ancestors"),
                     }
@@ -3611,7 +3954,7 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                                 .unwrap().is_some());
                             break;
                         }
-                        third_row().checkpoint_member_publication(receipt, &fresh, &mut third_rng)
+                        third_row().checkpoint_member_publication(&mut Some(receipt), &fresh, &mut third_rng)
                             .unwrap();
                     }).await.expect("the holder selects a post the founder did not receive");
                     selected.push(action);
@@ -5345,6 +5688,15 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                     &third_selection, &another_page, &missing, false, fresh.clone(), &mut third_rng,
                 ), Err(V2MemberSaveRefusal::Stale)));
                 drop(another_page);
+                for (fault, expected) in ARCHIVE_STEP_ANSWERS {
+                    let (refused, reached) = with_display_fault_for_test(fault, || {
+                        third_row().prepare_archive_parent_request_if_needed(
+                            &third_selection, (&page, &missing), (false, true), fresh.clone(), &mut third_rng,
+                        )
+                    });
+                    assert!(reached, "{fault:?}");
+                    assert_eq!(refused.err(), Some(expected), "a missing parent, {fault:?}");
+                }
                 let relay = third_row().prepare_archive_parent_request_if_needed(
                     &third_selection, (&page, &missing), (false, true), fresh.clone(), &mut third_rng,
                 ).unwrap().expect("a missing parent needs the exact archive request");
@@ -5455,7 +5807,7 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                         match send.submit().await {
                             Ok(Some(receipt)) => {
                                 let next = recovered_row()
-                                    .checkpoint_member_publication(receipt, &fresh, &mut history_rng)
+                                    .checkpoint_member_publication(&mut Some(receipt), &fresh, &mut history_rng)
                                     .unwrap();
                                 if next == ordinal + 1 {
                                     break;
@@ -5938,6 +6290,33 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                             .unwrap(),
                         Some(if chain.iter().any(|(id, _)| *id == entry.action) { entry.action } else { created.0 }),
                     );
+                    assert_eq!(third_row().mounted_receive_archive(&third_selection, &fresh), Ok(true));
+                    for (fault, expected) in HISTORY_MOUNT_ANSWERS {
+                        let (refused, reached) = with_history_mount_fault_for_test(fault, 0, || {
+                            third_row().mounted_receive_archive(&third_selection, &fresh)
+                        });
+                        assert!(reached);
+                        assert_eq!(refused, Err(expected), "before a rotation, {fault:?}");
+                        let (refused, reached) = with_history_mount_fault_for_test(fault, 0, || {
+                            third_row().selected_discovered_target(&third_selection, &page, entry.action, &fresh)
+                        });
+                        assert!(reached);
+                        assert_eq!(refused.err(), Some(expected), "a discovered target, {fault:?}");
+                    }
+                    // The sweep repeats a lookup that only met a busy archive.
+                    // Anything else would end the turn and count against the page.
+                    for (fault, expected) in ARCHIVE_STEP_ANSWERS {
+                        let (refused, reached) = with_display_fault_for_test(fault, || {
+                            third_row().selected_discovered_target(&third_selection, &page, entry.action, &fresh)
+                        });
+                        assert!(reached, "{fault:?}");
+                        assert_eq!(refused.err(), Some(expected), "a discovered record, {fault:?}");
+                        let (refused, reached) = with_display_fault_for_test(fault, || {
+                            third_row().selected_archive_target_data(&third_selection, channel, entry.action, &fresh)
+                        });
+                        assert!(reached, "{fault:?}");
+                        assert_eq!(refused.err(), Some(expected), "a saved target, {fault:?}");
+                    }
                     discovered.push((entry.action, entry.ordinal));
                     if discovered.len() == 2 {
                         refuse_late_request(&mut third_rng);
@@ -6735,7 +7114,7 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                 if text == "Original joined message"
             )).unwrap());
             let front = recovered_row()
-                .checkpoint_member_publication(receipt, &live, &mut history_rng)
+                .checkpoint_member_publication(&mut Some(receipt), &live, &mut history_rng)
                 .unwrap();
             assert_eq!(front, ordinal + 1);
             assert_ne!(std::fs::read(&head_path).unwrap(), head);
@@ -6783,7 +7162,7 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
             let original_head = std::fs::read(&head_path).unwrap();
             retire_publication.send_replace(true);
             assert_eq!(
-                recovered_row().checkpoint_member_publication(receipt, &live, &mut history_rng),
+                recovered_row().checkpoint_member_publication(&mut Some(receipt), &live, &mut history_rng),
                 Err(V2MemberSaveRefusal::Cancelled),
             );
             assert_eq!(std::fs::read(&head_path).unwrap(), original_head);
@@ -6792,7 +7171,7 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                 .unwrap().expect("the same Delete remains pending")
                 .submit().await.unwrap().unwrap();
             assert_eq!(
-                recovered_row().checkpoint_member_publication(receipt, &live, &mut history_rng).unwrap(),
+                recovered_row().checkpoint_member_publication(&mut Some(receipt), &live, &mut history_rng).unwrap(),
                 front + 1,
             );
             drop(deleted);
@@ -6857,6 +7236,19 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
         assert!(recovered_row()
             .prepare_member_publication(&selection, fresh.clone(), &mut history_rng)
             .is_err());
+        // A received frame that needs this outbox gets a final answer too.
+        assert_eq!(
+            recovered_row()
+                .read_member_dependency(
+                    &selection,
+                    request().channel,
+                    ActionId::from_bytes([0xb2; 32]),
+                    &fresh,
+                    &mut history_rng,
+                )
+                .err(),
+            Some(V2MemberSaveRefusal::Failed)
+        );
         assert_eq!(std::fs::read(&damaged).unwrap(), b"damaged");
     }
     assert!(selection.is_from_original_vault_cached(&mounted_vault));
@@ -6925,6 +7317,36 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                 .unwrap();
             expected.sort_unstable();
             assert_eq!(page.actions(), &expected);
+            if successor.is_none() {
+                for (fault, expected) in ARCHIVE_STEP_ANSWERS {
+                    let busy = expected == V2MemberSaveRefusal::Busy;
+                    let (refused, reached) = with_display_fault_for_test(fault, || {
+                        original.archived_action_page(channel, None, 8, &fresh)
+                    });
+                    assert!(reached, "list, {fault:?}");
+                    let error = refused.expect_err("the archive step was refused");
+                    assert_eq!(
+                        matches!(error, AppError::ChatV2ArchiveBusy),
+                        busy,
+                        "list, {fault:?}"
+                    );
+                    let (refused, reached) = with_display_fault_for_test(fault, || {
+                        original.archived_message_projection(
+                            channel,
+                            reply_id,
+                            &fresh,
+                            &mut founder_rng,
+                        )
+                    });
+                    assert!(reached, "body, {fault:?}");
+                    let error = refused.expect_err("the archive step was refused");
+                    assert_eq!(
+                        matches!(error, AppError::ChatV2ArchiveBusy),
+                        busy,
+                        "body, {fault:?}"
+                    );
+                }
+            }
             let archived = original
                 .archived_message_projection(channel, reply_id, &fresh, &mut founder_rng)
                 .unwrap()
@@ -6947,6 +7369,43 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                 parents: &[],
                 dependencies: &[],
             };
+            if successor.is_none() {
+                // The lookup selects its founder twice before it reads the
+                // outbox, twice around that read and twice after it. A registry
+                // that is held at any of them asks for a retry.
+                use crate::store::critical_namespaces::native_registry::operational::upgrade_source::owning::SourceWork;
+                for earlier in 0..6 {
+                    let (refused, reached) =
+                        SourceWork::with_held_founder_registry_for_test(earlier, || {
+                            original.lookup_saved_member(&retry, &fresh, &mut founder_rng)
+                        });
+                    assert!(reached, "selection {earlier}");
+                    assert_eq!(
+                        refused,
+                        Err(V2MemberSaveRefusal::Busy),
+                        "selection {earlier}"
+                    );
+                }
+                // A page of the founder's own messages selects it at the same
+                // six points.
+                let latest = MemberHistoryRead::Latest { maximum: 8 };
+                for earlier in 0..6 {
+                    let (refused, reached) =
+                        SourceWork::with_held_founder_registry_for_test(earlier, || {
+                            original.read_own_history(latest, &fresh, &mut founder_rng)
+                        });
+                    assert!(reached, "own page, selection {earlier}");
+                    assert_eq!(
+                        refused.err(),
+                        Some(V2MemberSaveRefusal::Busy),
+                        "own page, selection {earlier}"
+                    );
+                }
+                let page = original
+                    .read_own_history(latest, &fresh, &mut founder_rng)
+                    .unwrap();
+                assert!(!page.items().is_empty());
+            }
             assert_eq!(
                 original
                     .lookup_saved_member(&retry, &fresh, &mut founder_rng)
@@ -7118,12 +7577,65 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                     .unwrap(),
                 action
             );
-            assert_eq!(
-                original
-                    .checkpoint_member_publication(receipt, &fresh, &mut founder_rng)
-                    .unwrap(),
-                ordinal + 1
-            );
+            if successor.is_none() {
+                use crate::store::critical_namespaces::native_registry::operational::upgrade_source::owning::SourceWork;
+                let mut receipt = Some(receipt);
+                // A receipt that was cancelled is refused for good. It stays
+                // in the slot, so the slot alone never promises another try.
+                let (end_sent, ended) = tokio::sync::watch::channel(true);
+                let live = receipt
+                    .as_mut()
+                    .unwrap()
+                    .replace_signal_for_test(RequestCancellation::new(ended, None));
+                let refused =
+                    original.checkpoint_member_publication(&mut receipt, &fresh, &mut founder_rng);
+                assert!(!matches!(
+                    refused,
+                    Ok(_) | Err(AppError::ChatV2RegistryBusy)
+                ));
+                receipt
+                    .as_mut()
+                    .expect("a cancelled receipt stays with its caller")
+                    .replace_signal_for_test(live);
+                drop(end_sent);
+                // The first three selections come before the checkpoint, so the
+                // caller is told to try again and still holds the receipt.
+                for earlier in 0..3 {
+                    let (refused, reached) =
+                        SourceWork::with_held_founder_registry_for_test(earlier, || {
+                            original.checkpoint_member_publication(
+                                &mut receipt,
+                                &fresh,
+                                &mut founder_rng,
+                            )
+                        });
+                    assert!(reached, "selection {earlier}");
+                    assert!(
+                        matches!(refused, Err(AppError::ChatV2RegistryBusy)),
+                        "selection {earlier}"
+                    );
+                    assert!(receipt.is_some(), "selection {earlier}");
+                }
+                // The last one comes after the checkpoint was written. The
+                // receipt is used up, so nothing may promise another try.
+                let (refused, reached) = SourceWork::with_held_founder_registry_for_test(3, || {
+                    original.checkpoint_member_publication(&mut receipt, &fresh, &mut founder_rng)
+                });
+                assert!(reached);
+                assert!(!matches!(
+                    refused,
+                    Ok(_) | Err(AppError::ChatV2RegistryBusy)
+                ));
+                assert!(receipt.is_none());
+            } else {
+                assert_eq!(
+                    original
+                        .checkpoint_member_publication(&mut Some(receipt), &fresh, &mut founder_rng)
+                        .unwrap(),
+                    ordinal + 1
+                );
+            }
+            // Either way the checkpoint is on disk and nothing is owed.
             assert!(original
                 .prepare_member_publication(fresh.clone(), &mut founder_rng)
                 .unwrap()
@@ -7157,14 +7669,42 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                 }
                 (frames.remove(0), frames.remove(0))
             }).await.expect("bounded ordinary subscriber after the founder restarted");
-            assert!(original
-                .receive_member_frame(
+            // A frame that fails authentication must never look worth repeating.
+            assert!(!matches!(
+                original.receive_member_frame(
                     &cold_receiver,
                     &damaged,
                     &TestArchiveAdmission,
                     &mut founder_rng
+                ),
+                Ok(_) | Err(AppError::ChatV2ArchiveBusy | AppError::ChatV2RegistryBusy)
+            ));
+            // This founder's own short account says nothing about the frame.
+            let spent = original.spend_frame_credit_for_test();
+            assert!(matches!(
+                original.receive_member_frame(
+                    &cold_receiver,
+                    &original_frame,
+                    &TestArchiveAdmission,
+                    &mut founder_rng
+                ),
+                Err(AppError::ChatV2ArchiveBusy)
+            ));
+            drop(spent);
+            // An account spent only at the archive write keeps the live message
+            // and asks for the same frame again.
+            let (busy, reached) = with_spent_archive_account_for_test(|| {
+                original.receive_member_frame(
+                    &cold_receiver,
+                    &original_frame,
+                    &TestArchiveAdmission,
+                    &mut founder_rng,
                 )
-                .is_err());
+            });
+            assert!(reached);
+            let busy = busy.unwrap().unwrap();
+            assert_eq!((busy.action, busy.archived), (reply_id, Some(false)));
+            assert!(busy.archive_busy);
             let received = original
                 .receive_member_frame(
                     &cold_receiver,
@@ -7177,6 +7717,7 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
             assert_eq!(received.action, reply_id);
             assert_eq!(received.projection_target, reply_id);
             assert_eq!(received.archived, Some(true));
+            assert!(!received.archive_busy);
             let live = original
                 .read_member_projection(channel, reply_id, &fresh)
                 .unwrap()
@@ -7392,6 +7933,8 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
         probe.subscribe(member_topic).await.unwrap();
         let expected = original.registration_data().0;
         let authorized = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        #[cfg(windows)]
+        let outbox_pool = original.member_outbox_pool_for_test();
         let (vault, sources, recovered_row, authentication) = original
             .into_recovered_native_sources(
                 (
@@ -7474,9 +8017,20 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
         .expect("the original recovered actor submitted to its subscribed peer");
         stop_publication.send_replace(true);
         assert_eq!(
-            capture().checkpoint_founder_member_publication(receipt, &fresh),
+            capture().checkpoint_founder_member_publication(&mut Some(receipt), &fresh),
             Err(V2MemberSaveRefusal::Cancelled),
         );
+        // Nothing of the next attempt is sent yet, so a spent outbox account
+        // only delays it.
+        #[cfg(windows)]
+        {
+            let spent = spend_checkpoint_credit(&outbox_pool);
+            assert!(matches!(
+                capture().prepare_founder_member_publication(fresh.clone()),
+                Err(V2MemberSaveRefusal::Busy)
+            ));
+            drop(spent);
+        }
         let retry = capture()
             .prepare_founder_member_publication(fresh.clone())
             .unwrap()
@@ -7486,9 +8040,22 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
             .unwrap()
             .unwrap()
             .expect("the original actor acknowledged a fresh publication");
+        // A spent outbox account must leave the receipt for the next try.
+        let mut receipt = Some(receipt);
+        #[cfg(windows)]
+        {
+            let spent = spend_checkpoint_credit(&outbox_pool);
+            assert_eq!(
+                capture().checkpoint_founder_member_publication(&mut receipt, &fresh),
+                Err(V2MemberSaveRefusal::Busy)
+            );
+            assert!(receipt.is_some());
+            drop(spent);
+        }
         assert!(capture()
-            .checkpoint_founder_member_publication(receipt, &fresh)
+            .checkpoint_founder_member_publication(&mut receipt, &fresh)
             .is_ok());
+        assert!(receipt.is_none(), "one receipt records one publication");
         assert!(capture()
             .prepare_founder_member_publication(fresh.clone())
             .unwrap()

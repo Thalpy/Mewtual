@@ -73,14 +73,25 @@ pub(super) fn current_policy() -> Result<V2CurrentLayoutPolicy, catcoms_app::App
         CanonicalFilenameInventoryPolicy::new(16, 144 * 1024 * 1024 + 1064)?,
         1024 * 1024 * 1024,
     )?
-    .with_member_outbox(V2MemberOutboxPolicy::new(
+    .with_member_outbox(member_outbox_policy()?)
+}
+
+/// The queue limits come from the store, never from literals here. A copy in this file once
+/// kept shipping half of the documented backlog after the store had raised it.
+fn member_outbox_policy() -> Result<V2MemberOutboxPolicy, catcoms_app::AppError> {
+    V2MemberOutboxPolicy::with_default_quota(
         CriticalCatalogReadPool::new(64 * 1024 * 1024)?,
-        256,
-        256 * 1024 * 1024,
-        1 << 20,
         super::super::server_table::NATIVE_ROWS,
         1024 * 1024 * 1024,
-    )?)
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn shipped_outbox_keeps_the_documented_offline_backlog() {
+    // docs/MESSAGE-FLOW.md and docs/HANDOVER.md promise this number to users.
+    assert_eq!(member_outbox_policy().unwrap().max_pending(), 512);
+    current_policy().expect("the shipped policy funds every native row");
 }
 
 impl Bootstrap {

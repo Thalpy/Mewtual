@@ -161,13 +161,26 @@ fn indexed_archive_exact_cow_append_reopen_audit_and_saved_retry_keep_all_origin
     let (expected, action) = &originals[0];
     let (resealed, bytes) = bundle(action, admission, &mut rng);
     assert_ne!(*expected, resealed);
-    assert_eq!(
-        disk.prepare_save(&KEY, resealed, &bytes, &mut NeverRng, &session, pay())
-            .unwrap()
-            .commit(&disk, &KEY)
-            .unwrap(),
-        *expected
-    );
+    // A reader that holds the gate for a moment must not look like a failed
+    // save, neither while the save is prepared nor when it commits.
+    let reader = disk.gate.try_lock().unwrap();
+    assert!(matches!(
+        disk.prepare_save(&KEY, resealed, &bytes, &mut NeverRng, &session, pay()),
+        Err(AppError::ChatV2ArchiveBusy)
+    ));
+    drop(reader);
+    let mut repeated = disk
+        .prepare_save(&KEY, resealed, &bytes, &mut NeverRng, &session, pay())
+        .unwrap();
+    let reader = disk.gate.try_lock().unwrap();
+    assert!(matches!(
+        repeated.commit(&disk, &KEY),
+        Err(AppError::ChatV2ArchiveBusy)
+    ));
+    assert!(!repeated.has_wal());
+    drop(reader);
+    assert_eq!(repeated.commit(&disk, &KEY).unwrap(), *expected);
+    drop(repeated);
     drop(disk);
     let disk = owner(&path, &pool, SharedHistoryDiskQuota::native()).unwrap();
     for (expected, action) in &originals {

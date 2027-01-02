@@ -376,14 +376,14 @@ impl<R: CryptoRngCore> ReceiverSource<'_, R> {
         if !self
             .store
             .has_mounted_shared_history()
-            .map_err(|_| Refusal::Busy)?
+            .map_err(|error| Refusal::from_store(&error, Refusal::Unavailable))?
         {
             return Err(Refusal::Unavailable);
         }
         let record = self
             .store
             .read_shared_history_record(self.history_scope(page.query.channel), action)
-            .map_err(|_| Refusal::Failed)?;
+            .map_err(|error| Refusal::from_store(&error, Refusal::Failed))?;
         let Some(record) = record else {
             return Ok(None);
         };
@@ -1124,7 +1124,7 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
                     .store
                     .selected_shared_history_target(source.history_scope(channel), action)
                     .map(|value| value.is_some())
-                    .map_err(|_| Refusal::Failed)
+                    .map_err(|error| Refusal::from_store(&error, Refusal::Failed))
             }),
             selection,
             (channel, action),

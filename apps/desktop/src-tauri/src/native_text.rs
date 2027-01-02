@@ -213,6 +213,9 @@ pub(super) struct Registry {
     invite_preview_now: AtomicU64,
     #[cfg(test)]
     send_final_edge: StdMutex<Option<Arc<tests::AdmissionBarrier>>>,
+    /// After a save and before its receipt is read back.
+    #[cfg(test)]
+    send_receipt_edge: StdMutex<Option<Arc<tests::AdmissionBarrier>>>,
     #[cfg(test)]
     send_preparation_busy: tokio::sync::Notify,
     #[cfg(test)]
@@ -424,6 +427,8 @@ impl Default for Registry {
             invite_preview_now: AtomicU64::new(0),
             #[cfg(test)]
             send_final_edge: StdMutex::new(None),
+            #[cfg(test)]
+            send_receipt_edge: StdMutex::new(None),
             #[cfg(test)]
             send_preparation_busy: tokio::sync::Notify::new(),
             #[cfg(test)]

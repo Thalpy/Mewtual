@@ -158,6 +158,11 @@ pub struct NativeTextFounderArchiveInventory {
 }
 
 impl NativeTextFounderArchiveInventory {
+    /// Wait in line for the shared archive slot. The caller limits the wait.
+    pub async fn admit(&mut self) -> Result<(), TransportError> {
+        self.exchange.admit(&self.scope.signal).await
+    }
+
     /// The wire wait retains the exact grant, scope and original payment.
     pub async fn receive(self) -> Result<NativeTextFounderArchiveInventoryReply, TransportError> {
         let signal = self.scope.signal.clone().retain_custody(self.fee.clone());

@@ -263,13 +263,22 @@ pub(super) const LOSS_HINT_QUEUE_BYTES: usize =
 #[derive(Default)]
 pub(super) struct HistoryLossHints {
     pending: VecDeque<HistoryLossHint>,
+    unnamed: receiving::UnnamedLoss,
 }
 
 impl HistoryLossHints {
+    pub(super) fn observe_unnamed(&mut self) {
+        self.unnamed.note();
+    }
+
     pub(super) fn observe(&mut self, publisher: PeerId, now: u64) {
-        if self.pending.len() == MAX_NATIVE_HISTORY_PEERS
-            || self.pending.iter().any(|(peer, _)| *peer == publisher)
-        {
+        if self.pending.iter().any(|(peer, _)| *peer == publisher) {
+            return;
+        }
+        if self.pending.len() == MAX_NATIVE_HISTORY_PEERS {
+            // Invented publishers can fill this queue before the worker drops
+            // them. Count the loss instead of forgetting it.
+            self.unnamed.note();
             return;
         }
         // One fixed allocation follows the original paid worker. Repeats
@@ -278,6 +287,56 @@ impl HistoryLossHints {
             self.pending = VecDeque::with_capacity(MAX_NATIVE_HISTORY_PEERS);
         }
         self.pending.push_back((publisher, now));
+    }
+
+    /// Make room in a full queue and answer the noted losses. The resting
+    /// own-outbox sweep of a named publisher, or of every contact after an
+    /// unnamed loss, then starts within the ordinary retry delay. This changes
+    /// only when sweeps run, not which contacts may be asked.
+    ///
+    /// `in_flight` names the own-outbox sweeps that a task holds, which are
+    /// missing from `peers`.
+    ///
+    /// A publisher that is not a contact yet normally keeps its hint for a
+    /// while, since its approval may be on the way. In a full queue it would
+    /// instead keep out a contact that is already approved.
+    fn relieve(
+        &mut self,
+        peers: &mut VecDeque<PeerSweep>,
+        now: u64,
+        candidates: &[PeerId],
+        in_flight: impl IntoIterator<Item = PeerId>,
+    ) {
+        if self.pending.len() == MAX_NATIVE_HISTORY_PEERS {
+            self.pending.retain(|(peer, _)| candidates.contains(peer));
+        }
+        let soon = now.saturating_add(RETRY_MS);
+        if self.unnamed.take_due(now) {
+            for sweep in peers.iter_mut().filter(|sweep| !sweep.archive) {
+                if sweep.page.is_none() {
+                    sweep.due = sweep.due.min(soon);
+                } else {
+                    self.observe(sweep.peer, now);
+                }
+            }
+            // A running sweep may already be past the lost message. A named
+            // hint waits for that sweep to end.
+            for peer in in_flight {
+                self.observe(peer, now);
+            }
+        }
+        for sweep in peers.iter_mut() {
+            let hinted = !sweep.archive
+                && sweep.page.is_none()
+                && candidates.contains(&sweep.peer)
+                && self.pending.iter().any(|(peer, _)| *peer == sweep.peer);
+            // One contact can sign endless losses. Beyond this limit its hint
+            // only gives its next ordinary sweep a better place in the queue.
+            if hinted && soon < sweep.due && now >= sweep.next_early {
+                sweep.due = soon;
+                sweep.next_early = now.saturating_add(RESCAN_MS);
+            }
+        }
     }
 
     fn schedule<T>(
@@ -304,6 +363,17 @@ impl HistoryLossHints {
             .and_then(|index| self.pending.remove(index));
         (result, consumed)
     }
+}
+
+/// Every peer whose own outbox this row may already read. A founder known only
+/// through Discovery is approved for that and no more, so it is missing from
+/// the ordinary candidates, which also open the archive lane. Loss hints only
+/// reorder due own-outbox sweeps, so they must see the founder too. Leaving it
+/// out expired each hint for the founder's messages without a turn. Never use
+/// this list to create an archive sweep or to approve a peer.
+fn own_outbox_candidates(candidates: &[PeerId], founder_outbox: Option<PeerId>) -> Vec<PeerId> {
+    let founder = founder_outbox.filter(|founder| !candidates.contains(founder));
+    candidates.iter().copied().chain(founder).collect()
 }
 
 /// One hinted own-outbox turn may overtake the ordinary discovery queue.
@@ -614,6 +684,8 @@ impl ArchiveAncestry {
 struct PeerSweep {
     peer: PeerId,
     archive: bool,
+    /// From this time a named loss may again bring this sweep forward.
+    next_early: u64,
     page: Option<Arc<NativeTextJoinedHistoryPage>>,
     next_entry: usize,
     deferred: bool,
@@ -633,6 +705,7 @@ impl PeerSweep {
         Self {
             peer,
             archive,
+            next_early: 0,
             page: None,
             next_entry: 0,
             deferred: false,
@@ -718,7 +791,7 @@ impl PeerSweep {
         }
     }
 
-    fn observe_replay(&mut self, outcome: ReplayOutcome) -> Option<ActionId> {
+    fn observe_replay(&mut self, outcome: ReplayOutcome) -> Option<ExactNotice> {
         match outcome {
             ReplayOutcome::Missing(action, proof) => {
                 #[cfg(test)]
@@ -730,7 +803,7 @@ impl PeerSweep {
                 #[cfg(test)]
                 eprintln!("chat history worker selected an exact original");
                 self.finish_original(true);
-                Some(target)
+                Some(ExactNotice::Received(target))
             }
             ReplayOutcome::Empty => {
                 self.holder_archive_empty();
@@ -741,8 +814,32 @@ impl PeerSweep {
             ReplayOutcome::Refetch => None,
             ReplayOutcome::Deferred(notice) => {
                 self.finish_original(false);
-                notice
+                notice.map(ExactNotice::Received)
             }
+        }
+    }
+}
+
+/// What the window should read again after an exact turn. The two kinds are told
+/// apart here because the window looks for them in different places.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExactNotice {
+    /// A peer confirmed a copy of this message of the user's own.
+    Own(ActionId),
+    /// This received message was selected or changed.
+    Received(ActionId),
+}
+
+impl ExactNotice {
+    async fn send<R: tauri::Runtime>(
+        self,
+        app: &tauri::AppHandle<R>,
+        state: &AppState,
+        source: &Source,
+    ) {
+        match self {
+            Self::Own(create) => source.notify_own(app, state, create).await,
+            Self::Received(target) => source.notify_received(app, state, Some(target)).await,
         }
     }
 }
@@ -751,7 +848,7 @@ type ExactTurn = (
     PeerSweep,
     Option<ParkedOriginal>,
     Suspended,
-    Option<ActionId>,
+    Option<ExactNotice>,
 );
 
 fn spawn_exact_turn<F>(tasks: &mut JoinSet<ExactTurn>, turn: F)
@@ -806,7 +903,7 @@ pub(super) async fn recover<R: tauri::Runtime>(
     // lane has its own paid lower slot and retains the original route.
     let mut inventory = JoinSet::new();
     let mut inventory_peer = None;
-    let mut exact = JoinSet::new();
+    let mut exact = JoinSet::<ExactTurn>::new();
     let mut exact_peer = None;
     let mut review_schedule = ReviewPollSchedule::new(SystemClock.monotonic_ms());
     let mut review_contact = None;
@@ -858,8 +955,8 @@ pub(super) async fn recover<R: tauri::Runtime>(
                     continue;
                 }
                 peers.push_back(sweep);
-                if let Some(target) = notice {
-                    source.notify_received(app, &state, Some(target)).await;
+                if let Some(notice) = notice {
+                    notice.send(app, &state, source).await;
                 }
             }
         }
@@ -912,15 +1009,15 @@ pub(super) async fn recover<R: tauri::Runtime>(
             if let Some(outcome) = resume_entry(&state, source, &mut parked, &mut suspended).await {
                 let notice = finish_replay(&mut sweep, parked.take(), &mut suspended, outcome);
                 peers.push_back(sweep);
-                if let Some(target) = notice {
+                if let Some(notice) = notice {
                     #[cfg(test)]
                     let notify_started = SystemClock.monotonic_ms();
-                    source.notify_received(app, &state, Some(target)).await;
+                    notice.send(app, &state, source).await;
                     #[cfg(test)]
                     {
                         let elapsed = SystemClock.monotonic_ms().saturating_sub(notify_started);
                         if elapsed >= 100 {
-                            eprintln!("chat history notice for {target:?} took {elapsed} ms");
+                            eprintln!("chat history notice {notice:?} took {elapsed} ms");
                         }
                     }
                 }
@@ -940,6 +1037,7 @@ pub(super) async fn recover<R: tauri::Runtime>(
             continue;
         };
         let founder_outbox = row.founder_own_history_peer();
+        let hint_candidates = own_outbox_candidates(&candidates, founder_outbox);
         peers.retain(|sweep| {
             let approved = candidates.contains(&sweep.peer)
                 || (!sweep.archive && founder_outbox == Some(sweep.peer));
@@ -952,7 +1050,7 @@ pub(super) async fn recover<R: tauri::Runtime>(
         let now = SystemClock.monotonic_ms();
         if loss_retry
             .as_ref()
-            .is_some_and(|retry| !retry.is_current(now, &candidates))
+            .is_some_and(|retry| !retry.is_current(now, &hint_candidates))
         {
             loss_retry = None;
         }
@@ -973,6 +1071,13 @@ pub(super) async fn recover<R: tauri::Runtime>(
             {
                 peers.push_back(PeerSweep::new(peer, archive));
             }
+        }
+        if let Ok(mut hints) = source.history_loss.lock() {
+            let in_flight = [inventory_peer, exact_peer]
+                .into_iter()
+                .flatten()
+                .filter_map(|(peer, archive): (PeerId, bool)| (!archive).then_some(peer));
+            hints.relieve(&mut peers, now, &hint_candidates, in_flight);
         }
         let can_open_page = peers.iter().filter(|sweep| sweep.page.is_some()).count()
             + usize::from(exact_peer.is_some())
@@ -1006,7 +1111,7 @@ pub(super) async fn recover<R: tauri::Runtime>(
                     &peers,
                     now,
                     can_open_page,
-                    &candidates,
+                    &hint_candidates,
                     owe_ordinary_discovery,
                 )
                 .is_some()
@@ -1020,9 +1125,9 @@ pub(super) async fn recover<R: tauri::Runtime>(
         {
             source.history_loss.lock().ok().and_then(|mut hints| {
                 let (selected, _noted) =
-                    hints.schedule(&peers, now, can_open_page, &candidates, |hint| {
+                    hints.schedule(&peers, now, can_open_page, &hint_candidates, |hint| {
                         take_loss_before_maintenance(
-                            &peers, now, can_open_page, &candidates, hint,
+                            &peers, now, can_open_page, &hint_candidates, hint,
                             &mut owe_ordinary_discovery, &mut exact_turns,
                         )
                     });
@@ -1150,7 +1255,7 @@ pub(super) async fn recover<R: tauri::Runtime>(
                         &peers,
                         now,
                         can_open_page,
-                        &candidates,
+                        &hint_candidates,
                         owe_ordinary_discovery,
                     )
                 }) {
@@ -1158,13 +1263,13 @@ pub(super) async fn recover<R: tauri::Runtime>(
                     index = retry;
                 } else if let Ok(mut hints) = source.history_loss.lock() {
                     let (next, _resolved) =
-                        hints.schedule(&peers, now, can_open_page, &candidates, |hint| {
+                        hints.schedule(&peers, now, can_open_page, &hint_candidates, |hint| {
                             prefer_loss_discovery(
                                 index,
                                 &peers,
                                 now,
                                 can_open_page,
-                                &candidates,
+                                &hint_candidates,
                                 hint,
                                 &mut owe_ordinary_discovery,
                             )
@@ -1464,7 +1569,7 @@ async fn turn_exact(
     parked: &mut Option<ParkedOriginal>,
     suspended: &mut Suspended,
     resume_only: bool,
-) -> Option<ActionId> {
+) -> Option<ExactNotice> {
     let page = sweep.page.clone()?;
     let Some(action) = page.action_at(sweep.next_entry) else {
         // The verified page may retire between the scheduler and this
@@ -1569,9 +1674,9 @@ async fn turn_exact(
         );
     }
     match fetched {
-        Some(EntryResult::Copy(notice)) => {
+        Some(EntryResult::Copy(confirmed)) => {
             sweep.finish_original(true);
-            return notice;
+            return confirmed.map(ExactNotice::Own);
         }
         Some(EntryResult::Covered(count)) => {
             for _ in 0..count.get() {
@@ -1599,7 +1704,11 @@ async fn turn_exact(
             if let Some(ancestry) = &mut sweep.ancestry {
                 ancestry.requests -= 1;
             }
-            sweep.due = now.saturating_add(TURN.as_millis() as u64);
+            // Read the clock again. Preparing the entry can take longer than a
+            // turn on a slow machine, and the pause would already be over.
+            sweep.due = SystemClock
+                .monotonic_ms()
+                .saturating_add(TURN.as_millis() as u64);
         }
         // Start bounded local replay on the same exact task. If it yields,
         // the main loop retains the original reply or staged proof.
@@ -1617,7 +1726,7 @@ fn finish_replay(
     work: Option<ParkedOriginal>,
     suspended: &mut Suspended,
     outcome: ReplayOutcome,
-) -> Option<ActionId> {
+) -> Option<ExactNotice> {
     let missing = matches!(&outcome, ReplayOutcome::Missing(..));
     let prior_entry = sweep.next_entry;
     let requested = if missing {
@@ -1920,6 +2029,8 @@ enum Fetch {
 
 #[cfg_attr(test, derive(Debug))]
 enum EntryResult {
+    /// A peer's copy was checked. It names the user's own message if the copy
+    /// was not known before.
     Copy(Option<ActionId>),
     Covered(std::num::NonZeroUsize),
     Deferred,
@@ -1978,6 +2089,13 @@ async fn fetch_entry(
             .copies
             .probe(channel, action, admission, SystemClock.monotonic_ms())
     });
+    // No request left this device and the entry is tried again soon.
+    let locally_busy = move || {
+        if let Some(probe) = copy_probe {
+            source.member_work().copies.give_back(probe);
+        }
+        Some(EntryResult::LocallyBusy)
+    };
     let covered_prefix = covered_prefix.filter(|start| {
         !holder.is_some_and(|admission| {
             (1..=2)
@@ -2073,7 +2191,7 @@ async fn fetch_entry(
     let Some(fetch) = fetched else {
         #[cfg(test)]
         eprintln!("chat history exact fetch could not use its original row");
-        return Some(EntryResult::LocallyBusy);
+        return locally_busy();
     };
     let prepared_at = SystemClock.monotonic_ms();
     #[cfg(test)]
@@ -2098,7 +2216,7 @@ async fn fetch_entry(
         Err(V2MemberSaveRefusal::Busy) => {
             #[cfg(test)]
             eprintln!("chat history exact fetch preparation was busy");
-            return Some(EntryResult::LocallyBusy);
+            return locally_busy();
         }
         Err(failure) => {
             #[cfg(test)]
@@ -2133,7 +2251,7 @@ async fn fetch_entry(
     if matches!(&requested, Ok(Err(TransportError::Busy))) {
         #[cfg(test)]
         eprintln!("chat history exact fetch transport was busy");
-        return Some(EntryResult::LocallyBusy);
+        return locally_busy();
     }
     #[cfg(test)]
     let probe = state
@@ -2983,6 +3101,119 @@ mod tests {
         assert_eq!(hints.pending.back().copied(), last);
     }
 
+    /// Anyone who can publish on the topic can sign with fresh keys. That must
+    /// not switch off recovery for the members the row really knows.
+    #[test]
+    fn invented_publishers_cannot_hide_a_real_members_loss() {
+        let real = PeerId::from_u64(5_000);
+        let candidates = [real];
+        let mut peers = VecDeque::from([PeerSweep::new(real, false), PeerSweep::new(real, true)]);
+        for sweep in &mut peers {
+            sweep.due = RESCAN_MS;
+        }
+        let mut hints = HistoryLossHints::default();
+        for seed in 1..=MAX_NATIVE_HISTORY_PEERS as u64 {
+            hints.observe(PeerId::from_u64(seed), 0);
+        }
+        hints.observe(real, 0);
+        hints.relieve(&mut peers, 0, &candidates, None);
+        // The own outbox comes forward. The archive list keeps its own pace.
+        assert_eq!((peers[0].due, peers[1].due), (RETRY_MS, RESCAN_MS));
+        // The invented keys are gone, so the next loss has its own hint.
+        assert!(hints.pending.is_empty());
+        hints.observe(real, 1);
+        assert_eq!(hints.pending.front(), Some(&(real, 1)));
+        // That named hint has its own schedule, so take it out of the way.
+        hints.pending.clear();
+
+        // A lasting flood cannot ask for sweeps faster than one per interval,
+        // and a loss inside that interval is still answered afterwards.
+        peers[0].due = 90_000;
+        hints.observe_unnamed();
+        hints.relieve(&mut peers, RESCAN_MS - 1, &candidates, None);
+        assert_eq!(peers[0].due, 90_000);
+        hints.relieve(&mut peers, RESCAN_MS, &candidates, None);
+        assert_eq!(peers[0].due, RESCAN_MS + RETRY_MS);
+
+        // A queue full of real contacts keeps every one of them.
+        let known: Vec<_> = (1..=MAX_NATIVE_HISTORY_PEERS as u64)
+            .map(PeerId::from_u64)
+            .collect();
+        let mut hints = HistoryLossHints::default();
+        for peer in &known {
+            hints.observe(*peer, 0);
+        }
+        hints.relieve(&mut peers, 0, &known, None);
+        assert_eq!(hints.pending.len(), known.len());
+    }
+
+    /// A lost frame with a known publisher must not wait longer than one that
+    /// named nobody, and one contact cannot use it to ask for endless sweeps.
+    #[test]
+    fn a_named_loss_brings_one_resting_outbox_forward_once_per_interval() {
+        let peer = PeerId::from_u64;
+        let candidates = [peer(1), peer(2)];
+        let mut peers = VecDeque::from([
+            PeerSweep::new(peer(1), false),
+            PeerSweep::new(peer(1), true),
+            PeerSweep::new(peer(2), false),
+        ]);
+        for sweep in &mut peers {
+            sweep.due = RESCAN_MS;
+        }
+        let dues = |peers: &VecDeque<PeerSweep>| [0, 1, 2].map(|index: usize| peers[index].due);
+        let mut hints = HistoryLossHints::default();
+        // A publisher that is no contact changes nothing.
+        hints.observe(peer(9), 0);
+        hints.relieve(&mut peers, 0, &candidates, None);
+        assert_eq!(dues(&peers), [RESCAN_MS; 3]);
+
+        hints.observe(peer(1), 0);
+        // The hint stays queued until its turn, and later ticks do not move it.
+        for now in [0, 1_000] {
+            hints.relieve(&mut peers, now, &candidates, None);
+            assert_eq!(dues(&peers), [RETRY_MS, RESCAN_MS, RESCAN_MS]);
+        }
+
+        // That sweep ran and rests again while more frames are lost.
+        hints.pending.clear();
+        peers[0].due = 90_000;
+        hints.observe(peer(1), RETRY_MS);
+        for now in [RETRY_MS, RESCAN_MS - 1] {
+            hints.relieve(&mut peers, now, &candidates, None);
+            assert_eq!(peers[0].due, 90_000);
+        }
+        hints.relieve(&mut peers, RESCAN_MS, &candidates, None);
+        assert_eq!(peers[0].due, RESCAN_MS + RETRY_MS);
+    }
+
+    /// The page on its way back may be older than the lost message.
+    #[test]
+    fn an_unnamed_loss_is_remembered_for_a_contact_whose_inventory_is_in_flight() {
+        let peer = PeerId::from_u64;
+        let candidates = [peer(1), peer(2)];
+        let mut peers = VecDeque::from([PeerSweep::new(peer(2), false)]);
+        peers[0].due = RESCAN_MS;
+        let mut hints = HistoryLossHints::default();
+        // A whole queue of frames can lose its carrier at once. One answer
+        // covers them all.
+        for _ in 0..8 {
+            hints.observe_unnamed();
+        }
+        hints.relieve(&mut peers, 0, &candidates, Some(peer(1)));
+        assert_eq!(peers[0].due, RETRY_MS);
+        assert_eq!(hints.pending, [(peer(1), 0)]);
+
+        // Its request returned after a second and the sweep went to rest.
+        let mut returned = PeerSweep::new(peer(1), false);
+        returned.due = 1_000 + RESCAN_MS;
+        peers.push_back(returned);
+        hints.relieve(&mut peers, 1_000, &candidates, None);
+        assert_eq!(peers[1].due, 1_000 + RETRY_MS);
+        // The other contact was already answered.
+        assert_eq!(peers[0].due, RETRY_MS);
+    }
+
     #[test]
     fn one_loss_hint_advances_an_approved_outbox_without_resetting_fairness() {
         use catcoms_rt::PeerId;
@@ -3158,6 +3389,60 @@ mod tests {
         assert!(!LossInventoryRetry::consume_if_selected(
             &mut retry, &peers[2], due
         ));
+    }
+
+    /// A founder known only through Discovery offers its own outbox. It is no
+    /// ordinary candidate, but its lost messages need the same early turn.
+    #[test]
+    fn a_founder_known_only_by_its_own_outbox_keeps_its_loss_turn() {
+        let peer = PeerId::from_u64;
+        let founder = peer(9);
+        let members = [peer(1), peer(2)];
+        let candidates = own_outbox_candidates(&members, Some(founder));
+        assert_eq!(candidates, [peer(1), peer(2), founder]);
+        assert_eq!(
+            own_outbox_candidates(&candidates, Some(founder)),
+            candidates
+        );
+        assert_eq!(own_outbox_candidates(&members, None), members);
+
+        let mut peers = VecDeque::from([
+            PeerSweep::new(peer(1), false),
+            PeerSweep::new(peer(2), false),
+            PeerSweep::new(founder, false),
+        ]);
+        // An aged hint survives until the founder's sweep is really due.
+        let mut hints = HistoryLossHints::default();
+        hints.observe(founder, 0);
+        peers[2].due = RESCAN_MS + 1;
+        let mut owe = false;
+        let mut take = |hints: &mut HistoryLossHints, now| {
+            hints
+                .schedule(&peers, now, true, &candidates, |hint| {
+                    prefer_loss_discovery(0, &peers, now, true, &candidates, hint, &mut owe)
+                })
+                .0
+        };
+        assert_eq!(take(&mut hints, RESCAN_MS), (0, false));
+        assert_eq!(take(&mut hints, RESCAN_MS + 1), (2, true));
+
+        // The one retry after a timed out inventory applies to it as well.
+        let mut retry = None;
+        LossInventoryRetry::record_timeout(&mut retry, &peers[2], RESCAN_MS);
+        let retry = retry.unwrap();
+        let due = peers[2].due;
+        assert!(retry.is_current(due, &candidates));
+        assert_eq!(
+            retry.preferred_index(&peers, due, true, &candidates, false),
+            Some(2)
+        );
+
+        // The hint opens no archive lane, even with the founder in the list.
+        let archive = VecDeque::from([PeerSweep::new(founder, true)]);
+        assert_eq!(
+            eligible_loss_discovery(&archive, due, true, &candidates, founder),
+            None
+        );
     }
 
     #[test]

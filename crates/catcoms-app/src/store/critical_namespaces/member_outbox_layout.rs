@@ -176,10 +176,12 @@ impl std::fmt::Debug for V2MemberOutboxPolicy {
 /// value that the supported save path can simultaneously retain for it. `refresh_prepared`
 /// can recover an owner while its cell still holds an old prepared append (6+6 MiB today);
 /// it drops lookup payment before recovery and old append payment before replacement.
-/// The existing work allowance below (17 MiB today) covers that real overlap. It also
-/// inventories publication/checkpoint work, which is NOT yet connected to these cells.
-/// Before connecting it, recalculate all overlaps: recovery and prepared append are not
-/// mutually exclusive, and this formula is not proof that future combined work fits.
+/// The existing work allowance below (17 MiB today) covers that real overlap.
+///
+/// Publication shares these cells. A checkpoint beside a parked append needs 15 MiB (append 6,
+/// checkpoint 4, debt 5) and fits. If the owner must ALSO recover the total is 21 MiB, so a
+/// pool of exactly this minimum can refuse that attempt with `Payment` and succeed on a later
+/// one, once the append is dropped. Recalculate all overlaps before adding more work here.
 const fn per_context_requirement() -> usize {
     let open_or_append = if MEMBER_OUTBOX_RECOVERY_FEE > MEMBER_OUTBOX_APPEND_FEE {
         MEMBER_OUTBOX_RECOVERY_FEE

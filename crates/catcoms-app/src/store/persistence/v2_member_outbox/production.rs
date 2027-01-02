@@ -258,19 +258,22 @@ impl MemberOutboxMount {
     }
 
     /// The cell of `context`, creating it (bounded by the policy, paid first) if this mount
-    /// has none yet. Cells are never removed during the mount's life.
+    /// has none yet. Cells are never removed during the mount's life. A short account is
+    /// reported as `Payment`, so a caller can tell it from a lasting refusal.
     pub(in crate::store) fn cell(
         &self,
         context: MemberOutboxContextId,
-    ) -> Result<Arc<MemberContextCell>, AppError> {
+    ) -> Result<Arc<MemberContextCell>, MemberOutboxError> {
         let mut cells = self.cells.lock().map_err(|_| refused())?;
         if let Some(cell) = cells.iter().find(|cell| cell.context == context) {
             return Ok(cell.clone());
         }
         if cells.len() >= self.max_contexts {
-            return Err(refused());
+            return Err(refused().into());
         }
-        let slot = self.pay(MEMBER_OUTBOX_SLOT_FEE)?;
+        let slot = self
+            .pay(MEMBER_OUTBOX_SLOT_FEE)
+            .map_err(|_| MemberOutboxRefusal::Payment)?;
         let cell = Arc::new(MemberContextCell {
             context,
             state: Mutex::new(MemberContextState::default()),
@@ -553,45 +556,83 @@ impl MemberOutboxMount {
         .map(Option::flatten)
     }
 
+    /// Record that the front of the outbox was submitted.
+    ///
+    /// This deliberately runs while the NEXT message is parked as `Prepared` or `Unresolved`.
+    /// A full outbox parks the message it had to refuse, and only a checkpoint can free the
+    /// slot that message waits for. Refusing here would leave each waiting on the other, with
+    /// the front message sent again and again.
+    ///
+    /// The parked original is safe because a checkpoint never touches custody, never changes
+    /// `next_ordinal`, and never removes a token or action row:
+    /// * `Prepared` names the head it was sealed against. Once the head moves,
+    ///   `admissible_by` and `admit` refuse it before any IO, and `refresh_prepared` seals the
+    ///   SAME original again. The old seal was never written, so it leaves nothing behind.
+    /// * `Unresolved` is looked up by its own token before it is sealed again. If its save did
+    ///   commit, that entry is found whether or not it has been published since.
+    ///
+    /// `with_existing_outbox` still refuses a `Running` save and first recovers an owner whose
+    /// last write is uncertain. Membership changes need the stricter
+    /// [`Self::require_quiescent_for_add`]: they move the governing prefix, not just the head.
+    ///
+    /// `batch` is the only record that transport accepted the message, so a momentary refusal
+    /// must not destroy it. On return the slot still holds it only when nothing was written AND
+    /// a later try can pass: an occupied cell, a running save or a missing payment. Success and
+    /// every other refusal leave the slot empty. The batch is moved out before the first write,
+    /// so it can never reach a second save, not even when that write's outcome is uncertain.
     pub(in crate::store) fn checkpoint_publication_debt(
         &self,
         store: &ServerStore,
         context: MemberOutboxContextData,
         key: &[u8; 32],
-        batch: MemberDebtBatch,
+        batch: &mut Option<MemberDebtBatch>,
         rng: &mut dyn CryptoRngCore,
         is_current: impl Fn() -> bool,
     ) -> Result<MemberCheckpointSaved, MemberOutboxError> {
-        if !is_current() {
-            return Err(MemberOutboxRefusal::Stale.into());
-        }
-        let payment = self
-            .pay(MEMBER_OUTBOX_CHECKPOINT_FEE)
-            .map_err(|_| MemberOutboxRefusal::Payment)?;
-        self.with_existing_outbox(store, context, key, rng, |state, rng| {
-            // A checkpoint changes the selected parent. Keep a parked or
-            // unresolved original's save transition and retry path intact.
-            if matches!(
-                state.custody,
-                Some(MemberOriginalCustody::Prepared(_) | MemberOriginalCustody::Unresolved { .. })
-            ) {
-                return Err(MemberOutboxRefusal::Busy.into());
-            }
-            let prepared = state
-                .owner
-                .as_ref()
-                .ok_or(MemberOutboxRefusal::Incomplete)?
-                .prepare_checkpoint(key, batch, rng, payment)
-                .map_err(|returned| returned.error)?;
-            if !is_current() {
+        let result = (|| -> Result<MemberCheckpointSaved, MemberOutboxError> {
+            if batch.is_none() || !is_current() {
                 return Err(MemberOutboxRefusal::Stale.into());
             }
-            let owner = state.owner.take().ok_or(MemberOutboxRefusal::Incomplete)?;
-            let run = prepared.run(owner, store._session.retain_for_physical_work());
-            state.owner = Some(run.owner);
-            run.outcome
-        })?
-        .ok_or_else(|| MemberOutboxRefusal::Incomplete.into())
+            let payment = self
+                .pay(MEMBER_OUTBOX_CHECKPOINT_FEE)
+                .map_err(|_| MemberOutboxRefusal::Payment)?;
+            self.with_existing_outbox(store, context, key, rng, |state, rng| {
+                let owner = state
+                    .owner
+                    .as_ref()
+                    .ok_or(MemberOutboxRefusal::Incomplete)?;
+                let debt = batch.take().ok_or(MemberOutboxRefusal::Stale)?;
+                let prepared = match owner.prepare_checkpoint(key, debt, rng, payment) {
+                    Ok(prepared) => prepared,
+                    Err(returned) => {
+                        // Preparation writes nothing and hands the batch back unchanged.
+                        let returned = *returned;
+                        *batch = Some(returned.batch);
+                        return Err(returned.error);
+                    }
+                };
+                if !is_current() {
+                    return Err(MemberOutboxRefusal::Stale.into());
+                }
+                let owner = state.owner.take().ok_or(MemberOutboxRefusal::Incomplete)?;
+                let run = prepared.run(owner, store._session.retain_for_physical_work());
+                state.owner = Some(run.owner);
+                run.outcome
+            })?
+            .ok_or_else(|| MemberOutboxRefusal::Incomplete.into())
+        })();
+        let momentary = matches!(
+            &result,
+            Err(MemberOutboxError::Refused(
+                MemberOutboxRefusal::Busy
+                    | MemberOutboxRefusal::NeedsRecovery
+                    | MemberOutboxRefusal::Payment
+            ))
+        );
+        if !momentary {
+            drop(batch.take());
+        }
+        result
     }
 
     /// Use under the original row's exclusive runtime after checking that
@@ -689,7 +730,11 @@ impl ServerStore {
             return Ok(mount.clone());
         }
         policy.require_capacity()?;
-        let fee = policy.pool.try_reserve(MEMBER_OUTBOX_MOUNT_FEE)?;
+        // Nothing is installed yet, so a short account is worth another try. This is not
+        // `ChatV2RegistryBusy`: a recovered founder's checkpoint keeps that for a kept receipt.
+        let fee = policy
+            .pool
+            .try_reserve_classified(MEMBER_OUTBOX_MOUNT_FEE, || AppError::ChatV2ArchiveBusy)?;
         fee.validate(&policy.pool, MEMBER_OUTBOX_MOUNT_FEE)?;
         let capability = self
             .member_outbox_layout

@@ -202,8 +202,10 @@ impl NativeTextColdFounderSource {
         rng: &mut impl CryptoRngCore,
     ) -> Result<MemberHistoryPage, V2MemberSaveRefusal> {
         use V2MemberSaveRefusal as Refusal;
+        // A page is only read here, so a registry or account that another job
+        // uses for a moment asks for another try, as in the lookup below.
         self.require_recovered_checkpoint(caller)
-            .map_err(|_| Refusal::Stale)?;
+            .map_err(|error| Refusal::from_store(&error, Refusal::Stale))?;
         let result = self
             .work
             .with_recovered_founder_layout(&self.selection, &self.source, |layout, _| {
@@ -214,9 +216,9 @@ impl NativeTextColdFounderSource {
                     ),
                 )
             })
-            .map_err(|_| Refusal::Unavailable)?;
+            .map_err(|error| Refusal::from_store(&error, Refusal::Unavailable))?;
         self.require_recovered_checkpoint(caller)
-            .map_err(|_| Refusal::Stale)?;
+            .map_err(|error| Refusal::from_store(&error, Refusal::Stale))?;
         result
     }
 
@@ -236,8 +238,10 @@ impl NativeTextColdFounderSource {
             Ok(())
         };
         require_caller()?;
+        // Every step here is a read, so a registry or mount that another job
+        // holds for a moment asks for a retry instead of ending the send.
         self.require_recovered_checkpoint(caller)
-            .map_err(|_| Refusal::Stale)?;
+            .map_err(|error| Refusal::from_store(&error, Refusal::Stale))?;
         let context = self.outbox_context().map_err(|_| Refusal::Stale)?;
         let original = &self.source;
         let founder = original
@@ -263,10 +267,10 @@ impl NativeTextColdFounderSource {
                     rng,
                 ))
             })
-            .map_err(|_| Refusal::Failed)?;
+            .map_err(|error| Refusal::from_store(&error, Refusal::Failed))?;
         require_caller()?;
         self.require_recovered_checkpoint(caller)
-            .map_err(|_| Refusal::Stale)?;
+            .map_err(|error| Refusal::from_store(&error, Refusal::Stale))?;
         let receipt = receipt.map_err(|error| Refusal::from(&error))?;
         if receipt
             .as_ref()
@@ -380,7 +384,7 @@ impl NativeTextColdFounderSource {
                         .begin_local_archive_projection_view_in(group_view)
                         .map_err(|_| refused())?;
                     if !view.try_ready() {
-                        return Err(refused());
+                        return Err(AppError::ChatV2ArchiveBusy);
                     }
                     let original = SharedHistoryReplay {
                         store,
@@ -492,11 +496,13 @@ pub(super) fn saved_dependency(
         .admission_id();
     let mount = store
         .member_outbox_mount()
-        .map_err(|_| Refusal::Unavailable)?;
+        .map_err(|error| Refusal::from_store(&error, Refusal::Unavailable))?;
     let key = member_outbox_key(store).map_err(|_| Refusal::Unavailable)?;
+    // A locked outbox or a short account passes, so it must not look like a
+    // damaged one.
     let saved = mount
         .lookup_existing_action(store, context.map_err(|_| Refusal::Stale)?, &key, id, rng)
-        .map_err(|_| Refusal::Failed)?;
+        .map_err(|error| Refusal::from(&error).busy_or(Refusal::Failed))?;
     if saved.as_ref().is_some_and(|saved| {
         let realm = &saved.action().spec().realm;
         saved.receipt().admission != founder

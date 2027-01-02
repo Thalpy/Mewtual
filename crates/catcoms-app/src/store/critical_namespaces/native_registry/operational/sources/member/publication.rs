@@ -5,7 +5,7 @@ catcoms_rt::redacted_debug! {
 }
 
 use super::*;
-use crate::store::persistence::v2_member_outbox::MemberDebtBatch;
+use crate::store::persistence::v2_member_outbox::{MemberDebtBatch, MemberOutboxError};
 use crate::store::persistence::v2_member_transport::{FounderDebtOperation, FounderDebtOutcome};
 use catcoms_rt::{PublishOnceError, PublishSubmission, RequestAuthority};
 use catcoms_sync::owner_v2::PreparedV2MemberSubmission;
@@ -35,6 +35,15 @@ pub struct NativeTextFounderMemberPublicationReceipt<T: MeshTransport, R: Crypto
     batch: MemberDebtBatch,
     row: NativeTextRuntimeSelection<T, R>,
     original: RequestCancellation,
+}
+
+impl<T: MeshTransport, R: CryptoRngCore> NativeTextFounderMemberPublicationReceipt<T, R> {
+    /// The chat row whose shown state this checkpoint can change. An edit or a
+    /// deletion settles on the message it changed, not under its own ID.
+    pub fn projection_target_data(&self) -> Option<catcoms_replication::chat::ActionId> {
+        let action = self.batch.items().first()?.action();
+        Some(action.spec().body.create().unwrap_or_else(|| action.id()))
+    }
 }
 
 #[derive(Debug)]
@@ -136,31 +145,61 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextMemberPreparation<T, R> {
                 }))
             }
             FounderDebtOutcome::Idle => Ok(None),
-            FounderDebtOutcome::Checkpointed(_) => Err(Refusal::Failed),
+            FounderDebtOutcome::Checkpointed(_) | FounderDebtOutcome::Returned { .. } => {
+                Err(Refusal::Failed)
+            }
         }
     }
 
+    /// Record that a submitted message was sent, under a fresh capture of the
+    /// same original row. This serves a fresh and a recovered founder.
+    ///
+    /// Another reader can briefly occupy the metadata slot, the runtime or the
+    /// outbox, or use up the payment pool. `Busy` means exactly that nothing
+    /// was recorded and the receipt is still with the caller, who can capture
+    /// the row again and retry. Losing it would leave the sent message in the
+    /// outbox, to be sent a second time.
+    ///
+    /// The receipt is moved out for the attempt itself, and only the same batch
+    /// can restore it. One receipt can therefore never drive two checkpoints.
     pub fn checkpoint_founder_member_publication(
         self,
-        receipt: NativeTextFounderMemberPublicationReceipt<T, R>,
+        receipt: &mut Option<NativeTextFounderMemberPublicationReceipt<T, R>>,
         caller: &RequestCancellation,
     ) -> Result<u64, V2MemberSaveRefusal> {
-        if !self.row.same_original(&receipt.row) {
+        let retained = receipt.as_ref().ok_or(V2MemberSaveRefusal::Stale)?;
+        if !self.row.same_original(&retained.row) {
             return Err(V2MemberSaveRefusal::Stale);
         }
         let scope = caller.clone().with_authority(Arc::new(CheckpointScope {
-            original: receipt.original,
+            original: retained.original.clone(),
             caller: caller.clone(),
         }));
         if scope.is_cancelled() {
             return Err(V2MemberSaveRefusal::Cancelled);
         }
-        match self
-            .finish()?
-            .run_founder_member_debt(FounderDebtOperation::Checkpoint(receipt.batch), &scope)?
-        {
-            FounderDebtOutcome::Checkpointed(front) => Ok(front),
-            _ => Err(V2MemberSaveRefusal::Failed),
+        let job = self.finish()?;
+        let NativeTextFounderMemberPublicationReceipt {
+            batch,
+            row,
+            original,
+        } = receipt.take().ok_or(V2MemberSaveRefusal::Stale)?;
+        match job.run_founder_member_debt(FounderDebtOperation::Checkpoint(batch), &scope) {
+            Ok(FounderDebtOutcome::Checkpointed(front)) => Ok(front),
+            Ok(FounderDebtOutcome::Returned { batch, refusal }) => {
+                *receipt = Some(NativeTextFounderMemberPublicationReceipt {
+                    batch,
+                    row,
+                    original,
+                });
+                Err(V2MemberSaveRefusal::from(&MemberOutboxError::from(refusal)))
+            }
+            Ok(FounderDebtOutcome::Idle | FounderDebtOutcome::Prepared { .. }) => {
+                Err(V2MemberSaveRefusal::Failed)
+            }
+            // The receipt is spent. `Busy` would promise that it is not.
+            Err(V2MemberSaveRefusal::Busy) => Err(V2MemberSaveRefusal::Failed),
+            Err(refusal) => Err(refusal),
         }
     }
 }
@@ -181,7 +220,7 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextMemberJob<T, R> {
         let result = if let Some(founder) = body.recovered_founder.as_mut() {
             founder
                 .run_member_debt(operation, caller, rng)
-                .map_err(|_| Refusal::Failed)
+                .map_err(|error| Refusal::from_store(&error, Refusal::Failed))
         } else {
             body.work.run_founder_member_debt(
                 body.driver.as_mut().ok_or(Refusal::Unavailable)?,

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { changeNativeLabel } from "./native-local-labels.ts";
 import { SvelteSet } from "svelte/reactivity";
-import { nativeTextJournalFull } from "./native-text-intents.ts";
+import { nativeTextJournalFull, nativeTextTooLong } from "./native-text-intents.ts";
 import { NativeComposer, earlierCreatePending } from "./native-composer.ts";
 import { readFileSync } from "node:fs";
 import ts from "typescript";
@@ -11,8 +11,8 @@ import { persistenceWarning, sendAndRefresh, sendOutcome } from "./message-send.
 import { closeContinuityAcknowledgement, NativeVaultLockCoordinator } from "./window-close.ts";
 import { VideoReviewQueue } from "./video-review.ts";
 import { createNativeTextDriver } from "./native-text-driver.ts";
-import { readNativeReceivedIndex } from "./native-text-history.ts";
-import { decodeNativeReceived, decodeNativeReceivedNotice, isNativeHistoryBusy, readNativeCreateExtension, mergeNativeOriginalWindow, NATIVE_ORIGINAL_PAGE_SIZE, readNativeOriginals, readNativeOwnMessage, readNativeReceivedArchive, readNativeReviewedArchive, updateNativeReceived } from "./native-text-history.ts";
+import { foundNativeReceived, isNativeSaveWaiting, keepNewestReceived, mergeNativeArchive, missNativeReceived, NATIVE_ARCHIVE_REREADS, NATIVE_RECEIVED_BUSY_MS, NATIVE_RECEIVED_LIMIT, NATIVE_RECEIVED_WINDOW, nativeArchiveGaps, readNativeArchivedActions, readNativeReceivedIndex, retryNativeArchiveGaps } from "./native-text-history.ts";
+import { decodeNativeReceived, decodeNativeReceivedNotice, isNativeHistoryBusy, readNativeCreateExtension, mergeNativeOriginalWindow, NATIVE_ORIGINAL_PAGE_SIZE, readNativeOriginals, readNativeOwnMessage, readNativeReceivedArchive, readNativeReviewedArchive, NativeTimelineOrder, removeNativeReceived } from "./native-text-history.ts";
 import { PendingSendRetry } from "./pending-send-retry.ts";
 import { decodeNativeMembershipNotice, decodeRestoredChatSession } from "./native-text-session.ts";
 import { sessionContinuationCurrent } from "./viewscope.ts";
@@ -48,8 +48,8 @@ function productionRetryUpdate(){
 export function pendingManagerBackend(initial:unknown){return{sealed:JSON.stringify(sanitizeUiContinuity(initial)),nativeWrites:Promise.resolve(),nativeLocked:false,nativeGeneration:1};}
 /** Shared test fixture for real App save queue, hydration, decisions and submit/retry. */
 export function pendingManagerApp(initial: unknown, backend=pendingManagerBackend(initial)) {
-  const dependencies = { initial, backend, SvelteSet, readNativeReceivedIndex, nativeTextJournalFull, changeNativeLabel, addPendingSend, durableStopOriginal, durableStopTerminal, retiredStopWarning, matchingPendingMutation, matchingPendingSend, samePendingIntent, pendingSendRetryBlock, resolvePendingSend, recoverQuarantinedIntent, quarantinedPendingIntent, validateMutationPayload, validateSendPayload, pendingContinuityVersion, sendRefusedUnaccepted,
-    MAX_DRAFT_CHARS, planLegacyReadMarkMigration, sanitizeUiContinuity, persistenceWarning, sendAndRefresh, sendOutcome, NativeVaultLockCoordinator, closeContinuityAcknowledgement, VideoReviewQueue, createNativeTextDriver, decodeNativeReceived, decodeNativeReceivedNotice, isNativeHistoryBusy, readNativeCreateExtension, mergeNativeOriginalWindow, NATIVE_ORIGINAL_PAGE_SIZE, readNativeOriginals, readNativeOwnMessage, readNativeReceivedArchive, readNativeReviewedArchive, updateNativeReceived, PendingSendRetry, decodeNativeMembershipNotice, decodeRestoredChatSession, sessionContinuationCurrent };
+  const dependencies = { initial, backend, SvelteSet, foundNativeReceived, isNativeSaveWaiting, missNativeReceived, NATIVE_RECEIVED_BUSY_MS, retryNativeArchiveGaps, readNativeReceivedIndex, keepNewestReceived, mergeNativeArchive,NATIVE_ARCHIVE_REREADS, NATIVE_RECEIVED_LIMIT, NATIVE_RECEIVED_WINDOW, nativeArchiveGaps, readNativeArchivedActions, nativeTextTooLong, nativeTextJournalFull, changeNativeLabel, addPendingSend, durableStopOriginal, durableStopTerminal, retiredStopWarning, matchingPendingMutation, matchingPendingSend, samePendingIntent, pendingSendRetryBlock, resolvePendingSend, recoverQuarantinedIntent, quarantinedPendingIntent, validateMutationPayload, validateSendPayload, pendingContinuityVersion, sendRefusedUnaccepted,
+    MAX_DRAFT_CHARS, planLegacyReadMarkMigration, sanitizeUiContinuity, persistenceWarning, sendAndRefresh, sendOutcome, NativeVaultLockCoordinator, closeContinuityAcknowledgement, VideoReviewQueue, createNativeTextDriver, decodeNativeReceived, decodeNativeReceivedNotice, isNativeHistoryBusy, readNativeCreateExtension, mergeNativeOriginalWindow, NATIVE_ORIGINAL_PAGE_SIZE, readNativeOriginals, readNativeOwnMessage, readNativeReceivedArchive, readNativeReviewedArchive, NativeTimelineOrder, removeNativeReceived, PendingSendRetry, decodeNativeMembershipNotice, decodeRestoredChatSession, sessionContinuationCurrent };
   return new Function("NativeComposer","earlierCreatePending",...Object.keys(dependencies), `
     const nativeComposer = new NativeComposer(); let nativeUnsealedCreates = {}, nativeSaveIssues = {};
     let nativeRetiringTokens = new SvelteSet();
@@ -79,7 +79,7 @@ export function pendingManagerApp(initial: unknown, backend=pendingManagerBacken
     let nativeReceived = [], nativeReceivedScope = null, nativeReceivedRevision = 0;
     const nativeReceivedReads = new Map();
     let nativeReceivedPump = null;
-    let nativeArchive = null, nativeArchiveRevision = 0, nativeArchiveFirstPage = false, nativeArchiveReading = false, nativeArchiveReadChanges = null;
+    let nativeArchive = null, nativeOrder = null, nativeArchiveRevision = 0, nativeArchiveFirstPage = false, nativeArchiveReading = false, nativeArchiveReadChanges = null;
     let nativeArchivePages = [], nativeArchiveCalls = [], nativeCapacityPending = null, nativeCapacityTimer;
     const unsettledActions = new Set(), capacityTimers = new Map();
     let nativeReviewedPages = [], nativeReviewedCalls = [];
@@ -208,6 +208,7 @@ export function pendingManagerApp(initial: unknown, backend=pendingManagerBacken
       return { value: await submitAnswer(args) };
     };
     ${production("  function queueUiStateSave(", "  function chanKey(")}
+    ${production("  function saveDraftFor(", "  function loadDraftFor(")}
     ${production("  function resetNativeTextForLock(", "  function nativeTextDriver(")}
     ${production("  function clearNativeAnnouncements()", "  async function refreshNativeAnnouncements(")}
     ${production("  function clearEventsView()", "  function canDeleteEvent(")}
@@ -259,6 +260,17 @@ export function pendingManagerApp(initial: unknown, backend=pendingManagerBacken
       eventState() {return {events,evTitle,evBody,flashEventId,confirmDeleteEventId,eventSaving};},
       seedEventPane(){events=[{id:"one"},{id:"two"}];evTitle="Private title";evBody="Private draft";flashEventId="one";confirmDeleteEventId="two";eventSaving=true;},
       nativeConversation(server,channel,context) {chatBackend="text-v2";activeServerId=server;cur={id:server,backend:"text-v2",active:channel,context};servers=[cur];draft=drafts[chanKey()]??"";},
+      // The draft stash is App's own saveDraftFor. The rest is the part of the
+      // navigation that a delayed send can observe: selection, draft and reply.
+      switchNative(server,channel,context) {
+        saveDraftFor(chanKey());
+        const next={id:server,backend:"text-v2",active:channel,context};
+        servers=[...servers.filter(row=>row.id!==server),next];
+        viewGeneration++;activeServerId=server;cur=next;draft=drafts[chanKey()]??"";replyingTo="";
+      },
+      compose(text) {draft=text;saveDraftFor(chanKey());},
+      submitNativeChange: submitNativeOwnChange, olderArchive: extendNativeArchive, retryReceived: retryNativeReceived,
+      nativeChanging: nativeChangingRevisions, timelineOrder: nativeTimelineOrder,
       nativeHistory(...pages) {nativePages=pages;},
       nativeOwnHistory(...pages) { nativeOwnPages = pages; },
       nativeOwn() { return { messages: structuredClone(nativeOwnMessages), calls: nativeOwnCalls }; },

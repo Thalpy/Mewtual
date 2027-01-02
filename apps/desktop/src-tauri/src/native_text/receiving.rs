@@ -1,6 +1,11 @@
 //! One bounded receiver on the installed joined row, with guarded live
 //! projection and archive selection under the same local permit.
-use super::{connected::Source, *};
+use super::{
+    connected::{JoinedCaptureRefusal, Source},
+    sending::{CONTENTION_PAUSE, CONTENTION_PAUSE_LONGEST},
+    workspace_peer::ExchangeMiss,
+    *,
+};
 use catcoms_app::store::{
     NativeTextFounderDependencyExchange, NativeTextFounderFrameOutcome,
     NativeTextFounderMemberReceiver, NativeTextFounderReceived, NativeTextJoinedMemberLedger,
@@ -8,9 +13,12 @@ use catcoms_app::store::{
     NativeTextJoinedSelectionPreparation, NativeTextMemberPreparation, NativeUiInvocationMetadata,
     V2MemberSaveRefusal,
 };
-use catcoms_net::{NativeChatMemberFrame, NativeChatMemberGossipEvent};
+use catcoms_net::{
+    NativeChatIngressAttachRefusal as AttachFounder, NativeChatMemberFrame,
+    NativeChatMemberGossipEvent,
+};
 use catcoms_replication::chat::{ActionId, ActionState, V2OrdinaryReceiveStatus};
-use catcoms_rt::RequestCancellation;
+use catcoms_rt::{RequestCancellation, TransportError};
 use std::time::Duration;
 
 mod founder_archive;
@@ -21,36 +29,126 @@ const DEPENDENCIES_PER_FRAME: usize = 4;
 // In addition to the single in-flight recovery. Each authenticated child
 // keeps App's original buffer charge, carrier observation and row selection.
 const QUEUED_CHILDREN: usize = 2;
-const FOUNDER_CAPTURE_RETRY_DELAY: Duration = Duration::from_millis(25);
-const FOUNDER_CAPTURE_ATTEMPTS: usize = 8;
-const FOUNDER_RECEIVE_RETRY_MS: u64 = 2_000;
+// Founder and joined receivers wait out the same short local contention. The
+// inbox behind a waiting frame holds only a few more, so both waits stay
+// bounded and a frame that outlasts them falls back to history recovery.
+// Every try takes the row turn and opens the frame again, so the pause between
+// two tries doubles. One round of captures pauses for 175 ms in all.
+const ROW_CAPTURE_ATTEMPTS: usize = 4;
+const FRAME_RETRY_MS: u64 = 2_000;
 const FOUNDER_ARCHIVE_RECONCILE_MS: u64 = 1_000;
+// One ordinary rescan interval. Each answer adds at most one early sweep per
+// contact, and a contact's own back-off continues, so a lasting stream of
+// unnamed losses never asks for more than one extra sweep per interval.
+const UNNAMED_LOSS_INTERVAL_MS: u64 = 30_000;
+
+/// Lost gossip that names no usable publisher.
+///
+/// The publisher in a loss hint is only a gossip signing key. Anyone who can
+/// publish on the topic can sign with many fresh keys and fill the bounded
+/// queues, so a real member's loss can arrive without a name. The answer is an
+/// earlier ordinary sweep of every approved contact. It is limited to one per
+/// interval, because the same flood could otherwise ask for sweeps without end.
+#[derive(Default)]
+pub(super) struct UnnamedLoss {
+    pending: bool,
+    next: u64,
+}
+
+impl UnnamedLoss {
+    pub(super) fn note(&mut self) {
+        self.pending = true;
+    }
+
+    /// Whether the ordinary sweeps should come forward now. A loss noted too
+    /// soon after the last answer stays pending and is answered later.
+    pub(super) fn take_due(&mut self, now: u64) -> bool {
+        if !self.pending || now < self.next {
+            return false;
+        }
+        self.pending = false;
+        self.next = now.saturating_add(UNNAMED_LOSS_INTERVAL_MS);
+        true
+    }
+}
 
 type FounderPreparation = NativeTextMemberPreparation<catcoms_net::MeshService, OsCryptoRng>;
 type FounderReceiver = NativeTextFounderMemberReceiver<OsCryptoRng>;
 type FounderReceiveResult = Result<NativeTextFounderFrameOutcome, V2MemberSaveRefusal>;
 
+/// One round of tries at the founder's row, as `capture_while_busy` describes.
+/// `None` means the row retired. `Busy` leaves the caller to wait longer.
 pub(super) async fn capture_founder_frame(
     state: &AppState,
     source: &Source,
-) -> Option<(tokio::sync::OwnedMutexGuard<()>, FounderPreparation)> {
-    let mut scope = source.negative();
-    for attempt in 0..FOUNDER_CAPTURE_ATTEMPTS {
-        let permit = source.member_work().foreground(scope.clone()).await?;
-        if let Some(prepared) = source.capture(state).await {
-            return Some((permit, prepared));
+) -> Option<Result<(tokio::sync::OwnedMutexGuard<()>, FounderPreparation), V2MemberSaveRefusal>> {
+    capture_while_busy(
+        &SystemClock,
+        source.member_work(),
+        source.negative(),
+        move || async move {
+            source
+                .try_capture_founder(state)
+                .await
+                .map_err(|refusal| match refusal {
+                    AttachFounder::Contended => JoinedCaptureRefusal::Busy,
+                    _ => JoinedCaptureRefusal::Stale,
+                })
+        },
+    )
+    .await
+}
+
+/// Local contention or a retired carrier says nothing about the sender, so a
+/// frame lost to it may still be valid. `Failed` covers every signature and
+/// membership failure and `Conflict` is final. Neither may nominate a peer.
+fn was_refused_locally(refusal: &V2MemberSaveRefusal) -> bool {
+    use V2MemberSaveRefusal as Refusal;
+    matches!(
+        refusal,
+        Refusal::Busy
+            | Refusal::ReceiveCapacity
+            | Refusal::Unavailable
+            | Refusal::Pressure
+            | Refusal::Stale
+            | Refusal::Cancelled
+    )
+}
+
+/// What one founder frame leaves for its receiver loop to do.
+enum FounderFrame {
+    /// The projection target to refresh, and whether it is a new live message.
+    Changed(ActionId, bool),
+    /// Verified, but the archive did not select it. The target still needs a
+    /// refresh, and the message itself still needs an archive sweep.
+    Unsaved(ActionId, Option<catcoms_rt::PeerId>),
+    /// The frame may have carried a message this founder still lacks. The
+    /// publisher only reorders separately authorized archive sweeps.
+    Lost(Option<catcoms_rt::PeerId>),
+    Rejected,
+}
+
+impl FounderFrame {
+    fn received(
+        receipt: &NativeTextFounderReceived,
+        publisher: Option<catcoms_rt::PeerId>,
+    ) -> Self {
+        let target = receipt.projection_target;
+        // `None` means a vault with no archive, which reads its live ledger.
+        if receipt.archived == Some(false) {
+            return Self::Unsaved(target, publisher);
         }
-        drop(permit);
-        if attempt + 1 == FOUNDER_CAPTURE_ATTEMPTS {
-            break;
-        }
-        tokio::select! {
-            biased;
-            _ = scope.cancelled() => return None,
-            _ = SystemClock.sleep(FOUNDER_CAPTURE_RETRY_DELAY) => {}
+        Self::Changed(target, live_create_notice(receipt.action, target, true))
+    }
+
+    /// App reports `Unresolved` only after it opened the signed envelope, so
+    /// it cannot hide an authentication failure.
+    fn unfinished(outcome: &FounderReceiveResult, publisher: Option<catcoms_rt::PeerId>) -> Self {
+        match outcome {
+            Err(refusal) if !was_refused_locally(refusal) => Self::Rejected,
+            _ => Self::Lost(publisher),
         }
     }
-    None
 }
 
 pub(super) async fn run_founder<R: tauri::Runtime>(
@@ -68,8 +166,9 @@ pub(super) async fn run_founder<R: tauri::Runtime>(
         let now = SystemClock.monotonic_ms();
         if now >= next_archive_check {
             next_archive_check = now.saturating_add(FOUNDER_ARCHIVE_RECONCILE_MS);
+            let owed = archive_recovery.unsaved();
             if let Some(target) =
-                reconcile_founder_archive_change(&state, source, &mut archive_cursor).await
+                reconcile_founder_archive_change(&state, source, &mut archive_cursor, owed).await
             {
                 source.notify_received(app, &state, Some(target)).await;
             }
@@ -135,14 +234,28 @@ pub(super) async fn run_founder<R: tauri::Runtime>(
         };
         match event {
             Some(NativeChatMemberGossipEvent::Frame(frame)) => {
-                if let Some((original, action)) =
+                if let Some((original, outcome)) =
                     receive_founder_frame(app, &state, source, original, frame).await
                 {
                     receiver = Some(original);
-                    if let Some((action, live_create)) = action {
-                        source
-                            .notify_chat_change(app, &state, Some(action), live_create)
-                            .await;
+                    match outcome {
+                        FounderFrame::Changed(action, live_create) => {
+                            source
+                                .notify_chat_change(app, &state, Some(action), live_create)
+                                .await;
+                        }
+                        FounderFrame::Unsaved(action, publisher) => {
+                            archive_recovery.note_loss(publisher, SystemClock.monotonic_ms());
+                            source
+                                .notify_chat_change(app, &state, Some(action), false)
+                                .await;
+                        }
+                        // Without this the message waits for the holder's
+                        // next quiet sweep, which can be a minute away.
+                        FounderFrame::Lost(publisher) => {
+                            archive_recovery.note_loss(publisher, SystemClock.monotonic_ms());
+                        }
+                        FounderFrame::Rejected => {}
                     }
                 }
             }
@@ -159,16 +272,28 @@ pub(super) async fn run_founder<R: tauri::Runtime>(
     }
 }
 
+/// The next archive change to check, taken in turn. A message that the archive
+/// walk still holds is passed over. Checking it between two tries would find it
+/// absent and tell the window about it once for every try.
+fn next_unsettled(
+    pending: &[Option<server_table::ArchiveChange>],
+    cursor: usize,
+    owed: Option<ActionId>,
+) -> Option<usize> {
+    (0..pending.len())
+        .map(|offset| (cursor + offset) % pending.len())
+        .find(|index| pending[*index].is_some_and(|change| Some(change.action) != owed))
+}
+
 async fn reconcile_founder_archive_change(
     state: &AppState,
     source: &Source,
     cursor: &mut usize,
+    owed: Option<ActionId>,
 ) -> Option<ActionId> {
     let local = source.member_work().clone();
     let pending = local.pending_archive_changes();
-    let index = (0..pending.len())
-        .map(|offset| (*cursor + offset) % pending.len())
-        .find(|index| pending[*index].is_some())?;
+    let index = next_unsettled(&pending, *cursor, owed)?;
     let permit = local.try_background()?;
     let preparation = source.capture(state).await?;
     let change = pending[index]?;
@@ -191,43 +316,47 @@ async fn reconcile_founder_archive_change(
     .flatten()
 }
 
-async fn run_founder_receive<I: Send + 'static>(
+/// Run one receive step on the founder's row with its original input. `None`
+/// means the row's scope ended, or the step itself panicked.
+pub(super) async fn run_founder_receive<O: Send + 'static, I: Send + 'static>(
     state: &AppState,
     source: &Source,
-    mut receiver: FounderReceiver,
-    mut input: I,
-    run: impl Fn(
-            FounderPreparation,
-            &FounderReceiver,
-            &I,
-            &server_table::NativeMemberWork,
-        ) -> FounderReceiveResult
+    receiver: O,
+    input: I,
+    run: impl Fn(FounderPreparation, &O, &I, &server_table::NativeMemberWork) -> FounderReceiveResult
         + Copy
         + Send
         + 'static,
-) -> Option<(FounderReceiver, I, FounderReceiveResult)> {
-    let deadline = SystemClock
-        .monotonic_ms()
-        .saturating_add(FOUNDER_RECEIVE_RETRY_MS);
-    let mut scope = source.negative();
+) -> Option<(O, I, FounderReceiveResult)> {
+    let held = (receiver, input);
+    let attempt = move |held: (O, I)| attempt_founder_receive(state, source, held, run);
+    let ((receiver, input), result) =
+        retry_founder_receive(&SystemClock, source.negative(), held, attempt).await?;
+    #[cfg(test)]
+    if let Err(ref refusal) = result {
+        eprintln!("native founder receive stopped: {refusal:?}");
+    }
+    Some((receiver, input, result))
+}
+
+/// Repeat one founder frame or response until the frame's one deadline, while
+/// only a busy row, store or archive refuses it. `held` is the original input,
+/// so it keeps its carrier scope and nothing is fetched twice. Only the last
+/// result leaves this loop, so the caller reports one frame once.
+async fn retry_founder_receive<T, F: Future<Output = Option<(T, FounderReceiveResult)>>>(
+    clock: &impl Clock,
+    mut scope: RequestCancellation,
+    mut held: T,
+    mut attempt: impl FnMut(T) -> F,
+) -> Option<(T, FounderReceiveResult)> {
+    use NativeTextFounderFrameOutcome::{Retained, Unresolved};
+    let deadline = clock.monotonic_ms().saturating_add(FRAME_RETRY_MS);
     let mut rotated = false;
+    let mut unsaved = None;
+    let mut pause = CONTENTION_PAUSE;
     loop {
-        let Some((permit, preparation)) = capture_founder_frame(state, source).await else {
-            return Some((receiver, input, Err(V2MemberSaveRefusal::Busy)));
-        };
-        let local = source.member_work().clone();
-        let (next_receiver, next_input, result) = tauri::async_runtime::spawn_blocking(move || {
-            let _permit = permit;
-            let result = run(preparation, &receiver, &input, &local);
-            if let Ok(NativeTextFounderFrameOutcome::Retained(receipt)) = &result {
-                note_founder_archive_change(&local, receipt);
-            }
-            (receiver, input, result)
-        })
-        .await
-        .ok()?;
-        receiver = next_receiver;
-        input = next_input;
+        let (returned, result) = attempt(held).await?;
+        held = returned;
         // App retires only a mounted cache at exact import capacity. The
         // original frame or response and its carrier stay with this task.
         if matches!(result, Err(V2MemberSaveRefusal::ReceiveCapacity))
@@ -237,25 +366,89 @@ async fn run_founder_receive<I: Send + 'static>(
             rotated = true;
             continue;
         }
-        if !matches!(result, Err(V2MemberSaveRefusal::Busy))
-            || SystemClock.monotonic_ms() >= deadline
-        {
-            #[cfg(test)]
-            if let Err(ref refusal) = result {
-                eprintln!("native founder receive stopped: {refusal:?}");
+        let result = match result {
+            // Verified, but another user of the archive kept it from being
+            // written. A sweep may not find this message again, because a
+            // holder does not list its own messages in its archive.
+            Ok(Retained(receipt)) if receipt.archive_busy => {
+                unsaved = Some(receipt);
+                Err(V2MemberSaveRefusal::Busy)
             }
-            return Some((receiver, input, result));
+            result => result,
+        };
+        let left = time_left(clock, deadline);
+        if !matches!(result, Err(V2MemberSaveRefusal::Busy)) || left.is_zero() {
+            let result = match (result, unsaved) {
+                // An earlier try did verify this message. Its target still
+                // needs a refresh, and its publisher a recovery hint.
+                (Err(_) | Ok(Unresolved), Some(receipt)) => Ok(Retained(receipt)),
+                (result, _) => result,
+            };
+            return Some((held, result));
         }
-        // The original input still owns its carrier scope. The local permit
-        // and the refused physical preparation have both returned.
-        #[cfg(test)]
-        state.native_text.founder_receive_busy.notify_one();
+        // The local permit and the refused physical preparation have both
+        // returned.
         tokio::select! {
             biased;
             _ = scope.cancelled() => return None,
-            _ = SystemClock.sleep(FOUNDER_CAPTURE_RETRY_DELAY) => {},
+            _ = clock.sleep(pause.min(left)) => {},
         }
+        pause = (pause * 2).min(CONTENTION_PAUSE_LONGEST);
     }
+}
+
+/// What remains of a frame's wait. The last pause ends with it, so a longer
+/// pause neither loses the final try nor makes it late.
+fn time_left(clock: &impl Clock, deadline: u64) -> Duration {
+    Duration::from_millis(deadline.saturating_sub(clock.monotonic_ms()))
+}
+
+/// Wait for a request's turn on its outbound slot. Running out of time means
+/// that this device was busy. No peer has been asked.
+async fn wait_for_slot(
+    clock: &impl Clock,
+    limit: Duration,
+    admission: impl Future<Output = Result<(), TransportError>>,
+) -> Result<(), ExchangeMiss> {
+    tokio::select! {
+        biased;
+        admitted = admission => admitted.map_err(ExchangeMiss::from),
+        _ = clock.sleep(limit) => Err(ExchangeMiss::LocallyBusy),
+    }
+}
+
+/// One try. A row that stayed busy or has retired returns the input unused.
+async fn attempt_founder_receive<O: Send + 'static, I: Send + 'static>(
+    state: &AppState,
+    source: &Source,
+    (receiver, input): (O, I),
+    run: impl Fn(FounderPreparation, &O, &I, &server_table::NativeMemberWork) -> FounderReceiveResult
+        + Send
+        + 'static,
+) -> Option<((O, I), FounderReceiveResult)> {
+    let captured = capture_founder_frame(state, source)
+        .await
+        .unwrap_or(Err(V2MemberSaveRefusal::Stale));
+    let (permit, preparation) = match captured {
+        Ok(captured) => captured,
+        Err(refusal) => return Some(((receiver, input), Err(refusal))),
+    };
+    let local = source.member_work().clone();
+    let (held, result) = tauri::async_runtime::spawn_blocking(move || {
+        let _permit = permit;
+        let result = run(preparation, &receiver, &input, &local);
+        if let Ok(NativeTextFounderFrameOutcome::Retained(receipt)) = &result {
+            note_founder_archive_change(&local, receipt);
+        }
+        ((receiver, input), result)
+    })
+    .await
+    .ok()?;
+    #[cfg(test)]
+    if matches!(result, Err(V2MemberSaveRefusal::Busy)) {
+        state.native_text.founder_receive_busy.notify_one();
+    }
+    Some((held, result))
 }
 
 async fn receive_founder_frame<R: tauri::Runtime>(
@@ -264,7 +457,10 @@ async fn receive_founder_frame<R: tauri::Runtime>(
     source: &Arc<Source>,
     mut receiver: FounderReceiver,
     mut frame: NativeChatMemberFrame,
-) -> Option<(FounderReceiver, Option<(ActionId, bool)>)> {
+) -> Option<(FounderReceiver, FounderFrame)> {
+    // Read this before any wait. A carrier that retires while the frame is
+    // held hides its publisher as well as its bytes.
+    let publisher = frame.current_data().map(|(_, publisher, _)| publisher);
     let mut remaining = DEPENDENCIES_PER_FRAME;
     loop {
         let (original, original_frame, next) = run_founder_receive(
@@ -295,24 +491,22 @@ async fn receive_founder_frame<R: tauri::Runtime>(
             Ok(NativeTextFounderFrameOutcome::Retained(receipt)) => {
                 // The notice invalidates cached text. A fresh read still
                 // requires the exact archive selection for mounted rows.
-                let create = live_create_notice(
-                    receipt.action,
-                    receipt.projection_target,
-                    receipt.archived != Some(false),
-                );
-                return Some((receiver, Some((receipt.projection_target, create))));
+                return Some((receiver, FounderFrame::received(&receipt, publisher)));
             }
             Ok(NativeTextFounderFrameOutcome::NeedsDependency(exchange)) => exchange,
-            _ => break,
+            unfinished => {
+                return Some((receiver, FounderFrame::unfinished(&unfinished, publisher)));
+            }
         };
         let (original, recovered) =
             recover_founder_chain(app, state, source, receiver, exchange, &mut remaining).await?;
         receiver = original;
         if !recovered {
-            break;
+            // The frame itself was authenticated before App asked for its
+            // parent. A sweep can still find both originals together.
+            return Some((receiver, FounderFrame::Lost(publisher)));
         }
     }
-    Some((receiver, None))
 }
 
 async fn recover_founder_chain<R: tauri::Runtime>(
@@ -331,6 +525,11 @@ async fn recover_founder_chain<R: tauri::Runtime>(
                 break;
             };
             *remaining = budget;
+            // Do not wait in line for a taken slot here. This loop is the only
+            // reader of the inbox, and the usual owner of the slot is its own
+            // earlier request to a silent peer, which can keep it for eight more
+            // seconds. Every later frame, whoever sent it, would wait as well. A
+            // refusal leaves a hint at once, and the archive lane takes it up.
             let Ok(Ok(response)) =
                 tokio::time::timeout(DEPENDENCY_TIMEOUT, exchange.receive()).await
             else {
@@ -586,10 +785,10 @@ pub(super) async fn run<R: tauri::Runtime>(
         // Both futures belong to this exact attachment. A closed subscription
         // drops its queue and pending exchange before the next open. Neither
         // a detached task nor a row permit survives a dependency network wait.
-        tokio::select! {
-            biased;
-            _ = scope.cancelled() => break,
-            _ = run_attachment(app, &state, source, &mut ingress) => {}
+        let attachment = Box::pin(run_attachment(app, &state, source, &mut ingress));
+        let lost = || source.note_unnamed_history_loss();
+        if !follow_attachment(scope.clone(), attachment, lost).await {
+            break;
         }
         drop(ingress);
         let retired = local
@@ -606,6 +805,29 @@ pub(super) async fn run<R: tauri::Runtime>(
         .ok()
         .and_then(|mut slot| slot.take());
     drop(retired);
+}
+
+/// Wait for one attachment to end. `false` means that its row retired, so there
+/// is nothing left to recover for.
+///
+/// A subscription that is replaced while its row lives on takes its queued
+/// frames and hints with it, and the queue no longer says whose they were. That
+/// counts as one unnamed loss. It cannot tell an empty queue from a full one,
+/// so a quiet replacement is noted as well. The answer stays cheap: at most one
+/// earlier sweep of each contact per `UNNAMED_LOSS_INTERVAL_MS`.
+async fn follow_attachment(
+    mut scope: RequestCancellation,
+    attachment: impl Future<Output = ()>,
+    lost: impl FnOnce(),
+) -> bool {
+    tokio::select! {
+        biased;
+        _ = scope.cancelled() => false,
+        _ = attachment => {
+            lost();
+            true
+        }
+    }
 }
 
 /// Follow the authenticated original across blocking work, rollover,
@@ -649,13 +871,17 @@ async fn run_attachment<R: tauri::Runtime>(
             let frame = match event {
                 NativeChatMemberGossipEvent::Frame(frame) => frame,
                 NativeChatMemberGossipEvent::RecoveryNeeded(publisher) => {
-                    if let Some(peer) = publisher {
-                        source.note_history_loss(peer);
+                    match publisher {
+                        Some(peer) => source.note_history_loss(peer),
+                        None => source.note_unnamed_history_loss(),
                     }
                     continue;
                 }
             };
             let Some((_, publisher, _)) = frame.current_data() else {
+                // The carrier retired while this frame was queued. That hides
+                // the publisher too, but the message may still be missing.
+                source.note_unnamed_history_loss();
                 continue;
             };
             let Some((mut child, status)) = receive(state, source, frame, publisher).await else {
@@ -671,7 +897,10 @@ async fn run_attachment<R: tauri::Runtime>(
                     permit.send(Box::new(child));
                 }
             } else {
-                child.hint.settle();
+                // Otherwise dropping the child hands its publisher to history.
+                if status.is_settled() {
+                    child.hint.settle();
+                }
                 notify_live(app, state, source, &child.original, status).await;
             }
         }
@@ -682,7 +911,9 @@ async fn run_attachment<R: tauri::Runtime>(
             None
             | Some(JoinedApply::Ordinary(V2OrdinaryReceiveStatus::WaitingForDependencies(_))) => {}
             Some(status) => {
-                hint.settle();
+                if status.is_settled() {
+                    hint.settle();
+                }
                 notify_live(app, state, source, &original, status).await;
             }
         }
@@ -726,7 +957,10 @@ async fn receive(
     }
     let channel = source.channel();
     let recovery = source.clone();
-    let admission = with_row(state, source, move |selected, row, local, scope| {
+    // Every try reopens this one original. Its carrier and place in the
+    // inbox stay with this task until the frame is admitted or given up.
+    let frame = Arc::new(frame);
+    let admission = with_row_while_busy(state, source, move |selected, row, local, scope| {
         let mut slot = local.received.lock().ok()?;
         #[cfg(test)]
         let open_started = SystemClock.monotonic_ms();
@@ -751,10 +985,10 @@ async fn receive(
                 );
             }
         }
-        let child = WaitingChild {
+        let mut child = WaitingChild {
             original: Arc::new(original),
             hint: RecoveryHint {
-                pending: Some((recovery, publisher)),
+                pending: Some((recovery.clone(), publisher)),
                 handoff: |(source, peer)| source.note_history_loss(peer),
             },
         };
@@ -767,22 +1001,36 @@ async fn receive(
             &scope,
             true,
         );
-        Some(Ok((child, status)))
+        match status.transpose() {
+            Ok(status) => Some(Ok((child, status))),
+            Err(refusal) => {
+                // The next try opens this frame again and makes its own hint.
+                // If no try succeeds, the check below names the publisher once.
+                child.hint.settle();
+                Some(Err(refusal))
+            }
+        }
     })
     .await;
-    let (child, status) = match admission {
-        // A local capture miss may lose a valid frame. This only reorders
-        // independently authorized history work. An authentication failure
-        // below never nominates a publisher or allocates a queue entry.
-        None | Some(Err(V2MemberSaveRefusal::Busy)) => {
-            source.note_history_loss(publisher);
-            return None;
-        }
-        Some(Err(_)) => return None,
-        Some(Ok((child, status))) => (child, status?),
-    };
-    let status = retry_after_rollover(state, source, &child.original, status).await?;
+    if refused_open_may_be_lost(&admission) {
+        // This only reorders independently authorized history work.
+        source.note_history_loss(publisher);
+        return None;
+    }
+    let (child, status) = admission?.ok()?;
+    let status = finish_apply(state, source, &child.original, status?).await?;
     Some((child, status))
+}
+
+/// Whether a frame that was not admitted may still have been valid. `None` means
+/// that the row could not run the open at all. An authentication failure must
+/// never nominate a publisher or allocate a queue entry.
+fn refused_open_may_be_lost<T>(admission: &Option<Result<T, V2MemberSaveRefusal>>) -> bool {
+    match admission {
+        None => true,
+        Some(Err(refusal)) => was_refused_locally(refusal),
+        Some(Ok(_)) => false,
+    }
 }
 
 async fn repair_child<R: tauri::Runtime>(
@@ -913,7 +1161,7 @@ async fn prepare_ledger(state: &AppState, source: &Arc<Source>) -> bool {
         return true;
     }
     let channel = source.channel();
-    with_row(state, source, move |selected, row, local, scope| {
+    let prepared = with_row_while_busy(state, source, move |selected, row, local, scope| {
         let mut slot = local.received.lock().ok()?;
         // A busy fast-path lock can mean the other lane just prepared or
         // updated this ledger. Never discard its current causal evidence.
@@ -921,15 +1169,17 @@ async fn prepare_ledger(state: &AppState, source: &Arc<Source>) -> bool {
             .as_ref()
             .is_some_and(|ledger| ledger.is_current_cached())
         {
-            return Some(());
+            return Some(Ok(()));
         }
         *slot = None;
-        let ledger = selected.prepare_member_ledger(&row, channel, scope).ok()?;
-        *slot = Some(Box::new(ledger));
-        Some(())
+        Some(
+            selected
+                .prepare_member_ledger(&row, channel, scope)
+                .map(|ledger| *slot = Some(Box::new(ledger))),
+        )
     })
-    .await
-    .is_some()
+    .await;
+    matches!(prepared, Some(Ok(())))
 }
 
 async fn recover_dependency(
@@ -943,24 +1193,37 @@ async fn recover_dependency(
     if replay_local_dependency(state, source, child, action).await != Some(false) {
         return None;
     }
+    // Each local step waits out short contention. A try only prepares, so
+    // the one request goes out after a try has succeeded.
     let original = child.clone();
-    let exchange = with_row(state, source, move |selected, _, _, scope| {
-        selected
-            .prepare_received_dependency_exchange(&original, action, scope, &mut OsCryptoRng)
-            .ok()
+    let mut exchange = with_row_while_busy(state, source, move |selected, _, _, scope| {
+        Some(selected.prepare_received_dependency_exchange(
+            &original,
+            action,
+            scope,
+            &mut OsCryptoRng,
+        ))
     })
-    .await?;
+    .await?
+    .ok()?;
+    // The history worker uses the same slot for its exact requests. Wait for
+    // our turn first, so that its slow holder costs no time of this request.
+    wait_for_slot(&SystemClock, DEPENDENCY_TIMEOUT, exchange.admit())
+        .await
+        .ok()?;
     let response = tokio::time::timeout(DEPENDENCY_TIMEOUT, exchange.receive())
         .await
         .ok()?
         .ok()?;
-    with_row(state, source, move |selected, row, _, scope| {
-        selected
-            .open_dependency_response(&row, response, &scope)
-            .ok()
-            .flatten()
+    // Keep the fetched reply across tries, so a busy moment does not cost a
+    // second request. Each try checks the reply and its lifetime again.
+    let response = Arc::new(response);
+    with_row_while_busy(state, source, move |selected, row, _, scope| {
+        Some(selected.open_exact_dependency_reply(&row, &response, &scope))
     })
-    .await
+    .await?
+    .ok()
+    .flatten()
     .map(Arc::new)
 }
 
@@ -972,7 +1235,7 @@ async fn replay_local_dependency(
 ) -> Option<bool> {
     for may_rotate in [true, false] {
         let child = child.clone();
-        let outcome = with_row(state, source, move |selected, row, local, scope| {
+        let outcome = with_row_while_busy(state, source, move |selected, row, local, scope| {
             let mut slot = local.received.lock().ok()?;
             if !child.is_for_original_row_cached(&row) {
                 return None;
@@ -984,13 +1247,13 @@ async fn replay_local_dependency(
                 &mut OsCryptoRng,
             );
             if result == Err(V2MemberSaveRefusal::ReceiveCapacity) && may_rotate {
-                if !selected.mounted_receive_archive(&row, &scope).ok()?
-                    || !child.is_for_original_row_cached(&row)
-                    || scope.is_cancelled()
-                {
-                    return None;
+                let mounted = selected.mounted_receive_archive(&row, &scope);
+                let current = child.is_for_original_row_cached(&row) && !scope.is_cancelled();
+                match FullLedger::decide(mounted, current) {
+                    FullLedger::Replace => *slot = None,
+                    FullLedger::TryAgain => return Some(Err(V2MemberSaveRefusal::Busy)),
+                    FullLedger::Keep => return None,
                 }
-                *slot = None;
             }
             Some(result)
         })
@@ -1006,8 +1269,56 @@ async fn replay_local_dependency(
     None
 }
 
+/// What to do with a receive ledger that has no room for one more message.
+#[derive(Debug, PartialEq, Eq)]
+enum FullLedger {
+    /// The archive holds what this ledger knows, so a fresh one may replace it.
+    Replace,
+    /// The archive is busy. Keep the ledger and try the same original again.
+    TryAgain,
+    /// This ledger cannot be replaced now: nothing else could rebuild it, its
+    /// archive cannot be checked, or the original has retired. The message is
+    /// left to a later history read.
+    Keep,
+}
+
+impl FullLedger {
+    /// `mounted` says whether a selected archive backs this row, and `current`
+    /// whether the original that needs the room still belongs to it.
+    fn decide(mounted: Result<bool, V2MemberSaveRefusal>, current: bool) -> Self {
+        match mounted {
+            Ok(true) if current => Self::Replace,
+            Err(V2MemberSaveRefusal::Busy) => Self::TryAgain,
+            Ok(_) | Err(_) => Self::Keep,
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_full_ledger_is_replaced_only_when_its_archive_can_rebuild_it() {
+    use V2MemberSaveRefusal as Refusal;
+    for current in [true, false] {
+        assert_eq!(FullLedger::decide(Ok(false), current), FullLedger::Keep);
+        assert_eq!(
+            FullLedger::decide(Err(Refusal::Busy), current),
+            FullLedger::TryAgain
+        );
+        for lasting in [Refusal::Unavailable, Refusal::Stale, Refusal::Failed] {
+            assert_eq!(FullLedger::decide(Err(lasting), current), FullLedger::Keep);
+        }
+    }
+    assert_eq!(FullLedger::decide(Ok(true), true), FullLedger::Replace);
+    assert_eq!(FullLedger::decide(Ok(true), false), FullLedger::Keep);
+}
+
+#[derive(Debug, PartialEq, Eq)]
 enum JoinedApply {
     Ordinary(V2OrdinaryReceiveStatus),
+    // Verified in memory, but another reader held the archive for a moment
+    // and nothing was written. `finish_apply` tries the same original again.
+    ArchiveBusy,
+    // Verified in memory with no proof that the archive selected it.
     ArchiveUnconfirmed,
     // A terminal ledger refusal is not a reason to prioritize this peer.
     Rejected,
@@ -1019,27 +1330,52 @@ impl JoinedApply {
     /// The hint checks the mounted row separately and never reuses a grant.
     /// Malformed actions still map to Failed, even after frame open.
     fn staged(status: Result<V2OrdinaryReceiveStatus, V2MemberSaveRefusal>) -> Option<Self> {
-        use V2MemberSaveRefusal as Refusal;
         match status {
             Ok(status) => Some(Self::Ordinary(status)),
-            Err(
-                Refusal::Busy
-                | Refusal::ReceiveCapacity
-                | Refusal::Unavailable
-                | Refusal::Pressure
-                | Refusal::Stale
-                | Refusal::Cancelled,
-            ) => None,
+            Err(refusal) if was_refused_locally(&refusal) => None,
             Err(_) => Some(Self::Rejected),
         }
     }
 
+    /// Hand a busy staging back to the retry helper, which tries the same
+    /// original again for a short, bounded time. Every other answer is final.
+    fn staging(
+        status: Result<V2OrdinaryReceiveStatus, V2MemberSaveRefusal>,
+    ) -> Option<Result<Self, V2MemberSaveRefusal>> {
+        match status {
+            Err(V2MemberSaveRefusal::Busy) => Some(Err(V2MemberSaveRefusal::Busy)),
+            status => Self::staged(status).map(Ok),
+        }
+    }
+
+    fn archived(refusal: &V2MemberSaveRefusal) -> Self {
+        match refusal {
+            V2MemberSaveRefusal::Busy => Self::ArchiveBusy,
+            _ => Self::ArchiveUnconfirmed,
+        }
+    }
+
+    /// Whether this frame needs no more recovery. An unsaved message exists
+    /// only in the live ledger, which the archive-backed view never reads.
+    /// Its publisher must stay hinted or the message waits, unseen and
+    /// unreported, for whichever ordinary sweep happens to reach it.
+    fn is_settled(&self) -> bool {
+        match self {
+            Self::Ordinary(status) => {
+                !matches!(status, V2OrdinaryReceiveStatus::WaitingForDependencies(_))
+            }
+            Self::Rejected => true,
+            Self::ArchiveBusy | Self::ArchiveUnconfirmed | Self::RetryAfterRollover => false,
+        }
+    }
+
     fn invalidation(self, target: ActionId) -> Option<ActionId> {
-        // Both outcomes invalidate old text. ArchiveUnconfirmed leaves the
-        // exact reservation in place so targeted reads cannot publish it.
+        // Each outcome invalidates old text. An unfinished archive write leaves
+        // the exact reservation in place so targeted reads cannot publish it.
         matches!(
             self,
             Self::Ordinary(V2OrdinaryReceiveStatus::Retained(ActionState::Valid))
+                | Self::ArchiveBusy
                 | Self::ArchiveUnconfirmed
         )
         .then_some(target)
@@ -1052,22 +1388,59 @@ async fn apply_and_archive(
     original: Arc<NativeTextJoinedReceivedOriginal>,
 ) -> Option<JoinedApply> {
     let status = apply_to_current_ledger(state, source, original.clone(), true).await?;
-    retry_after_rollover(state, source, &original, status).await
+    finish_apply(state, source, &original, status).await
 }
 
-async fn retry_after_rollover(
+/// Give the same original its one fresh ledger, or a bounded wait for an
+/// occupied archive. Applying it again is safe: the ledger accepts an action
+/// it already holds only when the original is identical.
+async fn finish_apply(
     state: &AppState,
     source: &Arc<Source>,
     original: &Arc<NativeTextJoinedReceivedOriginal>,
-    status: JoinedApply,
+    mut status: JoinedApply,
 ) -> Option<JoinedApply> {
-    if !matches!(status, JoinedApply::RetryAfterRollover) {
+    if matches!(status, JoinedApply::RetryAfterRollover) {
+        if !prepare_ledger(state, source).await {
+            return None;
+        }
+        status = apply_to_current_ledger(state, source, original.clone(), false).await?;
+    }
+    wait_out_busy_archive(&SystemClock, source.negative(), status, || {
+        apply_to_current_ledger(state, source, original.clone(), false)
+    })
+    .await
+}
+
+/// Another reader holds the archive for milliseconds at a time. Waiting it out
+/// here costs far less than leaving a verified message to a history sweep.
+/// Each try also waits out a busy row with a limit of its own. So on a row that
+/// stays busy the whole wait can last about twice `FRAME_RETRY_MS`.
+async fn wait_out_busy_archive<F: Future<Output = Option<JoinedApply>>>(
+    clock: &impl Clock,
+    scope: RequestCancellation,
+    status: JoinedApply,
+    mut apply: impl FnMut() -> F,
+) -> Option<JoinedApply> {
+    if status != JoinedApply::ArchiveBusy {
         return Some(status);
     }
-    if !prepare_ledger(state, source).await {
-        return None;
-    }
-    apply_to_current_ledger(state, source, original.clone(), false).await
+    let retried = retry_while_busy(clock, scope, || {
+        let applied = apply();
+        async move {
+            Some(match applied.await? {
+                JoinedApply::ArchiveBusy => Err(V2MemberSaveRefusal::Busy),
+                status => Ok(status),
+            })
+        }
+    })
+    .await;
+    // The action is already in the live ledger, so old text for its target
+    // must still be invalidated even when no later attempt could finish.
+    Some(match retried {
+        Some(Ok(status)) => status,
+        _ => JoinedApply::ArchiveUnconfirmed,
+    })
 }
 
 async fn apply_to_current_ledger(
@@ -1076,13 +1449,16 @@ async fn apply_to_current_ledger(
     original: Arc<NativeTextJoinedReceivedOriginal>,
     may_rotate: bool,
 ) -> Option<JoinedApply> {
-    with_row(state, source, move |selected, row, local, scope| {
+    // A busy capture and a busy staging are retried here. An archive that is
+    // occupied after staging has its own status, which `finish_apply` waits out.
+    with_row_while_busy(state, source, move |selected, row, local, scope| {
         let mut slot = local.received.lock().ok()?;
         apply_original(
             &selected, &row, &mut slot, &original, local, &scope, may_rotate,
         )
     })
-    .await
+    .await?
+    .ok()
 }
 
 fn apply_original(
@@ -1093,11 +1469,11 @@ fn apply_original(
     local: &server_table::NativeMemberWork,
     scope: &RequestCancellation,
     may_rotate: bool,
-) -> Option<JoinedApply> {
+) -> Option<Result<JoinedApply, V2MemberSaveRefusal>> {
     // The other lane may have begun an archive-backed rotation after
     // prepare_ledger. Keep the paid child through one checked reprepare.
     let Some(ledger) = slot.as_deref_mut() else {
-        return may_rotate.then_some(JoinedApply::RetryAfterRollover);
+        return may_rotate.then_some(Ok(JoinedApply::RetryAfterRollover));
     };
     let action = original.action_id_data();
     let target = original.projection_target_data();
@@ -1124,18 +1500,21 @@ fn apply_original(
             && original.is_for_original_row_cached(row)
             && !scope.is_cancelled()
         {
-            return Some(JoinedApply::RetryAfterRollover);
+            return Some(Ok(JoinedApply::RetryAfterRollover));
         }
-        if status == Err(V2MemberSaveRefusal::ReceiveCapacity)
-            && may_rotate
-            && selected.mounted_receive_archive(row, scope).ok()?
-            && original.is_for_original_row_cached(row)
-            && !scope.is_cancelled()
-        {
-            *slot = None;
-            return Some(JoinedApply::RetryAfterRollover);
+        if status == Err(V2MemberSaveRefusal::ReceiveCapacity) && may_rotate {
+            let mounted = selected.mounted_receive_archive(row, scope);
+            let current = original.is_for_original_row_cached(row) && !scope.is_cancelled();
+            match FullLedger::decide(mounted, current) {
+                FullLedger::Replace => {
+                    *slot = None;
+                    return Some(Ok(JoinedApply::RetryAfterRollover));
+                }
+                FullLedger::TryAgain => return Some(Err(V2MemberSaveRefusal::Busy)),
+                FullLedger::Keep => return None,
+            }
         }
-        return JoinedApply::staged(status);
+        return JoinedApply::staging(status);
     }
     let archived = selected.archive_received_member(ledger, original, scope, &mut OsCryptoRng);
     #[cfg(test)]
@@ -1153,19 +1532,101 @@ fn apply_original(
         Ok(None) => {
             // Only a layout with no archive can publish from its live ledger.
             local.settle_archive_change(action, target);
-            selected
-                .project_received_member(ledger, original, scope)
-                .ok()
-                .map(JoinedApply::Ordinary)
+            match selected.project_received_member(ledger, original, scope) {
+                Ok(status) => Some(Ok(JoinedApply::Ordinary(status))),
+                // Staging the same original again is safe, so try it again.
+                Err(V2MemberSaveRefusal::Busy) => Some(Err(V2MemberSaveRefusal::Busy)),
+                Err(_) => None,
+            }
         }
         Ok(Some(_)) => {
             local.settle_archive_change(action, target);
-            status.ok().map(JoinedApply::Ordinary)
+            status.ok().map(JoinedApply::Ordinary).map(Ok)
         }
-        Err(_) => Some(JoinedApply::ArchiveUnconfirmed),
+        Err(refusal) => Some(Ok(JoinedApply::archived(&refusal))),
     }
 }
 
+/// Take the row and capture it, waiting out short contention with bounded
+/// tries. Each one queues again, so a user's own command can go first. `None`
+/// means the row retired, so another try could never succeed. Running out of
+/// tries is `Busy`, which a caller with a longer wait may try again.
+async fn capture_while_busy<T, F: Future<Output = Result<T, JoinedCaptureRefusal>>>(
+    clock: &impl Clock,
+    work: &server_table::NativeMemberWork,
+    mut scope: RequestCancellation,
+    mut capture: impl FnMut() -> F,
+) -> Option<Result<(tokio::sync::OwnedMutexGuard<()>, T), V2MemberSaveRefusal>> {
+    let mut pause = CONTENTION_PAUSE;
+    for attempt in 0..ROW_CAPTURE_ATTEMPTS {
+        let permit = work.foreground(scope.clone()).await?;
+        match capture().await {
+            Ok(captured) => return Some(Ok((permit, captured))),
+            Err(JoinedCaptureRefusal::Stale) => return None,
+            Err(JoinedCaptureRefusal::Busy | JoinedCaptureRefusal::TableBusy) => drop(permit),
+        }
+        if attempt + 1 == ROW_CAPTURE_ATTEMPTS {
+            break;
+        }
+        tokio::select! {
+            biased;
+            _ = scope.cancelled() => return None,
+            _ = clock.sleep(pause) => {}
+        }
+        pause = (pause * 2).min(CONTENTION_PAUSE_LONGEST);
+    }
+    Some(Err(V2MemberSaveRefusal::Busy))
+}
+
+/// Repeat one row operation while only local contention refuses it. The
+/// operation keeps its original input, so nothing is fetched or decoded
+/// twice. `None` and every other refusal are final.
+async fn retry_while_busy<T, F: Future<Output = Option<Result<T, V2MemberSaveRefusal>>>>(
+    clock: &impl Clock,
+    mut scope: RequestCancellation,
+    mut attempt: impl FnMut() -> F,
+) -> Option<Result<T, V2MemberSaveRefusal>> {
+    let deadline = clock.monotonic_ms().saturating_add(FRAME_RETRY_MS);
+    let mut pause = CONTENTION_PAUSE;
+    loop {
+        let outcome = attempt().await?;
+        let left = time_left(clock, deadline);
+        if !matches!(outcome, Err(V2MemberSaveRefusal::Busy)) || left.is_zero() {
+            return Some(outcome);
+        }
+        tokio::select! {
+            biased;
+            _ = scope.cancelled() => return None,
+            _ = clock.sleep(pause.min(left)) => {}
+        }
+        pause = (pause * 2).min(CONTENTION_PAUSE_LONGEST);
+    }
+}
+
+async fn with_row_while_busy<T: Send + 'static>(
+    state: &AppState,
+    source: &Arc<Source>,
+    perform: impl Fn(
+            NativeTextJoinedSelectionPreparation<OsCryptoRng>,
+            NativeTextJoinedRowSelection,
+            &server_table::NativeMemberWork,
+            RequestCancellation,
+        ) -> Option<Result<T, V2MemberSaveRefusal>>
+        + Clone
+        + Send
+        + 'static,
+) -> Option<Result<T, V2MemberSaveRefusal>> {
+    retry_while_busy(&SystemClock, source.negative(), move || {
+        let attempt = attempt_row(state, source, perform.clone());
+        // A row that stayed busy and an operation that found contention both
+        // use the same wait.
+        async move { Some(attempt.await?.and_then(std::convert::identity)) }
+    })
+    .await
+}
+
+/// Run one operation on the captured row, for callers that do not need to know
+/// why it could not run.
 async fn with_row<T: Send + 'static>(
     state: &AppState,
     source: &Arc<Source>,
@@ -1178,10 +1639,41 @@ async fn with_row<T: Send + 'static>(
         + Send
         + 'static,
 ) -> Option<T> {
+    attempt_row(state, source, perform).await?.ok()
+}
+
+/// `Busy` means the row was never captured, so `perform` did not run.
+async fn attempt_row<T: Send + 'static>(
+    state: &AppState,
+    source: &Arc<Source>,
+    perform: impl FnOnce(
+            NativeTextJoinedSelectionPreparation<OsCryptoRng>,
+            NativeTextJoinedRowSelection,
+            &server_table::NativeMemberWork,
+            RequestCancellation,
+        ) -> Option<T>
+        + Send
+        + 'static,
+) -> Option<Result<T, V2MemberSaveRefusal>> {
     let local = source.member_work().clone();
     let scope = source.negative();
-    let guard = local.foreground(scope.clone()).await?;
-    let (original, selected) = source.capture_joined(state).await?;
+    // Dropping a frame here costs far more than a short wait. Its message
+    // would stay hidden until the next history sweep.
+    let current: &Source = source;
+    let captured = capture_while_busy(&SystemClock, &local, scope.clone(), move || async move {
+        let (original, selected) = current.try_capture_joined(state).await?;
+        // The capture can succeed while another reader holds the vault's
+        // metadata slot. Nothing may be read through that preparation.
+        if original.is_capture_busy_cached() {
+            return Err(JoinedCaptureRefusal::Busy);
+        }
+        Ok((original, selected))
+    })
+    .await?;
+    let (guard, (original, selected)) = match captured {
+        Ok(captured) => captured,
+        Err(refusal) => return Some(Err(refusal)),
+    };
     let source = source.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let _payment = source;
@@ -1192,6 +1684,7 @@ async fn with_row<T: Send + 'static>(
     .await
     .ok()
     .flatten()
+    .map(Ok)
 }
 
 #[cfg(test)]
@@ -1279,6 +1772,131 @@ mod live_alert_tests {
         assert_eq!(peers, [1, 2, 3, 4]);
     }
 
+    /// Frames that wait inside the subscription are dropped with it and name
+    /// nobody, so history has to hear of them some other way.
+    #[tokio::test]
+    async fn a_replaced_subscription_reports_one_unnamed_loss_and_a_retired_row_none() {
+        let loss = std::cell::RefCell::new(UnnamedLoss::default());
+        let (retire, signal) = tokio::sync::watch::channel(false);
+        let scope = RequestCancellation::new(signal, None);
+        let frame = Arc::new(());
+        let ended = || {
+            let queued = frame.clone();
+            // The intake ends with one child still waiting for its turn.
+            drive_attachment(
+                |send| async move { send.try_send(Box::new(queued)).unwrap() },
+                |held| async move {
+                    std::future::pending::<()>().await;
+                    drop(held);
+                },
+            )
+        };
+        let lost = || loss.borrow_mut().note();
+        assert!(follow_attachment(scope.clone(), ended(), lost).await);
+        assert_eq!(Arc::strong_count(&frame), 1);
+        assert!(loss.borrow_mut().take_due(0));
+        assert!(!loss.borrow_mut().take_due(u64::MAX), "one loss, one sweep");
+
+        // A subscription that keeps being replaced asks for one sweep per
+        // interval, however often that happens.
+        let loss = std::cell::RefCell::new(UnnamedLoss::default());
+        let lost = || loss.borrow_mut().note();
+        let mut sweeps = 0;
+        for now in (0..UNNAMED_LOSS_INTERVAL_MS).step_by(1_000) {
+            assert!(follow_attachment(scope.clone(), ended(), lost).await);
+            sweeps += usize::from(loss.borrow_mut().take_due(now));
+        }
+        assert_eq!(sweeps, 1);
+
+        let loss = std::cell::RefCell::new(UnnamedLoss::default());
+        let lost = || loss.borrow_mut().note();
+        retire.send_replace(true);
+        assert!(!follow_attachment(scope, ended(), lost).await);
+        assert!(!loss.borrow_mut().take_due(u64::MAX));
+    }
+
+    #[test]
+    fn a_founder_reports_only_frames_that_could_still_be_valid() {
+        use V2MemberSaveRefusal as Refusal;
+        let publisher = catcoms_rt::PeerId::from_u64(7);
+        let outcome =
+            |result: FounderReceiveResult| match FounderFrame::unfinished(&result, Some(publisher))
+            {
+                FounderFrame::Lost(peer) => peer,
+                _ => None,
+            };
+        for lost in [
+            Ok(NativeTextFounderFrameOutcome::Unresolved),
+            Err(Refusal::Busy),
+            Err(Refusal::ReceiveCapacity),
+        ] {
+            assert_eq!(outcome(lost), Some(publisher));
+        }
+        // An unauthenticated sender must not choose which holder goes first.
+        for refused in [Refusal::Failed, Refusal::Conflict] {
+            assert_eq!(outcome(Err(refused)), None);
+        }
+    }
+
+    /// A carrier that retires while its frame is being opened refuses it as
+    /// `Stale`. The message may be sound, so its publisher keeps a hint.
+    #[test]
+    fn a_joined_frame_refused_for_a_local_reason_keeps_its_publisher_hint() {
+        use V2MemberSaveRefusal as Refusal;
+        let refused = |refusal| refused_open_may_be_lost(&Some(Err::<(), _>(refusal)));
+        for local in [Refusal::Busy, Refusal::Stale, Refusal::Cancelled] {
+            assert!(refused(local), "{local:?}");
+        }
+        assert!(refused_open_may_be_lost::<()>(&None));
+        // A sender that failed authentication must nominate nobody.
+        for refusal in [Refusal::Failed, Refusal::Conflict] {
+            assert!(!refused(refusal), "{refusal:?}");
+        }
+        assert!(!refused_open_may_be_lost(&Some(Ok(()))));
+    }
+
+    /// The archive-backed view cannot show a message that was only verified in
+    /// memory. Treating it as delivered hid it, along with every reply to it.
+    #[test]
+    fn a_verified_message_missing_from_the_archive_still_needs_recovery() {
+        use V2MemberSaveRefusal as Refusal;
+        let target = ActionId::from_bytes([1; 32]);
+        for refusal in [Refusal::Busy, Refusal::Stale, Refusal::Failed] {
+            let status = JoinedApply::archived(&refusal);
+            assert!(!status.is_settled(), "{refusal:?}");
+            assert_eq!(status.invalidation(target), Some(target));
+        }
+        assert!(
+            JoinedApply::Ordinary(V2OrdinaryReceiveStatus::Retained(ActionState::Valid))
+                .is_settled()
+        );
+        // A final refusal must not nominate its publisher.
+        assert!(JoinedApply::Rejected.is_settled());
+
+        let publisher = Some(catcoms_rt::PeerId::from_u64(7));
+        let received = |archived| {
+            FounderFrame::received(
+                &NativeTextFounderReceived {
+                    action: target,
+                    projection_target: target,
+                    archived,
+                    archive_busy: false,
+                },
+                publisher,
+            )
+        };
+        assert!(matches!(
+            received(Some(false)),
+            FounderFrame::Unsaved(changed, peer) if changed == target && peer == publisher
+        ));
+        for saved in [Some(true), None] {
+            assert!(matches!(
+                received(saved),
+                FounderFrame::Changed(changed, true) if changed == target
+            ));
+        }
+    }
+
     #[test]
     fn only_a_selected_live_create_can_request_a_sound() {
         let create = ActionId::from_bytes([1; 32]);
@@ -1286,5 +1904,452 @@ mod live_alert_tests {
         assert!(live_create_notice(create, create, true));
         assert!(!live_create_notice(mutation, create, true));
         assert!(!live_create_notice(create, create, false));
+    }
+}
+
+#[cfg(test)]
+mod contention_tests {
+    use super::*;
+    use catcoms_rt::ManualClock;
+    use std::{
+        cell::Cell,
+        future::{poll_fn, ready},
+        pin::Pin,
+        task::Poll,
+    };
+
+    /// Poll exactly once, so the test decides when each retry delay ends.
+    async fn poll_once<F: Future>(mut future: Pin<&mut F>) -> Option<F::Output> {
+        poll_fn(|cx| {
+            Poll::Ready(match future.as_mut().poll(cx) {
+                Poll::Ready(output) => Some(output),
+                Poll::Pending => None,
+            })
+        })
+        .await
+    }
+
+    fn row() -> (
+        server_table::NativeMemberWork,
+        tokio::sync::watch::Sender<bool>,
+        RequestCancellation,
+    ) {
+        let (owner, signal) = tokio::sync::watch::channel(false);
+        (
+            server_table::NativeMemberWork::new(),
+            owner,
+            RequestCancellation::new(signal, None),
+        )
+    }
+
+    /// A taken slot is this device's own business until the wait runs out, and
+    /// even then it says nothing about the peer.
+    #[tokio::test]
+    async fn a_request_waits_for_its_slot_and_blames_no_peer_when_it_gets_none() {
+        let clock = ManualClock::new(0);
+        let slot = Arc::new(tokio::sync::Semaphore::new(1));
+        let admit = || async {
+            let turn = slot.clone().acquire_owned().await;
+            turn.map(drop).map_err(|_| TransportError::Closed)
+        };
+        let abandoned = slot.clone().try_acquire_owned().unwrap();
+        {
+            let waiting = wait_for_slot(&clock, DEPENDENCY_TIMEOUT, admit());
+            tokio::pin!(waiting);
+            assert!(poll_once(waiting.as_mut()).await.is_none());
+            clock.advance_ms(200);
+            drop(abandoned);
+            assert_eq!(poll_once(waiting.as_mut()).await, Some(Ok(())));
+        }
+        let _abandoned = slot.clone().try_acquire_owned().unwrap();
+        let waiting = wait_for_slot(&clock, DEPENDENCY_TIMEOUT, admit());
+        tokio::pin!(waiting);
+        assert!(poll_once(waiting.as_mut()).await.is_none());
+        clock.advance_ms(2_000);
+        let ended = poll_once(waiting.as_mut()).await;
+        assert_eq!(ended, Some(Err(ExchangeMiss::LocallyBusy)));
+        // A connection that ended is the peer's side of it.
+        let gone = ready(Err(TransportError::Cancelled));
+        let ended = wait_for_slot(&clock, DEPENDENCY_TIMEOUT, gone).await;
+        assert_eq!(ended, Err(ExchangeMiss::Unanswered));
+    }
+
+    #[tokio::test]
+    async fn a_live_frame_waits_out_short_contention_without_holding_the_row() {
+        let (work, _owner, scope) = row();
+        let clock = ManualClock::new(0);
+        let tries = Cell::new(0);
+        let capture = capture_while_busy(&clock, &work, scope, || {
+            tries.set(tries.get() + 1);
+            ready(match tries.get() {
+                1 => Err(JoinedCaptureRefusal::TableBusy),
+                2 => Err(JoinedCaptureRefusal::Busy),
+                _ => Ok("captured"),
+            })
+        });
+        tokio::pin!(capture);
+        for (expected, pause) in [(1, 25), (2, 50)] {
+            assert!(poll_once(capture.as_mut()).await.is_none());
+            assert_eq!(tries.get(), expected);
+            // The user's own send can take its turn between two tries.
+            assert!(work.try_background().is_some());
+            clock.advance_ms(pause);
+        }
+        let (permit, captured) = poll_once(capture.as_mut())
+            .await
+            .flatten()
+            .and_then(Result::ok)
+            .expect("the third try captured the row");
+        assert_eq!(captured, "captured");
+        assert!(work.try_background().is_none());
+        drop(permit);
+    }
+
+    #[tokio::test]
+    async fn a_capture_stops_for_a_retired_row_and_after_its_last_try() {
+        let (work, owner, scope) = row();
+        let clock = ManualClock::new(0);
+        let tries = Cell::new(0);
+        let refuse = |refusal: fn() -> JoinedCaptureRefusal| {
+            let tries = &tries;
+            move || {
+                tries.set(tries.get() + 1);
+                ready(Err::<(), _>(refusal()))
+            }
+        };
+        assert!(capture_while_busy(
+            &clock,
+            &work,
+            scope.clone(),
+            refuse(|| JoinedCaptureRefusal::Stale),
+        )
+        .await
+        .is_none());
+        assert_eq!(tries.replace(0), 1);
+
+        {
+            let exhausted = capture_while_busy(
+                &clock,
+                &work,
+                scope.clone(),
+                refuse(|| JoinedCaptureRefusal::Busy),
+            );
+            tokio::pin!(exhausted);
+            for pause in [25, 50, 100] {
+                assert!(poll_once(exhausted.as_mut()).await.is_none());
+                clock.advance_ms(pause);
+            }
+            // Still busy is not the same as retired. A caller may wait longer.
+            assert!(matches!(
+                poll_once(exhausted.as_mut()).await,
+                Some(Some(Err(V2MemberSaveRefusal::Busy)))
+            ));
+        }
+        assert_eq!(tries.replace(0), ROW_CAPTURE_ATTEMPTS);
+
+        let cancelled =
+            capture_while_busy(&clock, &work, scope, refuse(|| JoinedCaptureRefusal::Busy));
+        tokio::pin!(cancelled);
+        assert!(poll_once(cancelled.as_mut()).await.is_none());
+        owner.send(true).unwrap();
+        assert!(matches!(poll_once(cancelled.as_mut()).await, Some(None)));
+        assert_eq!(tries.get(), 1);
+        assert!(work.try_background().is_some());
+    }
+
+    /// One round of captures lasts about 0.2 seconds. A row that stays busy
+    /// longer must still get the frame's full wait.
+    #[tokio::test]
+    async fn a_row_busy_past_one_round_of_captures_still_admits_the_frame() {
+        let (work, _owner, scope) = row();
+        let clock = ManualClock::new(0);
+        let tries = Cell::new(0);
+        let capture = || {
+            tries.set(tries.get() + 1);
+            ready(if tries.get() <= 2 * ROW_CAPTURE_ATTEMPTS {
+                Err(JoinedCaptureRefusal::Busy)
+            } else {
+                Ok("captured")
+            })
+        };
+        let admitted = retry_while_busy(&clock, scope.clone(), || {
+            capture_while_busy(&clock, &work, scope.clone(), capture)
+        });
+        tokio::pin!(admitted);
+        // Each round pauses 25, 50 and 100 ms. The frame's own pause between
+        // two rounds doubles as well.
+        for pause in [25, 50, 100, 25, 25, 50, 100, 50] {
+            assert!(poll_once(admitted.as_mut()).await.is_none());
+            clock.advance_ms(pause);
+        }
+        assert!(matches!(
+            poll_once(admitted.as_mut()).await,
+            Some(Some(Ok((_, "captured"))))
+        ));
+    }
+
+    /// Every try takes the row turn and opens the frame again. At a steady
+    /// 25 ms a lock held for the whole wait would cost about 80 of them.
+    #[tokio::test]
+    async fn a_lock_held_for_the_whole_wait_costs_a_frame_only_a_few_tries() {
+        const TRIES: usize = 12;
+        /// Step well inside every pause, so that no due try is skipped.
+        async fn run_out<F: Future>(clock: &ManualClock, mut waiting: Pin<&mut F>) -> F::Output {
+            for _ in 0..FRAME_RETRY_MS / 25 {
+                assert!(poll_once(waiting.as_mut()).await.is_none());
+                clock.advance_ms(25);
+            }
+            poll_once(waiting)
+                .await
+                .expect("the last try comes at the deadline itself")
+        }
+        let (_, _owner, scope) = row();
+        let clock = ManualClock::new(0);
+        let tries = Cell::new(0);
+
+        let joined = retry_while_busy(&clock, scope.clone(), || {
+            tries.set(tries.get() + 1);
+            ready(Some(Err::<(), _>(V2MemberSaveRefusal::Busy)))
+        });
+        tokio::pin!(joined);
+        assert!(matches!(
+            run_out(&clock, joined).await,
+            Some(Err(V2MemberSaveRefusal::Busy))
+        ));
+        assert_eq!(tries.replace(0), TRIES);
+
+        let founder = retry_founder_receive(&clock, scope, (), |()| {
+            tries.set(tries.get() + 1);
+            ready(Some(((), Err(V2MemberSaveRefusal::Busy))))
+        });
+        tokio::pin!(founder);
+        assert!(matches!(
+            run_out(&clock, founder).await,
+            Some(((), Err(V2MemberSaveRefusal::Busy)))
+        ));
+        assert_eq!(tries.get(), TRIES);
+    }
+
+    #[tokio::test]
+    async fn an_occupied_archive_is_retried_and_never_reported_as_saved() {
+        let saved = || JoinedApply::Ordinary(V2OrdinaryReceiveStatus::Retained(ActionState::Valid));
+        let (_, _owner, scope) = row();
+        let clock = ManualClock::new(0);
+        let tries = Cell::new(0);
+        {
+            let applied =
+                wait_out_busy_archive(&clock, scope.clone(), JoinedApply::ArchiveBusy, || {
+                    tries.set(tries.get() + 1);
+                    ready(Some(if tries.get() == 1 {
+                        JoinedApply::ArchiveBusy
+                    } else {
+                        saved()
+                    }))
+                });
+            tokio::pin!(applied);
+            assert!(poll_once(applied.as_mut()).await.is_none());
+            clock.advance_ms(25);
+            assert_eq!(poll_once(applied.as_mut()).await, Some(Some(saved())));
+        }
+
+        // A finished outcome is never applied a second time.
+        tries.set(0);
+        let finished = wait_out_busy_archive(&clock, scope.clone(), saved(), || {
+            tries.set(tries.get() + 1);
+            ready(None)
+        })
+        .await;
+        assert_eq!((finished, tries.get()), (Some(saved()), 0));
+
+        // Lasting contention and a lost capture both leave work for history.
+        let expiring =
+            wait_out_busy_archive(&clock, scope.clone(), JoinedApply::ArchiveBusy, || {
+                ready(Some(JoinedApply::ArchiveBusy))
+            });
+        tokio::pin!(expiring);
+        assert!(poll_once(expiring.as_mut()).await.is_none());
+        clock.advance_ms(FRAME_RETRY_MS);
+        assert_eq!(
+            poll_once(expiring.as_mut()).await,
+            Some(Some(JoinedApply::ArchiveUnconfirmed))
+        );
+        assert_eq!(
+            wait_out_busy_archive(&clock, scope, JoinedApply::ArchiveBusy, || ready(None)).await,
+            Some(JoinedApply::ArchiveUnconfirmed)
+        );
+    }
+
+    /// The founder's own copy of the wait above. A sweep of the author cannot
+    /// return a message that the author wrote, so the first refusal must not
+    /// end this frame.
+    #[tokio::test]
+    async fn a_founder_repeats_a_verified_frame_while_its_archive_is_busy() {
+        use NativeTextFounderFrameOutcome::{Retained, Unresolved};
+        let action = ActionId::from_bytes([1; 32]);
+        let publisher = Some(catcoms_rt::PeerId::from_u64(7));
+        let receipt = |archived, archive_busy| {
+            Retained(NativeTextFounderReceived {
+                action,
+                projection_target: action,
+                archived: Some(archived),
+                archive_busy,
+            })
+        };
+        let (_, _owner, scope) = row();
+        let clock = ManualClock::new(0);
+        let frame = Arc::new(());
+        let tries = Cell::new(0);
+        {
+            let received = retry_founder_receive(&clock, scope.clone(), frame.clone(), |held| {
+                tries.set(tries.get() + 1);
+                let saved = tries.get() == 2;
+                ready(Some((held, Ok(receipt(saved, !saved)))))
+            });
+            tokio::pin!(received);
+            assert!(poll_once(received.as_mut()).await.is_none());
+            clock.advance_ms(25);
+            let (held, result) = poll_once(received.as_mut()).await.flatten().unwrap();
+            assert!(Arc::ptr_eq(&held, &frame));
+            assert!(matches!(result, Ok(Retained(saved)) if saved.archived == Some(true)));
+        }
+
+        // Lasting contention, a lost carrier and a replaced ledger can end the
+        // wait. The message was verified before, so each still leaves one
+        // refresh of its target and one hint for its publisher.
+        let endings: [fn() -> Option<FounderReceiveResult>; 3] = [
+            || None,
+            || Some(Err(V2MemberSaveRefusal::Stale)),
+            || Some(Ok(Unresolved)),
+        ];
+        for ending in endings {
+            tries.set(0);
+            let received = retry_founder_receive(&clock, scope.clone(), (), |()| {
+                tries.set(tries.get() + 1);
+                let last = if tries.get() == 1 { None } else { ending() };
+                ready(Some(((), last.unwrap_or_else(|| Ok(receipt(false, true))))))
+            });
+            tokio::pin!(received);
+            assert!(poll_once(received.as_mut()).await.is_none());
+            clock.advance_ms(FRAME_RETRY_MS);
+            let (_, result) = poll_once(received.as_mut()).await.flatten().unwrap();
+            let Ok(Retained(receipt)) = result else {
+                panic!("a verified message was reported as never received");
+            };
+            assert!(matches!(
+                FounderFrame::received(&receipt, publisher),
+                FounderFrame::Unsaved(target, peer) if target == action && peer == publisher
+            ));
+            assert_eq!(tries.get(), 2);
+        }
+
+        // Nothing was verified here, so an unauthenticated frame stays refused.
+        tries.set(0);
+        let refused = retry_founder_receive(&clock, scope, (), |()| {
+            tries.set(tries.get() + 1);
+            ready(Some(((), Err(V2MemberSaveRefusal::Failed))))
+        })
+        .await;
+        assert!(matches!(
+            refused,
+            Some(((), Err(V2MemberSaveRefusal::Failed)))
+        ));
+        assert_eq!(tries.get(), 1);
+    }
+
+    /// Staging reads the member's own outbox and archive for a missing parent.
+    /// A moment of contention there must not send a valid frame to history.
+    #[tokio::test]
+    async fn a_busy_staging_is_tried_again_and_a_bad_frame_is_not() {
+        use V2MemberSaveRefusal as Refusal;
+        let saved = || V2OrdinaryReceiveStatus::Retained(ActionState::Valid);
+        let (_, _owner, scope) = row();
+        let clock = ManualClock::new(0);
+        let tries = Cell::new(0);
+        {
+            let admitted = retry_while_busy(&clock, scope.clone(), || {
+                tries.set(tries.get() + 1);
+                ready(JoinedApply::staging(if tries.get() == 1 {
+                    Err(Refusal::Busy)
+                } else {
+                    Ok(saved())
+                }))
+            });
+            tokio::pin!(admitted);
+            assert!(poll_once(admitted.as_mut()).await.is_none());
+            clock.advance_ms(25);
+            let admitted = poll_once(admitted.as_mut()).await.flatten();
+            assert!(!refused_open_may_be_lost(&admitted));
+            assert!(
+                matches!(admitted, Some(Ok(JoinedApply::Ordinary(status))) if status == saved())
+            );
+        }
+
+        // A bad signature and damaged evidence are final after one try. They
+        // leave nothing for history, so a stranger cannot order more work.
+        tries.set(0);
+        let refused = retry_while_busy(&clock, scope.clone(), || {
+            tries.set(tries.get() + 1);
+            ready(JoinedApply::staging(Err(Refusal::Failed)))
+        })
+        .await;
+        assert_eq!(tries.get(), 1);
+        assert!(!refused_open_may_be_lost(&refused));
+        assert!(matches!(&refused, Some(Ok(JoinedApply::Rejected))));
+        assert!(JoinedApply::Rejected.is_settled());
+
+        // Lasting contention ends, and then history looks for the message.
+        let expiring = retry_while_busy(&clock, scope, || {
+            ready(JoinedApply::staging(Err(Refusal::Busy)))
+        });
+        tokio::pin!(expiring);
+        assert!(poll_once(expiring.as_mut()).await.is_none());
+        clock.advance_ms(FRAME_RETRY_MS);
+        let expired = poll_once(expiring.as_mut()).await.flatten();
+        assert!(matches!(&expired, Some(Err(Refusal::Busy))));
+        assert!(refused_open_may_be_lost(&expired));
+    }
+
+    #[tokio::test]
+    async fn a_busy_open_retries_the_same_frame_until_its_deadline() {
+        use V2MemberSaveRefusal as Refusal;
+        let (_, _owner, scope) = row();
+        let clock = ManualClock::new(0);
+        let frame = Arc::new(());
+        let tries = Cell::new(0);
+        {
+            let admitted = retry_while_busy(&clock, scope.clone(), || {
+                tries.set(tries.get() + 1);
+                ready(Some(if tries.get() == 1 {
+                    Err(Refusal::Busy)
+                } else {
+                    Ok(frame.clone())
+                }))
+            });
+            tokio::pin!(admitted);
+            assert!(poll_once(admitted.as_mut()).await.is_none());
+            clock.advance_ms(25);
+            let admitted = poll_once(admitted.as_mut()).await.flatten();
+            assert!(matches!(admitted, Some(Ok(original)) if Arc::ptr_eq(&original, &frame)));
+        }
+
+        // A frame that fails authentication is never offered a second time.
+        tries.set(0);
+        let refused = retry_while_busy(&clock, scope.clone(), || {
+            tries.set(tries.get() + 1);
+            ready(Some(Err::<(), _>(Refusal::Failed)))
+        })
+        .await;
+        assert!(matches!(refused, Some(Err(Refusal::Failed))));
+        assert_eq!(tries.get(), 1);
+
+        // Lasting contention gives the caller Busy, so it can ask history.
+        let expiring = retry_while_busy(&clock, scope, || ready(Some(Err::<(), _>(Refusal::Busy))));
+        tokio::pin!(expiring);
+        assert!(poll_once(expiring.as_mut()).await.is_none());
+        clock.advance_ms(FRAME_RETRY_MS);
+        assert!(matches!(
+            poll_once(expiring.as_mut()).await.flatten(),
+            Some(Err(Refusal::Busy))
+        ));
     }
 }

@@ -108,6 +108,11 @@ impl std::fmt::Debug for DependencyPayment {
 }
 
 impl NativeTextFounderDependencyExchange {
+    /// Wait in line for this request's outbound slot. The caller limits the wait.
+    pub async fn admit(&mut self) -> Result<(), TransportError> {
+        self.exchange.admit(&self.signal).await
+    }
+
     pub async fn receive(self) -> Result<NativeTextFounderDependencyResponse, TransportError> {
         let carrier = self.exchange.observe_route();
         let wire = self
@@ -351,9 +356,10 @@ pub(in crate::store) fn project_founder_member(
     mut require_current: impl FnMut() -> Result<(), Refusal>,
 ) -> Result<V2OrdinaryReceiveStatus, Refusal> {
     require_current()?;
+    // Only a held mount is worth another try. A poisoned one stays refused.
     let mounted = store
         .has_mounted_shared_history()
-        .map_err(|_| Refusal::Busy)?;
+        .map_err(|error| Refusal::from_store(&error, Refusal::Unavailable))?;
     let action = original.action_data();
     let target = action
         .spec()
@@ -759,7 +765,7 @@ fn replay_local_member_original(
     // An archive error cannot establish a miss or recover a pending writer.
     if store
         .has_mounted_shared_history()
-        .map_err(|_| Refusal::Busy)?
+        .map_err(|error| Refusal::from_store(&error, Refusal::Unavailable))?
     {
         let archived = store
             .read_selected_shared_history_ancestor(scope, id)
@@ -982,6 +988,41 @@ pub(in crate::store) fn require_durable_archive_dependencies(
     require_current()
 }
 
+#[cfg(all(test, any(windows, target_os = "linux")))]
+thread_local! {
+    static SPENT_ARCHIVE_ACCOUNT: std::cell::RefCell<Option<Vec<CatalogReadReservation>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Test only: spend the real shared account when `run` reaches the founder's
+/// archive payment, then release it. The flag says whether that point was reached.
+#[cfg(all(test, any(windows, target_os = "linux")))]
+pub(in crate::store) fn with_spent_archive_account_for_test<T>(
+    run: impl FnOnce() -> T,
+) -> (T, bool) {
+    SPENT_ARCHIVE_ACCOUNT.with(|spent| *spent.borrow_mut() = Some(Vec::new()));
+    let result = run();
+    let spent = SPENT_ARCHIVE_ACCOUNT.with(|spent| spent.borrow_mut().take());
+    (result, spent.is_some_and(|spent| !spent.is_empty()))
+}
+
+#[cfg(all(test, any(windows, target_os = "linux")))]
+fn spend_archive_account_for_test(
+    pool: &crate::store::critical_namespaces::read_pool::CriticalCatalogReadPool,
+    fee: usize,
+) {
+    SPENT_ARCHIVE_ACCOUNT.with(|spent| {
+        if let Some(spent) = spent.borrow_mut().as_mut() {
+            while let Ok(held) = pool.try_reserve(fee) {
+                spent.push(held);
+            }
+        }
+    });
+}
+
+/// Save one received original in the mounted archive. `ChatV2ArchiveBusy`
+/// means a momentary lock or a short account refused it before this attempt
+/// wrote anything. Every other error is lasting or uncertain.
 pub(in crate::store) fn archive_founder_member<R: CryptoRngCore>(
     (store, scope): (&ServerStore, SharedHistoryScope),
     original: &SelectedV2MemberEnvelope,
@@ -993,13 +1034,16 @@ pub(in crate::store) fn archive_founder_member<R: CryptoRngCore>(
     if !store.has_mounted_shared_history()? {
         return Ok(None);
     }
-    let _fee = store
+    let pool = &store
         .archive_bootstrap_policy
         .as_ref()
         .ok_or_else(refused)?
         .pending
-        .pool
-        .try_reserve(SHARED_HISTORY_RECORD_FEE + archive_ancestry_fee(FOUNDER_RECEIVE_ACTIONS))?;
+        .pool;
+    let fee = SHARED_HISTORY_RECORD_FEE + archive_ancestry_fee(FOUNDER_RECEIVE_ACTIONS);
+    #[cfg(all(test, any(windows, target_os = "linux")))]
+    spend_archive_account_for_test(pool, fee);
+    let _fee = pool.try_reserve_classified(fee, || AppError::ChatV2ArchiveBusy)?;
     require_durable_archive_dependencies(
         ledger,
         original.action_data(),
@@ -1008,7 +1052,10 @@ pub(in crate::store) fn archive_founder_member<R: CryptoRngCore>(
         |dependency| read_own(dependency, rng),
         || require_current().map_err(|_| Refusal::Stale),
     )
-    .map_err(|_| refused())?;
+    .map_err(|refusal| match refusal {
+        Refusal::Busy => AppError::ChatV2ArchiveBusy,
+        _ => refused(),
+    })?;
     let key = member_outbox_key(store)?;
     let record = PreparedSharedHistoryRecord::prepare(
         &scope,
@@ -1029,10 +1076,6 @@ pub(in crate::store) enum FounderDebtOperation {
     Checkpoint(MemberDebtBatch),
 }
 
-#[expect(
-    clippy::large_enum_variant,
-    reason = "The paid publication handoff moves the original submission inline."
-)]
 pub(in crate::store) enum FounderDebtOutcome {
     Idle,
     Prepared {
@@ -1041,6 +1084,13 @@ pub(in crate::store) enum FounderDebtOutcome {
         fee: CatalogReadReservation,
     },
     Checkpointed(u64),
+    /// A checkpoint met a momentary shortage before it recorded anything.
+    /// This is the same batch, to put back into its receipt for a later try.
+    /// Every other refusal is an error and does not give the batch back.
+    Returned {
+        batch: MemberDebtBatch,
+        refusal: super::v2_member_outbox::MemberOutboxRefusal,
+    },
 }
 
 #[derive(Clone)]
@@ -1218,18 +1268,34 @@ pub struct NativeTextFounderReceived {
     /// Whether the selected archive covered the action. No value means this
     /// vault has no mounted shared history namespace.
     pub archived: Option<bool>,
+    /// Only a momentary lock or a short account stood in the way, and repeating
+    /// the same frame is safe. `archived` is `Some(false)`. Almost always nothing
+    /// was written. A recovered founder can also meet a busy registry just after
+    /// the write, and then the repeat finds the saved record.
+    /// False for every other result.
+    pub archive_busy: bool,
 }
 
 impl NativeTextFounderReceived {
+    /// The action is already in the live ledger, so a failed archive write is
+    /// part of the answer and not an error of the whole receive.
     pub(in crate::store) fn from_original(
         original: &SelectedV2MemberEnvelope,
-        archived: Option<bool>,
+        archive: Result<Option<bool>, AppError>,
     ) -> Self {
         let action = original.action_data();
+        let (archived, archive_busy) = match archive {
+            Ok(archived) => (archived, false),
+            Err(error) => (
+                Some(false),
+                Refusal::from_store(&error, Refusal::Failed) == Refusal::Busy,
+            ),
+        };
         Self {
             action: action.id(),
             projection_target: action.spec().body.create().unwrap_or_else(|| action.id()),
             archived,
+            archive_busy,
         }
     }
 }

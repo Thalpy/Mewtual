@@ -7,6 +7,8 @@ use tokio::sync::{oneshot, Notify};
 
 mod chat_bubbles;
 mod linked_rejoin_predecessor;
+mod publication_contention;
+mod send_contention;
 
 const SECRET: &str = "native text fixture secret";
 const JOIN_BUSY: &str = "Chat is busy. Retry the same invitation.";
@@ -3363,6 +3365,8 @@ async fn native_text_membership_dispatch_uses_the_original_founder_row() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_text_founder_frame_capture_survives_transient_row_contention() {
+    use catcoms_app::store::{NativeTextFounderFrameOutcome, V2MemberSaveRefusal};
+
     let root = tempfile::tempdir().unwrap();
     let (app, window, queue) = app(root.path().join("vault"), None, true);
     unlock_current(&app, &window, &queue).await;
@@ -3388,6 +3392,7 @@ async fn native_text_founder_frame_capture_survives_transient_row_contention() {
     let (permit, prepared) = timeout(Duration::from_secs(5), capture)
         .await
         .expect("capture retained the original receiver while the table was busy")
+        .expect("the original row is still installed")
         .unwrap();
     let caller = source.negative();
     let roster = tauri::async_runtime::spawn_blocking(move || {
@@ -3398,6 +3403,37 @@ async fn native_text_founder_frame_capture_survives_transient_row_contention() {
     .unwrap()
     .unwrap();
     assert_eq!(roster.members().len(), 1);
+
+    // One round of tries lasts about 0.2 seconds, but a frame may wait for
+    // two. A row held for a whole second must still get to receive it.
+    let receive = || {
+        receiving::run_founder_receive(&state, &source, (), (), |_, _, _, _| {
+            Ok(NativeTextFounderFrameOutcome::Unresolved)
+        })
+    };
+    let table = state.servers.lock().await;
+    {
+        let mut received = Box::pin(receive());
+        let early = timeout(Duration::from_secs(1), received.as_mut()).await;
+        assert!(
+            early.is_err(),
+            "the frame was given up while the row was busy"
+        );
+        drop(table);
+        let (_, _, outcome) = timeout(Duration::from_secs(10), received)
+            .await
+            .expect("the frame was received once the row was free")
+            .expect("the row's scope is still open");
+        assert!(matches!(
+            outcome,
+            Ok(NativeTextFounderFrameOutcome::Unresolved)
+        ));
+    }
+
+    // A retired row refuses at once. `Busy` would mean that it was waited for.
+    state.ui_session_generation.fetch_add(1, Ordering::SeqCst);
+    let (_, _, outcome) = receive().await.expect("the row's scope is still open");
+    assert!(matches!(outcome, Err(V2MemberSaveRefusal::Stale)));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -7367,10 +7403,13 @@ async fn check_reopened_provider(readers: usize) {
     let found = found_request(&main, 1, "Original room");
     run(&founder_queue).await;
     let found = found_value(found.await.unwrap());
+    // The founder's own workers may hold the server table for a moment.
     let mint = || {
-        invite_command(
+        command_value_after_busy(
             &main,
+            &founder_queue,
             "mint_invite_fresh",
+            invite_mint::BUSY,
             serde_json::json!({"server": found["server"], "expectedContext": found["context"]}),
         )
     };
@@ -7384,9 +7423,7 @@ async fn check_reopened_provider(readers: usize) {
             }),
         )
     };
-    let invite = mint();
-    run(&founder_queue).await;
-    let invite = found_value(invite.await.unwrap());
+    let invite = mint().await;
     let joined = join(&member_window, &invite, "Existing member");
     timeout(Duration::from_secs(45), run(&member_queue))
         .await
@@ -7472,9 +7509,7 @@ async fn check_reopened_provider(readers: usize) {
     member.once_any("chat-v2-membership", move |event| {
         let _ = notice.send(serde_json::from_str::<serde_json::Value>(event.payload()).unwrap());
     });
-    let next_invite = mint();
-    run(&founder_queue).await;
-    let next_invite = found_value(next_invite.await.unwrap());
+    let next_invite = mint().await;
     assert_ne!(next_invite, invite);
     let new_state = newcomer.state::<AppState>();
     let startup = AdmissionBarrier::new();

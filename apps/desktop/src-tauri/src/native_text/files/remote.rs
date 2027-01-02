@@ -327,6 +327,9 @@ async fn fetch_window(
             peer,
             catcoms_app::store::NativeWorkspaceQuery::File(window),
             previous,
+            // Each attempt has its own budget, and a lost reply would cost
+            // every window that this attempt has collected so far.
+            workspace_peer::LocalWait::UntilCallerStops,
         )
         .await;
     }

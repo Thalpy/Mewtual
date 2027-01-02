@@ -237,6 +237,11 @@ impl NativeTextJoinedDependencyProvider {
 }
 
 impl NativeTextJoinedDependencyExchange {
+    /// Wait in line for the exact request slot. The caller limits the wait.
+    pub async fn admit(&mut self) -> Result<(), TransportError> {
+        self.exchange.admit(&self.signal).await
+    }
+
     pub async fn receive(self) -> Result<NativeTextJoinedDependencyResponse, TransportError> {
         let observation = self.exchange.observe_route();
         let wire = self
@@ -588,7 +593,10 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         Ok(copy)
     }
 
-    fn open_exact_dependency_reply(
+    /// Open one exact reply without using it up. Busy leaves the reply with the
+    /// caller, who can try again without asking the peer a second time. Every
+    /// try repeats every check on the reply, its route and its lifetime.
+    pub fn open_exact_dependency_reply(
         &self,
         selection: &NativeTextJoinedRowSelection,
         response: &NativeTextJoinedDependencyResponse,
@@ -1145,7 +1153,7 @@ fn advance_local_archive_dependencies<R: CryptoRngCore>(
         && !source
             .store
             .has_mounted_shared_history()
-            .map_err(|_| Refusal::Busy)?
+            .map_err(|error| Refusal::from_store(&error, Refusal::Unavailable))?
     {
         return Err(Refusal::Unavailable);
     }
@@ -1236,7 +1244,7 @@ impl<R: CryptoRngCore> ReceiverSource<'_, R> {
         let selected = if self
             .store
             .has_mounted_shared_history()
-            .map_err(|_| Refusal::Busy)?
+            .map_err(|error| Refusal::from_store(&error, Refusal::Unavailable))?
         {
             self.store
                 .read_selected_shared_history_record(

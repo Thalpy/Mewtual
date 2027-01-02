@@ -45,7 +45,10 @@ export function mergeNativeOriginalWindow(previous: OriginalWindow | null, page:
 }
 type CreateReceipt = { action: string; ordinal: string };
 const CREATE_EXTENSION_PAGES = 4;
-export type NativeReceivedTarget = { server: number; channel: string; context: string; action: string | null };
+export type NativeReceivedTarget = { server: number; channel: string; context: string; action: string | null;
+  /** The state of the user's own message may have changed, after an outbox checkpoint
+   * was tried or a peer confirmed a copy. No message was received. */
+  own?: true };
 export type NativeReceived = { action: string; text: string; certainty: "provisional" | "proven"; replyAllowed?: false;
   presentation?: { signer: string; presented_ms: string; reply_to: string | null; reply_admission?: string; author_admission?: string } };
 /** A signed ordinary reply depends on its exact parent Create. Count each current
@@ -79,6 +82,9 @@ export type NativeOwnRevision = { revision: string; text: string; status: Native
 export type NativeOwnMessage = { scanning: boolean; item: NativeOwnRevision | null;
   /** Renderer-only hint. A visible, previously pending tick needs a fresh native selection. */
   refreshPending?: true;
+  /** Renderer-only hint beside `refreshPending`. That selection has begun and native
+   * holds its position, while the text shown is still the one read before. */
+  partial?: true;
 };
 /** Activity in already-published projections. Later lanes supersede earlier
  * ones before matching, so a live edit can also remove an archived mention. */
@@ -149,13 +155,16 @@ function decodeBody(raw: unknown): NativeOriginal["body"] {
 
 export function decodeNativeReceivedNotice(value: unknown): NativeReceivedTarget {
   const notice = object(value);
-  fields(notice, ["server", "channel", "context", "action"]);
+  const own = Object.hasOwn(notice, "own");
+  fields(notice, ["server", "channel", "context", "action", ...(own ? ["own"] : [])]);
+  if (own && (notice.own !== true || notice.action === null)) return fail();
   if (typeof notice.server !== "number" || !Number.isSafeInteger(notice.server) || notice.server < 1) return fail();
   return {
     server: notice.server,
     channel: decimal(notice.channel, 128),
     context: hex(notice.context),
     action: notice.action === null ? null : hex(notice.action),
+    ...(own && { own: true as const }),
   };
 }
 
@@ -175,8 +184,9 @@ export function decodeNativeReceived(
   if (reviewedOnly && (row.replyAllowed !== false || row.certainty !== "proven")) return fail();
   const action = hex(row.action);
   if (action !== expectedAction || (row.certainty !== "provisional" && row.certainty !== "proven")) return fail();
+  // Native accepts an edit to an empty body, and this reply does not say whether
+  // the text came from a Create or an edit. Rejecting it would lose the row.
   const body = text(row.text);
-  if (!body) return fail();
   let presentation: NativeReceived["presentation"];
   if (hasPresentation) {
     const meta = object(row.presentation);
@@ -424,6 +434,13 @@ export function isNativeHistoryBusy(failure: unknown): boolean {
   return (failure instanceof Error ? failure.message : failure) === "Chat history is busy. Try again.";
 }
 
+/** A change to this message has arrived but is not on disk yet, for example
+ * because the archive is full. The message is neither unreadable nor missing, and
+ * native sends a notice once the change is saved. */
+export function isNativeSaveWaiting(failure: unknown): boolean {
+  return (failure instanceof Error ? failure.message : failure) === "A received change is waiting to be saved.";
+}
+
 /** Read the checked inventory without taking ownership of any message bodies. */
 export async function readNativeReceivedIndex(
   invoke: NativeInvoke,
@@ -451,18 +468,20 @@ export async function readNativeReceivedIndex(
   return { available: root.available, ids, more: root.more, ...(atCapacity ? { atCapacity } : {}) };
 }
 
-/** Fetch one bounded page, resolving each body under its own native guard. */
+/** Fetch one bounded page, resolving each body under its own native guard.
+ * A skipped body is not part of `covered`: nothing about it was checked. */
 export async function readNativeReceivedArchive(
   invoke: NativeInvoke,
   target: NativeHistoryTarget,
   current: () => boolean,
   after: string | null,
   onVerified?: (id: string, item: NativeReceived | null) => void,
+  skip: (id: string) => boolean = () => false,
 ) {
   const index = await readNativeReceivedIndex(invoke, target, current, after);
   if (!index || !current()) return null;
   const address = { server: target.server, channel: target.channel, expectedContext: target.context };
-  const bodies = await readNativeArchiveBodies(invoke, address, index.ids, current, onVerified);
+  const bodies = await readNativeArchiveBodies(invoke, address, index.ids, current, onVerified, skip);
   return bodies && { ...index, ...bodies };
 }
 
@@ -494,23 +513,186 @@ export async function readNativeReviewedArchive(
   return bodies && { status, next, ...bodies };
 }
 
+/** Re-read records that an earlier page had to leave behind. A group without an
+ * archive holds its received messages in memory only. An archive read would then
+ * find nothing, so `live` asks for the message itself, as a notice does. */
+export function readNativeArchivedActions(
+  invoke: NativeInvoke,
+  target: NativeHistoryTarget,
+  ids: string[],
+  current: () => boolean,
+  onVerified?: (id: string, item: NativeReceived | null) => void,
+  live = false,
+) {
+  const address = { server: target.server, channel: target.channel, expectedContext: target.context };
+  return readNativeArchiveBodies(invoke, address, ids, current, onVerified, undefined, live);
+}
+
+type NativeArchiveRead = { covered: string[]; failed: string[]; incomplete: boolean; blocked: boolean;
+  /** Records with a change that is not saved yet. They hold no page and are not missing. */
+  waiting?: string[];
+  /** Whether the received list has a further page. */
+  more?: boolean;
+  /** The cursor of the next page of approved posts, or null after the last one. */
+  next?: string | null };
+/** One turn of a paged list. `"failed"` means that the list itself could not be
+ * read for a reason other than contention, so nobody knows its next page. */
+type NativeArchiveTurn = NativeArchiveRead | "failed" | null;
+export type NativeArchiveGaps = {
+  /** Consecutive failed reads of the page at the current cursor. */
+  stalls: number;
+  /** The same for the list of approved posts, which has its own cursor. */
+  reviewStalls?: number;
+  /** Records left behind, oldest failure first, with their later rereads. `early`
+   * marks one that was already read in vain beside a page of a running scan. It
+   * waits for the end of both lists, where its tries are counted. */
+  skipped: { action: string; tries: number; early?: boolean }[];
+  /** At least one record is no longer retried in this scan. */
+  missing: boolean;
+  /** The records behind `missing`, as far as they have a name and fit. */
+  lost?: string[];
+  /** More is missing than `lost` can name, so only the list can find it again. */
+  relist?: boolean;
+  /** The same for the list of approved posts. */
+  relistReviewed?: boolean;
+};
+export const NATIVE_ARCHIVE_REREADS = 8;
+/** Failed turns before a page is passed, and failed rereads before a record is
+ * given up. The chat pane makes this many tries before its long pause. */
+const ARCHIVE_TRIES = 3;
+/** Failed turns before a list is given up. Nothing behind it can be read then, so
+ * it gets a second round of tries after the pause of the chat pane. */
+const ARCHIVE_LIST_TRIES = 2 * ARCHIVE_TRIES;
+
+/** Count one turn of a list. `hold` keeps its cursor, `passed` names the records
+ * to leave behind, and `ended` gives up the rest of the list. */
+function archiveStall(stalls: number, turn: NativeArchiveTurn) {
+  const passed: string[] = [];
+  if (!turn || (turn !== "failed" && turn.blocked)) return { stalls, hold: !!turn, ended: false, passed };
+  if (turn !== "failed" && !turn.incomplete) return { stalls: 0, hold: false, ended: false, passed };
+  const next = stalls + 1, hold = next < (turn === "failed" ? ARCHIVE_LIST_TRIES : ARCHIVE_TRIES);
+  if (hold) return { stalls: next, hold, ended: false, passed };
+  return { stalls: 0, hold, ended: turn === "failed", passed: turn === "failed" ? passed : turn.failed };
+}
+
+/** Whether a turn took its list to a further page. Every list ends, so this cannot
+ * go on for ever. */
+const moved = (turn: NativeArchiveTurn) => !!turn && turn !== "failed" && !turn.blocked && !turn.incomplete
+  && turn.more !== false && turn.next !== null;
+/** The same turn without its failure. Like contention, it holds and counts nothing. */
+const excused = (turn: NativeArchiveTurn): NativeArchiveTurn =>
+  turn === "failed" || turn?.incomplete ? { covered: [], failed: [], incomplete: false, blocked: true } : turn;
+
+/** Queue records for a later reread. The queue stays as small as the default
+ * message window. What does not fit can only be found in the lists again. */
+function leaveBehind(gaps: NativeArchiveGaps, actions: Iterable<string>): NativeArchiveGaps {
+  const added = new Set(actions);
+  for (const { action } of gaps.skipped) added.delete(action);
+  if (!added.size) return gaps;
+  const skipped = [...gaps.skipped, ...[...added].map(action => ({ action, tries: 0 }))];
+  return skipped.length <= NATIVE_RECEIVED_WINDOW ? { ...gaps, skipped }
+    : { ...gaps, skipped: skipped.slice(0, NATIVE_RECEIVED_WINDOW), missing: true, relist: true, relistReviewed: true };
+}
+
+/** How long the read after a notice repeats quickly while it meets contention. */
+export const NATIVE_RECEIVED_BUSY_MS = 2_000;
+
+/** A notice took this record off the screen and its own read then failed. The
+ * scan may be past it, so give it the same bounded rereads as a skipped one.
+ * `early` says that it was read in vain beside a page of a running scan. */
+export function missNativeReceived(gaps: NativeArchiveGaps | undefined, action: string, early = false): NativeArchiveGaps {
+  const queued = leaveBehind(gaps ?? { stalls: 0, skipped: [], missing: false }, [action]);
+  return early ? { ...queued, skipped: queued.skipped.map(row => row.action === action ? { ...row, early } : row) } : queued;
+}
+
+/** A checked read answered for this record, so it is not missing any more. */
+export function foundNativeReceived(gaps: NativeArchiveGaps | undefined, action: string): NativeArchiveGaps | undefined {
+  if (!gaps?.lost?.includes(action) && !gaps?.skipped.some(row => row.action === action)) return gaps;
+  const lost = gaps.lost?.filter(other => other !== action);
+  return { ...gaps, lost, skipped: gaps.skipped.filter(row => row.action !== action),
+    missing: !!lost?.length || !!gaps.relist || !!gaps.relistReviewed };
+}
+
+/** The reader asked for more, so everything that was given up gets another turn.
+ * Known records are read by name. Only a list that was itself given up, or that
+ * holds more than could be remembered, starts over: a full one has 256 pages.
+ * `waiting` names records that wait for their save and get a read as well. */
+export function retryNativeArchiveGaps(gaps: NativeArchiveGaps | undefined, waiting: Iterable<string> = []) {
+  const names = [...gaps?.lost ?? [], ...waiting];
+  if (!gaps?.missing && !names.length) return {};
+  const queued = leaveBehind({ stalls: 0, skipped: gaps?.skipped ?? [], missing: false }, names);
+  // The names may not all fit. The lists that start over now will find the rest.
+  return { gaps: { stalls: 0, skipped: queued.skipped, missing: false }, retry: true,
+    ...(gaps?.relist || queued.relist ? { after: null, more: true } : {}),
+    ...(gaps?.relistReviewed || queued.relistReviewed ? { reviewedAfter: null } : {}) };
+}
+
+/** Decide whether an unreadable record still holds its page. A transient failure
+ * deserves the exact cursor, but one permanently unreadable record must not hide
+ * all history behind it. Busy says nothing about a record, so it always holds.
+ * The list of approved posts follows the same rule beside the archive. Without
+ * it, one bad entry there would keep the opening scan running for ever.
+ *
+ * The chat pane waits longer after each turn that changed nothing. A turn in
+ * which one list moved on is followed at once, so a fault of the other list would
+ * use up its tries within a second. Such a turn therefore counts no failure. */
+export function nativeArchiveGaps(
+  prior: NativeArchiveGaps | undefined,
+  page: NativeArchiveTurn,
+  reread: NativeArchiveRead | null,
+  reviewed: NativeArchiveTurn = null,
+): { gaps: NativeArchiveGaps; hold: boolean; ended: boolean; holdReview: boolean; reviewEnded: boolean } {
+  const archiveMoved = moved(page) || !!reread?.covered.length, reviewMoved = moved(reviewed);
+  const main = archiveStall(prior?.stalls ?? 0, reviewMoved ? excused(page) : page);
+  const review = archiveStall(prior?.reviewStalls ?? 0, archiveMoved ? excused(reviewed) : reviewed);
+  let gaps = leaveBehind({ ...(prior ?? { skipped: [], missing: false }), stalls: main.stalls, reviewStalls: review.stalls },
+    [...main.passed, ...review.passed]);
+  if (main.ended) gaps = { ...gaps, missing: true, relist: true };
+  if (review.ended) gaps = { ...gaps, missing: true, relistReviewed: true };
+  if (reread) {
+    for (const action of [...reread.covered, ...reread.waiting ?? []]) gaps = foundNativeReceived(gaps, action) ?? gaps;
+    // The records that were read and failed go to the end of the queue, wherever
+    // they stood in it. Those that contention kept from being read stay in front.
+    const failed = new Set(reread.failed);
+    // A read beside a page of either list is an extra one. Counting it would
+    // leave the record fewer tries after the scan, where the pauses grow.
+    const tried = gaps.skipped.filter(row => failed.has(row.action))
+      .map(row => page || reviewMoved ? { ...row, early: true } : { ...row, tries: row.tries + 1 });
+    const again = tried.filter(row => row.tries < ARCHIVE_TRIES);
+    gaps = { ...gaps, skipped: [...gaps.skipped.filter(row => !failed.has(row.action)), ...again] };
+    const given = tried.filter(row => row.tries >= ARCHIVE_TRIES).map(row => row.action);
+    if (given.length) {
+      const lost = [...new Set([...gaps.lost ?? [], ...given])], full = lost.length > NATIVE_RECEIVED_WINDOW;
+      gaps = { ...gaps, missing: true, lost: lost.slice(0, NATIVE_RECEIVED_WINDOW),
+        ...(full && { relist: true, relistReviewed: true }) };
+    }
+  }
+  return { gaps, hold: main.hold, ended: main.ended, holdReview: review.hold, reviewEnded: review.ended };
+}
+
 async function readNativeArchiveBodies(
   invoke: NativeInvoke,
   address: Record<string, unknown>,
   ids: string[],
   current: () => boolean,
   onVerified?: (id: string, item: NativeReceived | null) => void,
+  skip: (id: string) => boolean = () => false,
+  live = false,
 ) {
   const items: NativeReceived[] = [];
   const covered: string[] = [];
-  let incomplete = false;
+  const failed: string[] = [];
+  const waiting: string[] = [];
   let blocked = false;
   for (const id of ids) {
     if (!current()) return null;
+    // Ask just before each read. An earlier body can change what is needed.
+    if (skip(id)) continue;
     try {
-      const raw = await invoke("get_message_page", { ...address, archivedAction: id, presentation: "signed-reply" });
+      const raw = await invoke("get_message_page",
+        { ...address, [live ? "receivedAction" : "archivedAction"]: id, presentation: "signed-reply" });
       if (!current()) return null;
-      const item = decodeNativeReceived(raw, id, "received-archive");
+      const item = decodeNativeReceived(raw, id, live ? "received-live" : "received-archive");
       if (item) items.push(item);
       covered.push(id);
       onVerified?.(id, item);
@@ -522,17 +704,219 @@ async function readNativeArchiveBodies(
         blocked = true;
         break;
       }
-      incomplete = true;
+      if (isNativeSaveWaiting(failure)) waiting.push(id);
+      else failed.push(id);
     }
   }
-  return { items, covered, incomplete, blocked };
+  return { items, covered, failed, waiting, incomplete: failed.length > 0, blocked };
 }
 
-export function updateNativeReceived(rows: NativeReceived[], action: string, item: NativeReceived | null): NativeReceived[] {
-  const index = rows.findIndex(row => row.action === action);
-  if (index < 0) return item ? [...rows, item].slice(-64) : rows;
-  if (!item) return rows.filter(row => row.action !== action);
-  return rows.map((row, at) => at === index ? item : row);
+/** Rows shown at first, and added by each request for earlier messages. */
+export const NATIVE_RECEIVED_WINDOW = 64;
+/** Native retains at most this many received records for a conversation. */
+export const NATIVE_RECEIVED_LIMIT = 2048;
+
+/** How far past this device's clock a signed time still counts as recent. The
+ * same grace as `CLOCK_SKEW_GRACE_MS` in `catcoms-app`. */
+export const NATIVE_CLOCK_GRACE_MS = 5 * 60_000;
+
+/** What a scan remembers about a received row: its signer and signed time, never
+ * its text. This can rank a row but cannot show one. */
+type ReceivedClaim = { signer: string | null; ms: number };
+export type NativeReceivedClaims = Map<string, ReceivedClaim>;
+// A u64 above 2^53 loses precision here, but it is far past any real clock.
+const claimOf = (row: NativeReceived): ReceivedClaim =>
+  ({ signer: row.presentation?.signer ?? null, ms: Number(row.presentation?.presented_ms ?? "-1") });
+
+/** Order rows by their claim to a window of `limit` rows, strongest first.
+ *
+ * An author signs their own time and nothing checks it, so it decides only part
+ * of the window:
+ * - A time past our clock plus the grace is no claim to be recent. Such rows rank
+ *   below all others of the unshared half. Among themselves they still go by
+ *   signed time: for a reader whose own clock is slow they are the recent ones.
+ * - Half of the window is shared out equally between the authors, and each fills
+ *   their share with their own newest rows. A slow or wild clock, at either end,
+ *   therefore cannot hide everything an author wrote. With more authors than
+ *   places in that half, it goes to the newest rows among the authors' own newest
+ *   ones, so people who left long ago cannot push out the current conversation.
+ *
+ * An author who posts many rows with honest times can still fill the other half.
+ * Equal times go by ActionId, so that every scan makes the same choice. This
+ * order picks rows only. What the reader sees keeps the signed time. */
+function rankReceived(claims: Iterable<readonly [string, ReceivedClaim]>, limit: number, now: number): string[] {
+  type Ranked = { action: string; ms: number; shared: boolean; ahead: boolean };
+  const newestFirst = (a: Ranked, b: Ranked) => b.ms - a.ms || (a.action < b.action ? 1 : -1);
+  const byTime = (a: Ranked, b: Ranked) => Number(a.ahead) - Number(b.ahead) || newestFirst(a, b);
+  const authors = new Map<string | null, Ranked[]>();
+  for (const [action, { signer, ms }] of claims) {
+    const row = { action, ms, shared: false, ahead: ms > now + NATIVE_CLOCK_GRACE_MS };
+    const own = authors.get(signer);
+    if (own) own.push(row); else authors.set(signer, [row]);
+  }
+  const half = Math.floor(limit / 2), share = Math.max(1, Math.floor(half / authors.size));
+  const shares: Ranked[] = [];
+  for (const [signer, own] of authors) {
+    // Rows without a signed time have no known author to share with.
+    if (signer !== null) shares.push(...own.sort(newestFirst).slice(0, share));
+  }
+  for (const row of shares.sort(byTime).slice(0, half)) row.shared = true;
+  return [...authors.values()].flat()
+    .sort((a, b) => Number(b.shared) - Number(a.shared) || byTime(a, b))
+    .map(row => row.action);
+}
+
+/** Bound a received window by age. Native pages by ActionId, which is a hash, so
+ * neither position nor arrival says which rows are recent. Survivors keep their
+ * order. */
+export function keepNewestReceived(rows: NativeReceived[], limit = NATIVE_RECEIVED_WINDOW, now = Date.now()): NativeReceived[] {
+  if (rows.length <= limit) return rows;
+  const kept = new Set(rankReceived(rows.map(row => [row.action, claimOf(row)] as const), limit, now).slice(0, limit));
+  return rows.filter(row => kept.has(row.action));
+}
+
+/** One message as the timeline orders it. `stamp` is the signed time, and `live`
+ * says that a notice brought the row rather than a scan of the archive. */
+type TimelineRow = { action: string; signer: string | undefined; stamp: string | undefined; received: boolean; live: boolean };
+
+/** Orders the messages of one open conversation.
+ *
+ * Rows go by their signed time. Nothing checks that time, so a received row that
+ * is dated past our clock plus the grace would sit at the end for as long as its
+ * date is ahead, with every new message above it. Such a row keeps a place of
+ * its own instead:
+ * - One that arrives while the conversation is open goes where it arrived.
+ * - For one that was already stored, nobody here knows when it arrived. These
+ *   rows alternate with the newest other messages, one above each. A dozen of
+ *   them then neither cover what others wrote nor drop out of sight themselves.
+ *   Rows of one signer stay in the order in which they were signed.
+ *
+ * A place is settled once the opening scan is over and does not change after
+ * that, whatever is read again. Only the order is touched here: the row still
+ * shows its signed time, and `misdated` lets the view say why it sits there. */
+export class NativeTimelineOrder {
+  // The time that a misdated row sorts by. Null until the opening scan ends.
+  private readonly places = new Map<string, bigint | null>();
+  private opened = false;
+
+  arrange<T extends TimelineRow>(rows: readonly T[], settled: boolean, now = Date.now()): (T & { misdated: boolean })[] {
+    const limit = BigInt(now + NATIVE_CLOCK_GRACE_MS);
+    const entries = rows.map(row => {
+      const signed = row.stamp === undefined ? null : BigInt(row.stamp);
+      if (row.received && signed !== null && signed > limit && !this.places.has(row.action)) {
+        // Rows that are there when the view opens say nothing about their arrival.
+        this.places.set(row.action, row.live && this.opened ? BigInt(now) : null);
+      }
+      const place = row.received ? this.places.get(row.action) : undefined;
+      return { row: { ...row, misdated: place !== undefined }, signed, at: place === undefined ? signed : place, open: place === null };
+    });
+    this.opened = true;
+    this.fill(entries, limit, BigInt(now));
+    if (settled) for (const entry of entries) if (entry.open) this.places.set(entry.row.action, entry.at);
+    // One sender can date any number of rows ahead. Forget the oldest places
+    // long after native has let go of their rows.
+    for (const action of this.places.keys()) {
+      if (this.places.size <= 2 * NATIVE_RECEIVED_LIMIT) break;
+      this.places.delete(action);
+    }
+    return entries.sort((a, b) => {
+      // Historical replies without a signed time sort last.
+      if (a.at === null || b.at === null) {
+        if (a.at !== b.at) return a.at === null ? 1 : -1;
+      } else if (a.at !== b.at) return a.at < b.at ? -1 : 1;
+      // A place names the message that the row sits just above.
+      else if (a.row.misdated !== b.row.misdated) return a.row.misdated ? -1 : 1;
+      else if (a.signed !== b.signed) return a.signed! < b.signed! ? -1 : 1;
+      return a.row.action < b.row.action ? -1 : Number(a.row.action !== b.row.action);
+    }).map(entry => entry.row);
+  }
+
+  /** Give every row without a place the message that it sits above. */
+  private fill(entries: { row: TimelineRow & { misdated: boolean }; signed: bigint | null; at: bigint | null; open: boolean }[],
+    limit: bigint, now: bigint) {
+    const waiting = entries.filter(entry => entry.open);
+    if (!waiting.length) return;
+    const slots = entries.filter(entry => !entry.row.misdated && entry.at !== null && entry.at <= limit).map(entry => entry.at!)
+      .sort((a, b) => a < b ? -1 : Number(a > b));
+    const oldest = slots[0];
+    // Rows that already have a place never move. A wider window brings in rows
+    // signed before them, and a missed notice one signed after them, so a new row
+    // goes between the older and the newer rows of its own signer.
+    const placed = new Map<string | undefined, typeof entries>();
+    for (const entry of entries) {
+      if (!entry.row.misdated || entry.open || entry.at === null) continue;
+      const own = placed.get(entry.row.signer);
+      if (own) own.push(entry); else placed.set(entry.row.signer, [entry]);
+    }
+    type Signed = Pick<(typeof entries)[number], "row" | "signed">;
+    const newer = (a: Signed, b: Signed) => a.signed === b.signed ? a.row.action > b.row.action : a.signed! > b.signed!;
+    // Newest first, so the last place given to a signer is above all their later ones.
+    const last = new Map<string | undefined, bigint>();
+    for (const entry of waiting.sort((a, b) => newer(a, b) ? -1 : 1)) {
+      let above = last.get(entry.row.signer), below: bigint | undefined;
+      for (const row of placed.get(entry.row.signer) ?? []) {
+        const at = row.at!;
+        if (newer(row, entry)) { if (above === undefined || at < above) above = at; }
+        else if (below === undefined || at > below) below = at;
+      }
+      // Search anew for each row: the limits of one signer say nothing about another.
+      let next = slots.length - 1;
+      while (next >= 0 && above !== undefined && slots[next] >= above) next--;
+      const at = next >= 0 && (below === undefined || slots[next] > below)
+        ? slots.splice(next, 1)[0] : below ?? above ?? oldest ?? now;
+      entry.at = at;
+      last.set(entry.row.signer, at);
+    }
+  }
+}
+
+const sameList = (a: readonly unknown[], b: readonly unknown[]) => a.length === b.length && a.every((value, at) => value === b[at]);
+
+/** Take the `retired` actions out of an archive window, merge `rows` into it and
+ * choose the window again from everything the scan remembers.
+ *
+ * `known` is private to this conversation's archive state and is updated in
+ * place: most rows of a long scan change nothing on screen, and then the same
+ * archive object comes back so that nothing is drawn again. `wanted` lists the
+ * rows that belong in the window but have no body here. Only native can supply
+ * one. `fill` asks for the next read and is set here alone, so that no merge can
+ * name a row that nothing then reads. It ends with `wanted`: a row that cannot be
+ * read is retired after its bounded retries. `truncated` keeps older rows on
+ * offer instead of silently dropping them. */
+export function mergeNativeArchive<T extends { items: NativeReceived[]; reviewed?: NativeReceived[]; limit?: number;
+  truncated?: boolean; known?: NativeReceivedClaims; wanted?: string[]; fill?: boolean }>(
+  archive: T, rows: NativeReceived[], retired: readonly string[] = [], now = Date.now(),
+): T {
+  const limit = archive.limit ?? NATIVE_RECEIVED_WINDOW;
+  const known = archive.known ?? new Map(archive.items.map(row => [row.action, claimOf(row)] as const));
+  for (const action of retired) known.delete(action);
+  for (const row of rows) known.set(row.action, claimOf(row));
+  const ranked = rankReceived(known, limit, now);
+  // Native holds no more records than this for a conversation.
+  for (const action of ranked.splice(NATIVE_RECEIVED_LIMIT)) known.delete(action);
+  const window = ranked.slice(0, limit), kept = new Set(window);
+  const replaced = new Set([...retired, ...rows.map(row => row.action)]);
+  const items = [...archive.items.filter(row => !replaced.has(row.action)), ...rows].filter(row => kept.has(row.action));
+  const loaded = new Set(items.map(row => row.action));
+  // Read the missing rows newest first. The shares come first in the ranking, and
+  // one of them can be much older than the rows that the reader looks at.
+  const msOf = (action: string) => known.get(action)!.ms;
+  const ahead = (action: string) => Number(msOf(action) > now + NATIVE_CLOCK_GRACE_MS);
+  const wanted = window.filter(action => !loaded.has(action)).sort((a, b) => ahead(a) - ahead(b) || msOf(b) - msOf(a));
+  const fill = wanted.length > 0;
+  const reviewed = archive.reviewed?.some(row => replaced.has(row.action))
+    ? archive.reviewed.filter(row => !replaced.has(row.action)) : archive.reviewed;
+  const truncated = !!archive.truncated || ranked.length > limit;
+  if (archive.known && archive.wanted && reviewed === archive.reviewed && truncated === !!archive.truncated
+    && fill === !!archive.fill && sameList(items, archive.items) && sameList(wanted, archive.wanted)) return archive;
+  return { ...archive, items, known, wanted, fill, truncated, ...(reviewed && { reviewed }) };
+}
+
+/** Take one action out of the live rows. New rows enter through
+ * `keepNewestReceived`. An action that is not there returns the same list, so
+ * that nothing is drawn again. */
+export function removeNativeReceived(rows: NativeReceived[], action: string): NativeReceived[] {
+  return rows.some(row => row.action === action) ? rows.filter(row => row.action !== action) : rows;
 }
 export function decodeNativeOriginalPage(value: unknown, start: string, end: string | null, channel: string): NativeOriginalPage {
   const root = object(value); fields(root, ["backend", "scope", "next", "end_exclusive", "items"]);

@@ -9,6 +9,7 @@ use catcoms_app::store::{
     V2MemberSaveOutcome, V2MemberSaveRefusal, V2MemberSignRequest,
 };
 use catcoms_replication::chat::{ActionId, Body};
+use std::borrow::Cow;
 use tauri::ipc::InvokeResponseBody;
 use tokio::sync::OwnedMutexGuard;
 
@@ -62,6 +63,16 @@ const UNAVAILABLE: &str = "The local chat store is unavailable.";
 const STALE: &str = "The chat session changed. Retry with the same message.";
 const TEXT_LIMIT: usize = 8 * 1024;
 const SEND_CREDITS: usize = 8;
+/// How long a whole send command waits out other local work, from its first
+/// step to its final receipt. Past this the composer is told BUSY and repeats
+/// the same token after its own backoff.
+const CONTENTION_WINDOW_MS: u64 = 2_000;
+/// The pause between two tries doubles between these. A lock is usually free
+/// within the first one, but one that is not can take the whole window, and
+/// every try prepares this message again. Receiving waits out the same locks
+/// with the same pauses.
+pub(super) const CONTENTION_PAUSE: Duration = Duration::from_millis(25);
+pub(super) const CONTENTION_PAUSE_LONGEST: Duration = Duration::from_millis(250);
 
 struct Payment {
     _permit: OwnedSemaphorePermit,
@@ -322,7 +333,7 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
                     Ok(reply) => {
                         resolver.resolve(InvokeResponseBody::Json(reply.body));
                         original_row
-                            .filter(|_| reply.saved_local)
+                            .filter(|_| reply.wake_publisher)
                             .map(|row| row.data().member_work.clone())
                     }
                     Err(error) => {
@@ -339,19 +350,71 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
     true
 }
 
-async fn capture(state: &AppState, invocation: &Invocation) -> Result<Preparation, String> {
+/// Why one try of a send step ended without a result.
+#[derive(Debug, PartialEq, Eq)]
+enum SendRefusal {
+    /// Another try may pass, and nothing was admitted. If the window closes
+    /// first the composer is told BUSY, whatever was in the way. It repeats
+    /// this message only for a text it recognises.
+    Again,
+    /// The answer for the composer. Another try cannot change it. A fixed text
+    /// stays borrowed, because `admit` refuses while it holds the UI guards.
+    Stopped(Cow<'static, str>),
+}
+
+impl From<V2MemberSaveRefusal> for SendRefusal {
+    fn from(reason: V2MemberSaveRefusal) -> Self {
+        match reason {
+            V2MemberSaveRefusal::Busy => Self::Again,
+            // `Retained` names another message that is sealed but not saved.
+            // Only a repeat of that message can finish it, and it needs the one
+            // command permit that this send holds. So the composer is told BUSY
+            // at once, which lets the older message go first.
+            _ => Self::Stopped(refusal(reason).into()),
+        }
+    }
+}
+
+/// Whether a capture helper only met another command for a moment.
+///
+/// Founding, membership and this module share those helpers, which answer in
+/// plain text, so the same brief contention arrives under three texts. Each
+/// caller must turn all of them into the one BUSY that its own view recognises.
+pub(super) fn is_capture_busy(error: &str) -> bool {
+    [BUSY, founding::BUSY, membership::BUSY].contains(&error)
+}
+
+impl SendRefusal {
+    /// Read the answer of a capture helper. The composer recognises only this
+    /// module's BUSY. Every other text is a real answer and passes through.
+    fn from_capture(error: impl Into<String>) -> Self {
+        let error = error.into();
+        if is_capture_busy(&error) {
+            Self::Again
+        } else {
+            Self::Stopped(error.into())
+        }
+    }
+}
+
+async fn capture(state: &AppState, invocation: &Invocation) -> Result<Preparation, SendRefusal> {
     let policy = state.native_text.sources.policy();
     let mut budget = if invocation.selection.founder().is_some() {
-        Some(policy.prepare_member().map_err(|_| BUSY)?)
+        Some(policy.prepare_member().map_err(|_| SendRefusal::Again)?)
     } else {
         None
     };
-    let mut ui =
-        Some(founding::ui_capture(state, invocation.generation, &invocation.target).await?);
+    let mut ui = Some(
+        founding::ui_capture(state, invocation.generation, &invocation.target)
+            .await
+            .map_err(SendRefusal::from_capture)?,
+    );
     let mut founder = None;
     let mut joined = None;
     let result = {
-        let _commit = require_ui_session_generation(state, invocation.generation).await?;
+        let _commit = require_ui_session_generation(state, invocation.generation)
+            .await
+            .map_err(SendRefusal::from_capture)?;
         let store = state.store.lock().await;
         let table = state.servers.lock().await;
         (|| {
@@ -387,7 +450,7 @@ async fn capture(state: &AppState, invocation: &Invocation) -> Result<Preparatio
             }
         })()
     };
-    result.map_err(str::to_owned)?;
+    result.map_err(SendRefusal::from_capture)?;
     match (&invocation.selection, founder, joined) {
         (server_table::NativeSelection::Founder(_), Some(original), _) => {
             Ok(Preparation::Founder(original))
@@ -395,7 +458,7 @@ async fn capture(state: &AppState, invocation: &Invocation) -> Result<Preparatio
         (server_table::NativeSelection::Joined(row), _, Some(original)) => {
             Ok(Preparation::Joined(original, row.clone()))
         }
-        _ => Err(STALE.to_owned()),
+        _ => Err(SendRefusal::Stopped(STALE.into())),
     }
 }
 
@@ -458,79 +521,148 @@ impl PrepareWork<Preparation> {
     }
 }
 
-async fn retry_preparation<T, F>(
-    invocation: &Invocation,
-    #[cfg(test)] state: &AppState,
-    attempt: impl Fn() -> F,
+/// Repeat a try that met only momentary contention, until `deadline` on
+/// `clock`. A try and its queueing are never cut short, so a command can run
+/// past the deadline, but no further try begins there except the one owed.
+///
+/// `attempt` must own its row permit and everything it prepared, so that a
+/// refusal drops them all before the pause. The row then belongs to whoever is
+/// queued for it. Whole-close drains counted Source work, so holding any of it
+/// here would also make close wait on a sleeping send.
+async fn retry_contended<T, F>(
+    mut scope: RequestCancellation,
+    clock: &impl Clock,
+    deadline: u64,
+    on_refused: impl Fn(),
+    mut attempt: impl FnMut() -> F,
 ) -> Result<T, String>
 where
-    F: Future<Output = Result<Result<T, V2MemberSaveRefusal>, String>> + Send,
+    F: Future<Output = Result<T, SendRefusal>> + Send,
 {
-    let deadline = SystemClock.monotonic_ms().saturating_add(2_000);
-    let mut scope = invocation.scope.clone();
+    let mut retried = false;
+    let mut pause = CONTENTION_PAUSE;
     loop {
-        match attempt().await? {
-            Err(V2MemberSaveRefusal::Busy) if SystemClock.monotonic_ms() < deadline => {
-                #[cfg(test)]
-                state.native_text.send_preparation_busy.notify_one();
-                // The failed preparation is gone before waiting. The command
-                // still owns its original row, action and retry token.
-                tokio::select! {
-                    biased;
-                    _ = scope.cancelled() => return Err(STALE.into()),
-                    _ = SystemClock.sleep(Duration::from_millis(25)) => {},
-                }
-            }
-            result => return result.map_err(refusal),
+        match attempt().await {
+            Ok(done) => return Ok(done),
+            Err(SendRefusal::Stopped(answer)) => return Err(answer.into_owned()),
+            Err(SendRefusal::Again) => {}
         }
+        // A slow disk can spend the whole window on the first try. One retry
+        // is always owed, or a momentary lock would still fail the send.
+        let left = Duration::from_millis(deadline.saturating_sub(clock.monotonic_ms()));
+        if retried && left.is_zero() {
+            return Err(BUSY.into());
+        }
+        retried = true;
+        on_refused();
+        // The command keeps only its original row, action and retry token.
+        // A long pause ends with the window, so that the last try is not late.
+        tokio::select! {
+            biased;
+            _ = scope.cancelled() => return Err(STALE.into()),
+            _ = clock.sleep(pause.min(left.max(CONTENTION_PAUSE))) => {},
+        }
+        pause = (pause * 2).min(CONTENTION_PAUSE_LONGEST);
     }
 }
 
+/// One turn on the row's local work. The blocking job of a step holds a clone,
+/// so the turn also outlives a command whose observer has gone.
+type RowTurn = Arc<OwnedMutexGuard<()>>;
+
+/// Join the row's fair queue. Every try queues again, behind the work that it
+/// gave way to during its pause.
+async fn row_turn(invocation: &Invocation) -> Result<RowTurn, SendRefusal> {
+    invocation
+        .member_work
+        .foreground(invocation.scope.clone())
+        .await
+        .map(Arc::new)
+        .ok_or_else(|| SendRefusal::Stopped(STALE.into()))
+}
+
+/// Sign and preseal this request once, or find it already saved. A repeat
+/// under the same token returns the same original and never signs a second.
 async fn prepare(
     state: &AppState,
     invocation: &Invocation,
-    local: Arc<OwnedMutexGuard<()>>,
-) -> Result<V2MemberSaveOutcome, String> {
-    retry_preparation(
-        invocation,
-        #[cfg(test)]
-        state,
-        || async {
-            let preparation = capture(state, invocation).await?;
-            let work = PrepareWork {
-                preparation,
-                input: ActionInput {
-                    body: invocation.intent.body.clone(),
-                    parent: invocation.intent.parent,
-                    #[cfg(test)]
-                    _notice: None,
-                },
-                scope: invocation.scope.clone(),
-                token: invocation.intent.token,
-                channel: invocation.intent.channel,
-                _payment: invocation.payment.clone(),
-            };
-            let local = local.clone();
-            tauri::async_runtime::spawn_blocking(move || {
-                let _local = local;
-                work.run()
-            })
-            .await
-            .map_err(|_| STALE.to_owned())
+    turn: &RowTurn,
+) -> Result<V2MemberSaveOutcome, SendRefusal> {
+    let preparation = capture(state, invocation).await?;
+    let work = PrepareWork {
+        preparation,
+        input: ActionInput {
+            body: invocation.intent.body.clone(),
+            parent: invocation.intent.parent,
+            #[cfg(test)]
+            _notice: None,
         },
-    )
+        scope: invocation.scope.clone(),
+        token: invocation.intent.token,
+        channel: invocation.intent.channel,
+        _payment: invocation.payment.clone(),
+    };
+    let turn = turn.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _turn = turn;
+        work.run()
+    })
     .await
+    .map_err(|_| SendRefusal::Stopped(STALE.into()))?
+    .map_err(SendRefusal::from)
+}
+
+/// Turn the presealed original into the one job that may write it.
+async fn prepare_job(
+    state: &AppState,
+    invocation: &Invocation,
+    turn: &RowTurn,
+) -> Result<Worker<SaveJob>, SendRefusal> {
+    let worker = Worker {
+        value: capture(state, invocation).await?,
+        _payment: invocation.payment.clone(),
+    };
+    let (turn, scope) = (turn.clone(), invocation.scope.clone());
+    let token = invocation.intent.token;
+    let prepared = tauri::async_runtime::spawn_blocking(move || {
+        let _turn = turn;
+        worker.map(|value| match value {
+            Preparation::Founder(original) => original
+                .finish_admission(token)
+                .map(FinalPreparation::Founder),
+            Preparation::Joined(original, row) => {
+                if original.is_capture_busy_cached() {
+                    return Err(V2MemberSaveRefusal::Busy);
+                }
+                original
+                    .finish_member_admission(row, token, &scope)
+                    .map(|ready| FinalPreparation::Joined(Some(ready)))
+            }
+        })
+    })
+    .await
+    .map_err(|_| SendRefusal::Stopped(STALE.into()))?;
+    let ready = prepared.value?;
+    #[cfg(test)]
+    {
+        let edge = state.native_text.send_final_edge.lock().unwrap().clone();
+        if let Some(edge) = edge {
+            edge.wait_once().await;
+        }
+    }
+    // TRY only: preparation owns counted physical Source work. Awaiting commit
+    // here would deadlock whole-close, which drains that same work.
+    admit(state, invocation, ready)
 }
 fn refusal(reason: V2MemberSaveRefusal) -> String {
     match reason {
-        V2MemberSaveRefusal::Busy => BUSY.into(),
+        // Another message's parked original clears once that message is sent
+        // again. This one keeps its token and can be repeated after it.
+        V2MemberSaveRefusal::Busy | V2MemberSaveRefusal::Retained { .. } => BUSY.into(),
         V2MemberSaveRefusal::Pressure => PRESSURE.into(),
         V2MemberSaveRefusal::Unavailable => UNAVAILABLE.into(),
         V2MemberSaveRefusal::Conflict => {
             "This retry belongs to a different message request.".into()
-        }
-        V2MemberSaveRefusal::Retained { token } => {
-            format!("Finish the earlier message first ({}).", hex::encode(token))
         }
         _ => format!(
             "The message was not confirmed ({reason:?}). Retry with the same message token."
@@ -573,11 +705,17 @@ enum SaveAdmissionRefusal {
         _original: Option<NativeTextJoinedMemberFinalPreparation<OsCryptoRng>>,
     },
 }
+/// Take the final edge without waiting for any lock.
+///
+/// Any refusal proves that no SaveJob exists: the presealed original is still
+/// in the Store's cell under this token. That is what makes another try safe.
+/// Success hands the caller the only job, which must then run and must never
+/// lead back to another admission.
 fn admit(
     state: &AppState,
     invocation: &Invocation,
     preparation: FinalPreparation,
-) -> Result<Worker<SaveJob>, String> {
+) -> Result<Worker<SaveJob>, SendRefusal> {
     let mut attempt = Attempt {
         custody: Some(Box::new(Custody {
             persist: None,
@@ -591,29 +729,31 @@ fn admit(
         job: None,
         _payment: invocation.payment.clone(),
     };
-    let result = (|| {
+    let busy = || SendRefusal::Again;
+    let stale = || SendRefusal::Stopped(Cow::Borrowed(STALE));
+    let result = (|| -> Result<(), SendRefusal> {
         let custody = attempt.custody.as_mut().unwrap();
         custody.persist = Some(
             invocation
                 .persist
                 .clone()
                 .try_lock_owned()
-                .map_err(|_| BUSY)?,
+                .map_err(|_| busy())?,
         );
         custody.commit = Some(
             state
                 .ui_session_commit
                 .clone()
                 .try_lock_owned()
-                .map_err(|_| BUSY)?,
+                .map_err(|_| busy())?,
         );
-        let store = state.store.try_lock().map_err(|_| BUSY)?;
-        let table = state.servers.try_lock().map_err(|_| BUSY)?;
+        let store = state.store.try_lock().map_err(|_| busy())?;
+        let table = state.servers.try_lock().map_err(|_| busy())?;
         let vault = store
             .as_ref()
             .and_then(MountedVault::as_text_v2)
-            .ok_or(STALE)?;
-        let row = table.native(&invocation.intent.server).ok_or(STALE)?;
+            .ok_or_else(stale)?;
+        let row = table.native(&invocation.intent.server).ok_or_else(stale)?;
         if state.ui_session_generation.load(Ordering::SeqCst) != invocation.generation
             || ui_session_closed(state)
             || state.native_text.sources.is_closing_cached()
@@ -625,7 +765,7 @@ fn admit(
             )
             || invocation.scope.is_cancelled()
         {
-            return Err(STALE);
+            return Err(stale());
         }
         let native = MemberSaveNativeAdmission::from_boxed_custody(
             attempt.custody.take().unwrap(),
@@ -658,7 +798,7 @@ fn admit(
         Ok(())
     })(); // Store/table guards have left before either whole owning result.
     drop(attempt); // native guards BEFORE any unentered Source preparation
-    result.map_err(str::to_owned)?;
+    result?;
     match admitted.job.take().unwrap() {
         Ok(job) => Ok(Worker {
             value: job,
@@ -670,75 +810,64 @@ fn admit(
                 SaveAdmissionRefusal::Joined { reason, .. } => *reason,
             };
             drop(failure);
-            Err(refusal(reason))
+            Err(match reason {
+                // The row was current a moment ago under these guards, so its
+                // head moved after the original was prepared. The next try
+                // prepares the same original again on the new head. If the row
+                // is retired meanwhile, that try's own capture stops the send.
+                V2MemberSaveRefusal::Stale => SendRefusal::Again,
+                reason => reason.into(),
+            })
         }
     }
 }
 struct Reply {
     body: String,
-    saved_local: bool,
+    /// An earlier command saved the message, or nobody knows yet whether this
+    /// one did, so the publisher has not been told. A confirmed save made here
+    /// wakes it at once.
+    wake_publisher: bool,
 }
 
 async fn execute(state: &AppState, invocation: &Invocation) -> Result<Reply, String> {
-    let local = Arc::new(
-        invocation
-            .member_work
-            .foreground(invocation.scope.clone())
-            .await
-            .ok_or(STALE)?,
-    );
-    let mut outcome = prepare(state, invocation, local.clone()).await?;
-    if outcome == V2MemberSaveOutcome::Ready {
-        let token = invocation.intent.token;
-        let preparation = retry_preparation(
-            invocation,
-            #[cfg(test)]
-            state,
-            || async {
-                let preparation = capture(state, invocation).await?;
-                let scope = invocation.scope.clone();
-                let worker = Worker {
-                    value: preparation,
-                    _payment: invocation.payment.clone(),
-                };
-                let local = local.clone();
-                let prepared = tauri::async_runtime::spawn_blocking(move || {
-                    let _local = local;
-                    worker.map(|value| match value {
-                        Preparation::Founder(original) => original
-                            .finish_admission(token)
-                            .map(FinalPreparation::Founder),
-                        Preparation::Joined(original, row) => {
-                            if original.is_capture_busy_cached() {
-                                return Err(V2MemberSaveRefusal::Busy);
-                            }
-                            original
-                                .finish_member_admission(row, token, &scope)
-                                .map(|ready| FinalPreparation::Joined(Some(ready)))
-                        }
-                    })
-                })
-                .await
-                .map_err(|_| STALE.to_owned())?;
-                Ok(prepared.value)
-            },
-        )
-        .await?;
+    // One deadline for the whole command. A window per phase would let a
+    // contended send keep its composer waiting several times as long.
+    let deadline = SystemClock
+        .monotonic_ms()
+        .saturating_add(CONTENTION_WINDOW_MS);
+    let on_refused = || {
         #[cfg(test)]
-        {
-            let edge = state.native_text.send_final_edge.lock().unwrap().clone();
-            if let Some(edge) = edge {
-                edge.wait_once().await;
+        state.native_text.send_preparation_busy.notify_one();
+    };
+    // Prepare and admit form one retried step inside one row turn. The turn
+    // ends before each pause, so another user of the row can move its head in
+    // between, and only preparing again brings the original onto that head.
+    // A refused try has started nothing. The save itself runs after this loop,
+    // so one token can never save twice from here.
+    let (mut outcome, admitted) = retry_contended(
+        invocation.scope.clone(),
+        &SystemClock,
+        deadline,
+        on_refused,
+        || async move {
+            let turn = row_turn(invocation).await?;
+            let outcome = prepare(state, invocation, &turn).await?;
+            if outcome != V2MemberSaveOutcome::Ready {
+                return Ok((outcome, None));
             }
-        }
-        // TRY only: preparation owns counted physical Source work. Awaiting
-        // commit here would deadlock whole-close, which drains that same work.
-        let job = admit(state, invocation, preparation)?;
+            let job = prepare_job(state, invocation, &turn).await?;
+            Ok((outcome, Some((job, turn))))
+        },
+    )
+    .await?;
+    let wake_publisher = admitted.is_none();
+    if let Some((job, turn)) = admitted {
+        let token = invocation.intent.token;
         #[cfg(test)]
         let io_edge = state.native_text.send_io_edge.lock().unwrap().clone();
-        let local_during_save = local.clone();
+        let turn_during_save = turn.clone();
         let report = tauri::async_runtime::spawn_blocking(move || {
-            let _local = local_during_save;
+            let _turn = turn_during_save;
             #[cfg(test)]
             if let Some(edge) = io_edge {
                 edge.wait_once();
@@ -755,16 +884,48 @@ async fn execute(state: &AppState, invocation: &Invocation) -> Result<Reply, Str
         if report == MemberSaveJobReport::Uncertain {
             return Ok(Reply {
                 body: serde_json::json!({"backend":"text-v2","disposition":"uncertain","retry_token":hex::encode(token)}).to_string(),
-                saved_local: false,
+                // The commit may have reached the disk. If it did not, this
+                // costs the publisher one short look at the outbox.
+                wake_publisher: true,
             });
         }
-        outcome = prepare(state, invocation, local).await?; // exact saved receipt
+        // The message is in the outbox now, whatever becomes of its receipt
+        // below. Without this wake it could wait for the publisher's own timer.
+        // The publisher still queues for the row behind this send.
+        invocation.member_work.publication_wake.notify_one();
+        #[cfg(test)]
+        {
+            let edge = state.native_text.send_receipt_edge.lock().unwrap().clone();
+            if let Some(edge) = edge {
+                edge.wait_once().await;
+            }
+        }
+        // Read the exact saved receipt. The first try still has the turn that
+        // saved it. A later try has given that turn up and queues for its own.
+        let mut kept = Some(turn);
+        outcome = retry_contended(
+            invocation.scope.clone(),
+            &SystemClock,
+            deadline,
+            on_refused,
+            || {
+                let kept = kept.take();
+                async move {
+                    let turn = match kept {
+                        Some(turn) => turn,
+                        None => row_turn(invocation).await?,
+                    };
+                    prepare(state, invocation, &turn).await
+                }
+            },
+        )
+        .await?;
     }
     match outcome {
         V2MemberSaveOutcome::Saved{action,ordinal}=>Ok(Reply {
             body: serde_json::json!({"backend":"text-v2","disposition":"saved-local",
                 "message_id":hex::encode(action.as_bytes()),"ordinal":ordinal.to_string(),"retry_token":hex::encode(invocation.intent.token)}).to_string(),
-            saved_local: true,
+            wake_publisher,
         }),
         V2MemberSaveOutcome::Ready=>Err("The message outcome is still being checked. Retry with the same message token.".into()),
     }
@@ -803,6 +964,225 @@ mod tests {
         for other in [ReceiveCapacity, Failed, Incomplete, Stale] {
             assert_ne!(refusal(other), PRESSURE);
         }
+    }
+
+    #[test]
+    fn capture_contention_is_retried_whichever_helper_reported_it() {
+        for busy in [BUSY, founding::BUSY, membership::BUSY] {
+            assert_eq!(
+                SendRefusal::from_capture(busy),
+                SendRefusal::Again,
+                "{busy}"
+            );
+        }
+        // A changed session or closed store is an answer. Waiting cannot help.
+        for error in [STALE, UNAVAILABLE, PRESSURE] {
+            assert_eq!(
+                SendRefusal::from_capture(error),
+                SendRefusal::Stopped(error.into())
+            );
+        }
+        assert_eq!(
+            SendRefusal::from(V2MemberSaveRefusal::Busy),
+            SendRefusal::Again
+        );
+        // Another send's parked original cannot clear while this send holds the
+        // command permit, and a store refusal does not clear by itself.
+        let parked = V2MemberSaveRefusal::Retained { token: [9; 32] };
+        assert_eq!(SendRefusal::from(parked), SendRefusal::Stopped(BUSY.into()));
+        assert_eq!(
+            SendRefusal::from(V2MemberSaveRefusal::Pressure),
+            SendRefusal::Stopped(PRESSURE.into())
+        );
+    }
+
+    /// The composer repeats only a send whose answer it recognises, so both
+    /// cases end as BUSY. Each try prepares the message again. Waiting behind
+    /// a parked message is useless, and waiting for a lock must stay cheap.
+    #[test]
+    fn a_contended_send_ends_busy_at_once_or_after_a_few_prepares() {
+        use std::cell::Cell;
+        use std::future::ready;
+        use std::task::{Context, Poll, Waker};
+
+        let mut cx = Context::from_waker(Waker::noop());
+        let clock = catcoms_rt::ManualClock::new(0);
+        let (_cancel, signal) = watch::channel(false);
+        let scope = RequestCancellation::new(signal, None);
+        let prepares = Cell::new(0);
+        let mut behind = std::pin::pin!(retry_contended(
+            scope.clone(),
+            &clock,
+            CONTENTION_WINDOW_MS,
+            || {},
+            || {
+                prepares.set(prepares.get() + 1);
+                let parked = V2MemberSaveRefusal::Retained { token: [9; 32] };
+                ready(Err::<(), _>(SendRefusal::from(parked)))
+            },
+        ));
+        assert_eq!(behind.as_mut().poll(&mut cx), Poll::Ready(Err(BUSY.into())));
+        assert_eq!(prepares.replace(0), 1);
+
+        let mut send = std::pin::pin!(retry_contended(
+            scope,
+            &clock,
+            CONTENTION_WINDOW_MS,
+            || {},
+            || {
+                prepares.set(prepares.get() + 1);
+                ready(Err::<(), _>(SendRefusal::from(V2MemberSaveRefusal::Busy)))
+            },
+        ));
+        for elapsed in 0..CONTENTION_WINDOW_MS {
+            assert!(send.as_mut().poll(&mut cx).is_pending(), "{elapsed} ms");
+            clock.advance_ms(1);
+        }
+        // The last pause is cut short, so the answer is not late either.
+        assert_eq!(send.as_mut().poll(&mut cx), Poll::Ready(Err(BUSY.into())));
+        assert_eq!(prepares.get(), 12);
+    }
+
+    #[test]
+    fn contended_attempts_stop_at_success_refusal_deadline_or_cancellation() {
+        use catcoms_rt::ManualClock;
+        use std::cell::Cell;
+        use std::future::ready;
+        use std::task::{Context, Poll, Waker};
+
+        let mut cx = Context::from_waker(Waker::noop());
+        let clock = ManualClock::new(0);
+        let (cancel, signal) = watch::channel(false);
+        let scope = RequestCancellation::new(signal, None);
+        let busy = || SendRefusal::Again;
+        let attempts = Cell::new(0);
+        let count = || {
+            attempts.set(attempts.get() + 1);
+            attempts.get()
+        };
+
+        // Success ends the loop. For admission, another pass is a second job.
+        let mut saved = std::pin::pin!(retry_contended(
+            scope.clone(),
+            &clock,
+            60_000,
+            || {},
+            || ready(if count() < 3 { Err(busy()) } else { Ok(7) }),
+        ));
+        assert!(saved.as_mut().poll(&mut cx).is_pending());
+        clock.advance_ms(24);
+        assert!(saved.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(attempts.get(), 1, "the pause has not ended");
+        clock.advance_ms(1);
+        assert!(saved.as_mut().poll(&mut cx).is_pending());
+        // The second pause is twice as long as the first.
+        clock.advance_ms(49);
+        assert!(saved.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(attempts.get(), 2);
+        clock.advance_ms(1);
+        assert_eq!(saved.as_mut().poll(&mut cx), Poll::Ready(Ok(7)));
+        assert_eq!(attempts.replace(0), 3);
+
+        // Even a spent window owes one retry, then reports the exact text the
+        // composer recognises. The deadline is absolute, so a later phase of
+        // the same command gets no window of its own.
+        let mut spent = std::pin::pin!(retry_contended(
+            scope.clone(),
+            &clock,
+            clock.monotonic_ms(),
+            || {},
+            || {
+                count();
+                ready(Err::<(), _>(busy()))
+            },
+        ));
+        assert!(spent.as_mut().poll(&mut cx).is_pending());
+        clock.advance_ms(25);
+        assert_eq!(spent.as_mut().poll(&mut cx), Poll::Ready(Err(BUSY.into())));
+        assert_eq!(attempts.replace(0), 2);
+
+        let mut refused = std::pin::pin!(retry_contended(
+            scope.clone(),
+            &clock,
+            u64::MAX,
+            || {},
+            || {
+                count();
+                ready(Err::<(), _>(SendRefusal::from(
+                    V2MemberSaveRefusal::Pressure,
+                )))
+            },
+        ));
+        assert_eq!(
+            refused.as_mut().poll(&mut cx),
+            Poll::Ready(Err(PRESSURE.into()))
+        );
+        assert_eq!(attempts.replace(0), 1);
+
+        // Locking the vault ends the wait without another pass, even when the
+        // pause ended at the same moment.
+        let mut cancelled = std::pin::pin!(retry_contended(
+            scope,
+            &clock,
+            u64::MAX,
+            || {},
+            || {
+                count();
+                ready(Err::<(), _>(busy()))
+            },
+        ));
+        assert!(cancelled.as_mut().poll(&mut cx).is_pending());
+        cancel.send_replace(true);
+        clock.advance_ms(25);
+        assert_eq!(
+            cancelled.as_mut().poll(&mut cx),
+            Poll::Ready(Err(STALE.into()))
+        );
+        assert_eq!(attempts.get(), 1);
+    }
+
+    /// The row belongs to its other users while a contended send pauses, and
+    /// the next try waits its turn behind them.
+    #[test]
+    fn contended_send_gives_the_row_to_others_during_its_pause() {
+        use std::task::{Context, Poll, Waker};
+
+        let mut cx = Context::from_waker(Waker::noop());
+        let clock = catcoms_rt::ManualClock::new(0);
+        let work = server_table::NativeMemberWork::new();
+        let (_cancel, signal) = watch::channel(false);
+        let scope = RequestCancellation::new(signal, None);
+        let tries = AtomicUsize::new(0);
+        let (work, tries, permit_scope) = (&work, &tries, &scope);
+        let mut send = std::pin::pin!(retry_contended(
+            scope.clone(),
+            &clock,
+            2_000,
+            || {},
+            || async move {
+                let _turn = work
+                    .foreground(permit_scope.clone())
+                    .await
+                    .ok_or_else(|| SendRefusal::Stopped(STALE.into()))?;
+                if tries.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Err(SendRefusal::Again);
+                }
+                Ok(())
+            },
+        ));
+        assert!(send.as_mut().poll(&mut cx).is_pending());
+        let reader = work
+            .try_background()
+            .expect("the pause leaves the row to its other users");
+        clock.advance_ms(25);
+        assert!(
+            send.as_mut().poll(&mut cx).is_pending(),
+            "the next try queues behind the reader"
+        );
+        assert_eq!(tries.load(Ordering::SeqCst), 1);
+        drop(reader);
+        assert_eq!(send.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
+        assert_eq!(tries.load(Ordering::SeqCst), 2);
     }
 
     pub(super) struct PaymentNotice {

@@ -229,16 +229,16 @@ impl NativeTextColdFounderSource {
         let genesis = self.genesis.is_some();
         if genesis {
             if let Some(budget) = runtime.2 {
+                // A registry listing can hold the metadata slot for a moment,
+                // here and at each selected-source check below.
                 self.restore_promoted_genesis_sdk(budget, caller)
-                    .map_err(|error| match error {
-                        AppError::ChatV2ArchiveBusy => Refusal::Busy,
-                        _ => Refusal::Stale,
-                    })?;
+                    .map_err(|error| Refusal::from_store(&error, Refusal::Stale))?;
             } else if self.genesis_sdk.is_none() {
                 return Err(Refusal::Unavailable);
             }
         } else {
-            self.restore_first_add(caller).map_err(|_| Refusal::Stale)?;
+            self.restore_first_add(caller)
+                .map_err(|error| Refusal::from_store(&error, Refusal::Stale))?;
         }
         let context = self.outbox_context().map_err(|_| Refusal::Stale)?;
         let genesis_files = &mut self.genesis;
@@ -318,15 +318,12 @@ impl NativeTextColdFounderSource {
                             .with_checked_member_parts(store, &self.source, prepare)
                     }
                 })
-                .map_err(|error| match error {
-                    AppError::ChatV2ArchiveBusy => Refusal::Busy,
-                    _ => Refusal::Unavailable,
-                })?;
+                .map_err(|error| Refusal::from_store(&error, Refusal::Unavailable))?;
         if caller.is_cancelled() || cut.is_cancelled() {
             return Err(Refusal::Cancelled);
         }
         self.require_recovered_checkpoint(caller)
-            .map_err(|_| Refusal::Stale)?;
+            .map_err(|error| Refusal::from_store(&error, Refusal::Stale))?;
         guarded
     }
 
@@ -359,7 +356,7 @@ impl NativeTextColdFounderSource {
         caller: &RequestCancellation,
     ) -> Result<(), Refusal> {
         self.require_recovered_checkpoint(caller)
-            .map_err(|_| Refusal::Stale)?;
+            .map_err(|error| Refusal::from_store(&error, Refusal::Stale))?;
         self.member
             .as_ref()
             .ok_or(Refusal::Stale)?

@@ -323,8 +323,8 @@ jobs:
         run: >-
           node --experimental-strip-types --import ./scripts/test-dom.mjs
           --import ./scripts/test-svelte.mjs --test
-          src/native-text-history.test.ts src/native-text-app.test.ts src/native-saved-chat.test.ts
-          src/native-text-driver.test.ts src/native-text-intents.test.ts src/native-text-session.test.ts
+          src/native-text-history.test.ts src/native-text-app.test.ts src/native-text-flow.test.ts
+          src/native-saved-chat.test.ts src/native-text-driver.test.ts src/native-text-intents.test.ts src/native-text-session.test.ts
           src/native-text-audit-component.test.ts src/native-text-founder-route.test.ts
           src/visual-native-text-fixture.test.ts
           src/tauri-command-security.test.ts src/studio-exit-routes.test.ts
@@ -567,7 +567,15 @@ jobs:
           if scope == 'native-membership':
               cases = membership + held_review + native_row_roles + [
                   ('native-history-send-during-scan', 'native_text::tests::native_text_history_send_during_a_populated_revision_scan', 1),
-                  ('native-profile-publication-recovery', 'native_text::tests::chat_bubbles::native_server_profiles_save_solo_and_relay_the_latest_after_both_authors_leave', 1),
+                  # A pattern that ends in `::` runs its whole module. The count
+                  # fails the job when a test is added there, removed or moved
+                  # away. Raise it with each new test. It misses a rename.
+                  ('native-send-contention', 'native_text::tests::send_contention::', 5),
+                  ('native-publication-contention', 'native_text::tests::publication_contention::', 2),
+                  ('native-receiving-contention', 'native_text::receiving::', 27),
+                  ('native-copy-receipts', 'native_text::copy_receipts::', 10),
+                  ('native-workspace-peer', 'native_text::workspace_peer::', 2),
+                  ('native-profile-publication-recovery','native_text::tests::chat_bubbles::native_server_profiles_save_solo_and_relay_the_latest_after_both_authors_leave', 1),
                   ('native-mint-busy-replay', 'native_text::tests::native_mint_busy_before_dispatch_and_after_save_replays_the_same_packet', 1),
                   ('native-history-reply-retirement', 'native_text::tests::native_text_history_reply_rechecks_same_id_incarnation_and_does_not_hold_source_across_lock', 1),
                   ('native-worker-generation', 'native_text::connected::a_waiting_worker_claim_cannot_duplicate_or_retire_a_newer_group', 1),
@@ -706,7 +714,7 @@ jobs:
                   cwd = native_dir
               else:
                   command = base_command + [pattern, '--', '--test-threads=1']
-                  if scope in ('native-founder-restart', 'native-first-add', 'native-later-add', 'native-remove-recovery', 'native-membership', 'native-rejoin', 'native-governing', 'native-review', 'native-bubbles'):
+                  if scope in ('native-founder-restart', 'native-first-add', 'native-later-add', 'native-remove-recovery', 'native-membership', 'native-rejoin', 'native-governing', 'native-review', 'native-bubbles') and not pattern.endswith('::'):
                       command.append('--exact')
                   if name == 'native-history-send-during-scan' or scope in ('native-first-add', 'native-later-add', 'native-remove-recovery', 'native-rejoin', 'native-governing', 'native-review', 'native-bubbles'):
                       command.append('--nocapture')
