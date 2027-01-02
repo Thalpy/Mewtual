@@ -229,6 +229,8 @@ dependency from the frame's original connected carrier and retry the signed chil
 An authenticated reply can lead to another missing signed ancestor on that carrier.
 The founder attempts up to four recoveries per frame, one in flight at a time. Each
 reply and archive write requires the same live subscription and selected founder state.
+Separately, a founder can page the own outbox of a connected member that approved its
+contact, and recover that member's posts without a live frame.
 
 The desktop reply composer seals the exact target ActionId with the existing
 Create token and body. Native checks the original durable receipt first. A
@@ -269,9 +271,11 @@ transport peers. A reply is sealed to the exact request ciphertext. Older
 peers can still serve exact-ID dependency requests and decline discovery.
 
 A page scans at most eight consecutive provider-local outbox ordinals.
-Its first reply freezes the exclusive end. The requester derives the next
-position from the window, including when all IDs in it were filtered out.
-Appends appear in a later sweep. The provider releases IDs only for the
+Its first reply proves the exclusive end, and each later window must carry that
+same end. The requester derives the next position from the window, including when
+all IDs in it were filtered out. A sweep can ask for a fresh end, which also brings
+in posts added since, and can read a few of the newest windows before the rest.
+`docs/MESSAGE-FLOW.md` describes that order. The provider releases IDs only for the
 requested channel and its current Admission, including submitted originals
 and ordinary edits and deletions. Held records stay local. An approved peer
 can observe the size of the scanned ordinal range. Page gaps and the end of
@@ -293,7 +297,8 @@ guarded read.
 
 The desktop runs one recovery worker per original joined row. It rotates
 through approved contacts and attempts at most one page or original in a
-turn. A slice yields after four pages and retains the exact earlier cursor.
+turn. A slice yields after four pages and retains the exact earlier cursor. An
+own-outbox sweep gives its page up after about eight and keeps only its position.
 An unavailable original keeps a rescan due while other originals and
 contacts can still progress. A failed connection, retired admission or
 replaced approval discards its old page. Each parked page retains bounded
@@ -329,8 +334,9 @@ finishes. One physical page read remains in flight across view changes.
 A Busy body leaves the cursor unchanged while earlier confirmed deletions
 in that page still retire their live copies.
 
-The worker scans one approved author's outbox at a time. It can resume a
-paused slice on the same lease and safely starts again after a restart.
+The worker interleaves the sweeps of its approved contacts. An own-outbox walk
+keeps its position when its page is released or expires, and the next first page
+repeats every check. A restart of the app safely starts it over.
 The semantic ledger still limits this traversal to 64 actions and 1 MiB.
 An absent local ancestor or a chain beyond the stage's capacity defers that
 action. Persisted frontiers, retry without a reachable author and bounded

@@ -1017,7 +1017,14 @@ async fn execute_archive(
                 "ids": ids,
                 "more": page.as_ref().is_some_and(|page| page.has_more()),
             });
-            if page.as_ref().is_some_and(|page| page.at_capacity()) {
+            // The stored count stays below the byte limit when the next record
+            // would pass it. A refused save shows that the archive is full too.
+            // Only an available archive may report this. The window refuses the
+            // whole reply otherwise.
+            if page
+                .as_ref()
+                .is_some_and(|page| page.at_capacity() || local.archive_full())
+            {
                 body["atCapacity"] = true.into();
             }
             Ok(Response::ArchivePage(ArchivePageOutput {

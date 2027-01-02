@@ -189,8 +189,31 @@ impl V2FounderMemberDependencyAccess<'_> {
         )
     }
 
-    /// Return the exact signed original only for a verified live author,
-    /// independently of the existing turn's authenticated archive holder.
+    /// Prepare an exact request for an original that the discovered holder
+    /// signed itself: one it offered from its own outbox, or the Create of its
+    /// own Edit or Delete. An archive request for the same ID would miss,
+    /// because a member's archive holds only the posts it received.
+    pub fn prepare_holder_original(
+        &self,
+        verifier: &V2GeneralPrefixVerifier,
+        holder: &discovery::DiscoveredV2Member,
+        action: ActionId,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<PreparedV2MemberDependencyRequest, SyncError> {
+        let route = self.archive_route(verifier, holder)?;
+        PreparedV2MemberDependencyRequest::prepare(
+            self.group,
+            self.device,
+            self.scope,
+            route,
+            action,
+            rng,
+        )
+    }
+
+    /// Return the exact signed original only for a verified live author. An
+    /// archive relay may carry any such author, independently of the turn's
+    /// authenticated holder. An own original must be the holder's own work.
     pub fn open_archive_original(
         self,
         verifier: &V2GeneralPrefixVerifier,
@@ -199,11 +222,18 @@ impl V2FounderMemberDependencyAccess<'_> {
         wire: &[u8],
     ) -> Result<Option<SelectedV2MemberEnvelope>, SyncError> {
         let route = self.archive_route(verifier, holder)?;
-        if !request.is_archive_relay() {
+        // Author-copy requests have their own endpoint and stay refused here.
+        if !request.is_archive_relay() && !request.is_own_original() {
             return Err(SyncError::JoinRejected);
         }
         let opened = request.open_reply(self.group, self.device, &self.scope, route, wire)?;
         if let Some(original) = &opened {
+            // Every member can derive the reply key, so a changed client could
+            // pass another live member's original off as its own. The checks
+            // on the author below would accept that.
+            if request.is_own_original() && original.admission_data() != holder.admission_data() {
+                return Err(SyncError::JoinRejected);
+            }
             require_live_relay_author(verifier, original.admission_data(), original.action_data())?;
         }
         if !self.observation.is_current_cached() {

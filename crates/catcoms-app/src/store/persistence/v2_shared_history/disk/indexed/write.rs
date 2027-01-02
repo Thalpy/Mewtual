@@ -33,8 +33,10 @@ impl SharedHistoryDisk {
             // A true saved retry draws nothing and never reconstructs a WAL.
             return Ok((Zeroizing::new(Vec::new()), None));
         }
+        // The action is not saved yet and this function writes nothing, so
+        // both limits below may report a full archive.
         if head.count >= self.quota.records as u64 {
-            return Err(refused());
+            return Err(AppError::ChatV2ArchiveFull);
         }
         let indexes = index::ActionIndex::new(key, self.indexed_layout()?, self.scope);
         let row = row(expected, admission, original, bundle);
@@ -73,7 +75,7 @@ impl SharedHistoryDisk {
             pages.iter().map(|(_, page)| page.as_bytes().len()),
         )?;
         if bytes > self.quota.bytes as u64 {
-            return Err(refused());
+            return Err(AppError::ChatV2ArchiveFull);
         }
         let borrowed = pages
             .iter()
@@ -619,8 +621,10 @@ impl PreparedSharedHistorySave {
         }
         let path = disk.directory.child(WAL);
         if self.attempt.is_none() {
-            disk.indexed_recover_locked(key)?;
+            let recovered = disk.indexed_recover_locked(key)?;
             if let Some(selected) = self.prior_selection(disk, key)? {
+                // Finishing an interrupted write of this record adds it.
+                self.already_saved = recovered != Some(selected);
                 return Ok(selected);
             }
             let original = self.indexed.as_mut().ok_or_else(refused)?;

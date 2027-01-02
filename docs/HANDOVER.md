@@ -277,6 +277,17 @@ It cannot measure public relay reachability.
   needs migration, crash recovery and bounded-read qualification before
   raising the 2,048-record or 256 MiB limits. Progress across restart still
   needs a durable checkpoint and a fresh authorized peer exchange.
+  A full archive now has its own refusal, returned only before any write. The
+  row pauses exact fetches for five minutes, keeps confirming copies of its own
+  messages and shows the full-history notice. Only a newly written record ends the
+  pause early, because a saved record is accepted again without any free space. The
+  refusal is kept only in memory, so after a restart the notice returns with the next
+  refused save, or at once if the archive is at a limit. A
+  child of a refused parent still leaves one uncertain change and a refresh. Both
+  own-outbox sweeps, joined and founder, read up to three newest windows before the
+  full ascending walk. They remain two separate schedulers. On a joined row, archive
+  sweeps can hold at most six of the eight page places, because they keep a place
+  until their list ends.
 * **C03** — Only the local founder's explicit creation-time TCP relay can
   use DNS. Native WSS, QUIC and restoring named relays on restart remain open.
 * **C06** — The sender retains a bounded set of inactive exact observations
@@ -601,6 +612,23 @@ founder's clean own outbox under its original checks.
 The optional archive worker releases expired cursors and gives aging
 continuations priority. It keeps two open sweeps at most, so full
 archives can delay later holders even when live receive stays active.
+
+The original author alone is now enough. After its first archive page on a
+connection, the founder also reads that member's own outbox and selects its missed
+posts. Later rounds read the whole archive first, unless a loss that names this
+member while it rests moves the own outbox forward, at most once for each completed
+archive sweep. A loss during the last pages of an own-outbox sweep still waits for
+the next whole archive. The author must have approved the founder's contact. Members who only joined by
+invite are still not covered and still refuse. Progress through a long outbox
+lasts until the connection or the group's selected governing head changes, so every
+admitted or removed member starts it over. A slice ends after about eight pages and leaves
+its open sweep to other holders, then continues from the same position. After 256
+pages in all, the holder's whole archive is swept again before the walk goes on.
+
+Two costs remain as follow-ups. An idle founder reads every contact's complete own
+outbox again in each round, even when nothing in it changed. While a received
+archive is full, founder and joined sweeps still read whole archive lists, even from
+a holder that has no copy left to confirm.
 
 The Windows TCP fixture passed in 168 seconds. It refused the unapproved
 inventory request, delivered fresh text while a real exact archive
@@ -1370,10 +1398,12 @@ separately. It records no contact details.
 
 A joined worker tracks distinct authenticated gossip publishers from dropped
 frames in arrival order. It can move the oldest eligible publisher's
-own-outbox inventory turn forward. Repeat hints keep their original place.
+own-outbox inventory turn forward. It can also add one refresh and up to three
+newest windows between full ascending slices. Repeat hints keep their original place.
 An aged hint is pruned after 30 seconds if its publisher is absent from the
-current contacts. A full queue drops such publishers at once, and a loss that
-found no room brings the ordinary sweeps forward, at most every 30 seconds.
+current contacts. A full queue drops such publishers at once. A loss that found
+no room brings resting sweeps forward and makes a running one look at the newest
+posts too, at most every 30 seconds.
 The usual approval, backoff, paid-page and exact-replay rules apply.
 A normal discovery turn follows a nominated turn. The real TCP regression
 filled the native inbox, observed the publisher hint and then read the
@@ -2559,6 +2589,61 @@ still missed two originals on Linux and three on Windows. Both focused
 ledger tests independently passed with 20 and 50 authors, including
 reordered delivery and concurrent original, reply, edit and delete
 records. Those ledger tests do not exercise native membership or TCP.
+
+## Interrupted Chat V2 server creation
+
+Creating a server saves a Pending registry row, then its network file, and
+activates the row last. The new signing device is only in memory when Pending
+is saved. Closing or crashing before activation therefore leaves a vault that
+this version cannot open again. Only a creation that had already saved its
+whole founder source might be finished later, and no code does that today. A
+retry with the same request works only while Mewtual stays open. The user guide
+says so at **Resume creating**.
+
+Within one attempt, `found_server` adds the advice to keep Mewtual open to every
+error between the Pending save and activation, including busy and interrupted, and
+to a failed save that may already have written the row. Errors from the steps
+before or after do not get it. The activation step can fail after it wrote the
+active row, and then gives advice that is no longer needed. The command keeps no
+record between calls, so a retry can be wrong in two ways. If it fails at a step
+before the save, its error lacks the advice although the row is saved. If the
+server is already active and the retry fails at a step before activation, its
+error gives the advice although closing is harmless.
+
+The first error can also go unseen. Locking the vault interrupts the creation, and
+the window drops an error that arrives behind the lock. The start screen therefore
+shows fixed advice beside **Resume creating** for as long as a request to create a
+group is unfinished. It does not know how far the creation got, so it can also
+appear when nothing is saved yet or the server is already safe.
+
+Cold startup now names this state with `ChatV2FounderCreationInterrupted`. It
+requires exactly one Pending native founder row, no declared review storage,
+no joined pins, and a network file that is absent, an exact prefix, or the
+whole authenticated frame. Anything else keeps the ordinary refusal. The
+diagnosis only reads, and changes no file.
+
+A direct message founder caused the same lockout on its first cold start,
+because founder recovery refuses such a row. The driver, the native parser
+and store creation now refuse one before anything is saved.
+
+Recovery is not implemented and needs an owner's decision:
+
+- A: after the same proof, and only when the person confirms it, set the
+  whole vault folder aside and start a new vault.
+- B: finish only a creation whose complete source was already saved. Every
+  earlier stopping point stays locked.
+- C: save the signing device in a new durable format, so that any later
+  creation can resume. This does not help vaults that are already locked.
+- Separately, let an admitted creation run on to activation, within a time
+  limit, before a window close ends its session. This would make the state
+  rarer, but a crash or power loss could still cause it.
+
+The tests written for this change cover a creation stopped after the Pending
+save, each permitted and refused network file, and an activated or restored
+index. They pass on Windows, as do the desktop tests for the advice to keep the
+app open. A process stopped during `prepare_founder`, with partly written
+founder journals, has not been tried through the cold opener. It may still get
+the ordinary refusal.
 
 ## Native vaults with two Chat V2 founder rows
 

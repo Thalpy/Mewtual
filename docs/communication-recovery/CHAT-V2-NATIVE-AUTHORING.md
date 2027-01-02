@@ -75,7 +75,9 @@ barriers and on cached/no-change completion. A new equal-looking dependency
 cannot replace the original allocation on a retained retry.
 
 Cold Pending can lack the network file: Birth intentionally precedes its
-creation. It remains recoverable authenticated DATA, with no SDK grant. Cold
+creation. It is kept as authenticated DATA, with no SDK grant. No current build
+can resume it after a restart, because its signing device was only in memory.
+Cold startup names the interrupted creation and changes nothing. Cold
 activation and selected native Active/Retired loading require the bounded
 existing file and full original context. The fresh cold association is based
 on authenticated content; identical restoration before capture is legitimate.

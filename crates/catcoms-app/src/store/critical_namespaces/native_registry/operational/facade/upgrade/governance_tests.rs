@@ -8,7 +8,7 @@ use crate::store::critical_namespaces::{
 };
 use crate::store::{
     NativeIndexPolicy, NativeIndexUpgrade, NativeRegistryInstallation, NativeRegistryPolicy,
-    NativeTextGovernedStorage, NativeTextJoinedStorage,
+    NativeTextArchiveSaved, NativeTextGovernedStorage, NativeTextJoinedStorage,
 };
 use rand_chacha::ChaCha20Rng;
 use rand_core::{CryptoRng, RngCore, SeedableRng};
@@ -279,7 +279,11 @@ fn shared_history_physical_selection_reopens_the_original_promoted_files() {
         store
             .save_shared_history_record(scope, action.id(), manifest, &bundle, &mut rng)
             .unwrap(),
-        manifest,
+        NativeTextArchiveSaved {
+            manifest,
+            new_record: false,
+        },
+        "the page above already finished this record",
     );
     drop(key);
     drop(selected);
@@ -301,6 +305,41 @@ fn shared_history_physical_selection_reopens_the_original_promoted_files() {
         .unwrap();
     assert_eq!(saved.admission, admission);
     assert_eq!(saved.original.original_bytes(), raw);
+    drop(saved);
+
+    // A retry that finishes its own interrupted write adds the record. The
+    // next one finds it there.
+    let mut next = action.spec().clone();
+    next.nonce = [0x53; 16];
+    let next =
+        SignedAction::sign(&catcoms_crypto::DeviceKeypair::from_seed(&[0x48; 32]), next).unwrap();
+    let key = member_outbox_key(store).unwrap();
+    let record = PreparedSharedHistoryRecord::prepare(
+        &scope,
+        &key,
+        admission,
+        &next,
+        &next.encode(),
+        &mut rng,
+    )
+    .unwrap();
+    let manifest = record.manifest.id();
+    let bundle = record.encode_bundle().unwrap();
+    fail_next_history_wal_write_for_test();
+    assert!(store
+        .save_shared_history_record(scope, next.id(), manifest, &bundle, &mut rng)
+        .is_err());
+    for new_record in [true, false] {
+        assert_eq!(
+            store
+                .save_shared_history_record(scope, next.id(), manifest, &bundle, &mut rng)
+                .unwrap(),
+            NativeTextArchiveSaved {
+                manifest,
+                new_record,
+            },
+        );
+    }
 }
 
 #[test]

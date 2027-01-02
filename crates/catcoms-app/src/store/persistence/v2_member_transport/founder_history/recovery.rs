@@ -1,10 +1,11 @@
 //! Founder-side requests to ordinary archive holders. The original signed
-//! Discovery only identifies a connected holder. Its archive responder
-//! independently checks its own ordinary contact approval.
+//! Discovery only identifies a connected holder. That holder independently
+//! checks its own ordinary contact approval, both for its received archive
+//! and for the separate list of posts in its own outbox.
 use super::*;
 use catcoms_net::NativeChatMemberInventoryExchange;
 use catcoms_sync::owner_v2::{
-    PreparedV2ArchiveHistoryRequest, V2ArchiveHistoryCursor, V2ArchiveHistoryPage,
+    PreparedV2ArchiveHistoryRequest, PreparedV2MemberHistoryRequest, V2ArchiveHistoryCursor,
 };
 use std::sync::Weak;
 
@@ -15,6 +16,29 @@ catcoms_rt::redacted_debug! {
     NativeTextFounderArchiveInventoryReply;
     NativeTextFounderArchivePage;
     NativeTextFounderArchiveContinuation;
+}
+
+/// The two lists one approved holder can offer. Its own posts are not in its
+/// received archive, so an author who is alone online needs the second list.
+#[derive(Clone, Copy)]
+enum InventoryCursor {
+    Archive(Option<V2ArchiveHistoryCursor>),
+    OwnOutbox(V2MemberHistoryCursor),
+}
+
+/// The exact request that a reply must answer, for either list.
+enum PreparedInventory {
+    Archive(PreparedV2ArchiveHistoryRequest),
+    OwnOutbox(PreparedV2MemberHistoryRequest),
+}
+
+impl PreparedInventory {
+    fn wire_data(&self) -> &[u8] {
+        match self {
+            Self::Archive(request) => request.wire_data(),
+            Self::OwnOutbox(request) => request.wire_data(),
+        }
+    }
 }
 
 /// A bounded observation of the original attached Discovery provider.
@@ -149,10 +173,10 @@ impl ArchiveInventoryScope {
     }
 }
 
-/// Paid request to one already connected holder's ordinary archive.
+/// Paid request for one page of either list of an already connected holder.
 pub struct NativeTextFounderArchiveInventory {
     exchange: NativeChatMemberInventoryExchange,
-    prepared: PreparedV2ArchiveHistoryRequest,
+    prepared: PreparedInventory,
     scope: ArchiveInventoryScope,
     fee: Arc<DependencyPayment>,
 }
@@ -187,7 +211,7 @@ impl NativeTextFounderArchiveInventory {
 
 /// A reply that still needs the original founder's checked open.
 pub struct NativeTextFounderArchiveInventoryReply {
-    prepared: PreparedV2ArchiveHistoryRequest,
+    prepared: PreparedInventory,
     scope: ArchiveInventoryScope,
     wire: bytes::Bytes,
     _fee: Arc<DependencyPayment>,
@@ -210,7 +234,12 @@ impl NativeTextFounderArchiveInventoryReply {
 
 /// A bounded page of candidate IDs, tied to the holder's original route.
 pub struct NativeTextFounderArchivePage {
-    page: V2ArchiveHistoryPage,
+    // At most eight IDs. Both Sync decoders enforce their page size.
+    actions: Vec<ActionId>,
+    next: Option<InventoryCursor>,
+    // Present when these IDs came from the holder's own outbox, not from its
+    // archive. It keeps the end of that outbox as the page authenticated it.
+    own_outbox: Option<V2MemberHistoryPage>,
     scope: ArchiveInventoryScope,
     _fee: Arc<DependencyPayment>,
 }
@@ -218,12 +247,33 @@ pub struct NativeTextFounderArchivePage {
 impl NativeTextFounderArchivePage {
     /// IDs alone grant no permission to show, trust or persist a message.
     pub fn actions(&self) -> &[ActionId] {
-        self.page.actions()
+        &self.actions
     }
 
     pub fn into_continuation(self) -> Option<NativeTextFounderArchiveContinuation> {
         Some(NativeTextFounderArchiveContinuation {
-            cursor: self.page.continuation()?,
+            cursor: self.next?,
+            scope: self.scope,
+            _fee: self._fee,
+        })
+    }
+
+    /// First position read, first position after this page, and the outbox end
+    /// the holder gave with it. Present only for the holder's own outbox.
+    pub fn own_outbox_span(&self) -> Option<(u64, u64, u64)> {
+        self.own_outbox.as_ref().map(V2MemberHistoryPage::span)
+    }
+
+    /// Read another part of the same outbox next, such as its newest posts.
+    /// The start only orders requests. It cannot pass the end that this page
+    /// authenticated, and the holder checks its approval again.
+    pub fn into_own_outbox_window(
+        self,
+        start: u64,
+    ) -> Option<NativeTextFounderArchiveContinuation> {
+        let cursor = self.own_outbox.as_ref()?.window(start)?;
+        Some(NativeTextFounderArchiveContinuation {
+            cursor: InventoryCursor::OwnOutbox(cursor),
             scope: self.scope,
             _fee: self._fee,
         })
@@ -235,7 +285,8 @@ impl NativeTextFounderArchivePage {
         session: &FounderReceiveSession,
     ) -> Result<&NativeTextFounderArchivePeer, Refusal> {
         self.scope.require_current(session)?;
-        if self.page.actions().binary_search(&action).is_err() {
+        // An own-outbox page follows its ordinals, so its IDs are not sorted.
+        if !self.actions.contains(&action) {
             return Err(Refusal::Stale);
         }
         Ok(&self.scope.holder)
@@ -245,13 +296,16 @@ impl NativeTextFounderArchivePage {
 /// Opaque continuation of the same checked inventory. It keeps the original
 /// holder and its page payment but no reply buffer or earlier page history.
 pub struct NativeTextFounderArchiveContinuation {
-    cursor: V2ArchiveHistoryCursor,
+    cursor: InventoryCursor,
     scope: ArchiveInventoryScope,
     _fee: Arc<DependencyPayment>,
 }
 
 pub(in crate::store) enum FounderArchiveOperation<'a> {
     StartInventory(&'a NativeTextFounderArchivePeer),
+    /// The first page also proves where the holder's outbox ends, so the
+    /// caller can go on from any position with a window of that page.
+    StartOwnOutbox(&'a NativeTextFounderArchivePeer),
     ContinueInventory(&'a NativeTextFounderArchiveContinuation),
     OpenInventory(&'a NativeTextFounderArchiveInventoryReply),
     PrepareOriginal(&'a NativeTextFounderArchivePage, ActionId, bool),
@@ -264,6 +318,7 @@ impl FounderArchiveOperation<'_> {
             // The shared dependency lane admits full wire replies before
             // Sync verifies the narrower page grammar.
             Self::StartInventory(_)
+            | Self::StartOwnOutbox(_)
             | Self::ContinueInventory(_)
             | Self::PrepareOriginal(..)
             | Self::CheckCopy(_) => FOUNDER_DEPENDENCY_REPLY_FEE,
@@ -287,7 +342,21 @@ impl FounderArchiveOperation<'_> {
                 access,
                 verifier,
                 lane,
-                (holder, None, None),
+                (holder, InventoryCursor::Archive(None), None),
+                session,
+                fee,
+                rng,
+            )
+            .map(FounderReceiveOutcome::ArchiveInventoryRequest),
+            Self::StartOwnOutbox(holder) => prepare_archive_inventory(
+                access,
+                verifier,
+                lane,
+                (
+                    holder,
+                    InventoryCursor::OwnOutbox(V2MemberHistoryCursor::first()),
+                    None,
+                ),
                 session,
                 fee,
                 rng,
@@ -301,7 +370,7 @@ impl FounderArchiveOperation<'_> {
                     lane,
                     (
                         &previous.scope.holder,
-                        Some(previous.cursor),
+                        previous.cursor,
                         Some(&previous.scope),
                     ),
                     session,
@@ -317,6 +386,12 @@ impl FounderArchiveOperation<'_> {
             Self::CheckCopy(reply) => {
                 let holder = reply.archive_holder.as_ref().ok_or(Refusal::Stale)?;
                 let original = reply.open(access, verifier, session)?;
+                // An author's own signed post is no evidence of a second copy.
+                if original.as_ref().is_some_and(|original| {
+                    original.admission_data() == holder.remote().admission_data()
+                }) {
+                    return Err(Refusal::Stale);
+                }
                 let copy = original
                     .as_ref()
                     .map(|original| NativeTextArchiveCopy::checked(holder.admission(), original));
@@ -325,6 +400,11 @@ impl FounderArchiveOperation<'_> {
             }
             Self::PrepareOriginal(page, action, check_copy) => {
                 let holder = page.original_holder(action, session)?;
+                // The author's own outbox cannot confirm that a second member
+                // keeps a copy.
+                if check_copy && page.own_outbox.is_some() {
+                    return Err(Refusal::Stale);
+                }
                 // A local copy can satisfy catch-up; only the holder's exact
                 // answer can corroborate a recent local revision. Both paths
                 // still require the live grant and this page's offer.
@@ -356,7 +436,7 @@ fn prepare_archive_inventory(
     lane: &NativeChatMemberDependencies,
     (holder, cursor, previous): (
         &NativeTextFounderArchivePeer,
-        Option<V2ArchiveHistoryCursor>,
+        InventoryCursor,
         Option<&ArchiveInventoryScope>,
     ),
     session: &FounderReceiveSession,
@@ -367,9 +447,15 @@ fn prepare_archive_inventory(
         .capture_inventory(holder.peer())
         .ok_or(Refusal::Unavailable)?;
     holder.require_connection(&exchange.observe_connection())?;
-    let prepared = access
-        .prepare_archive_page(verifier, holder.remote(), cursor, rng)
-        .map_err(|_| Refusal::Stale)?;
+    let prepared = match cursor {
+        InventoryCursor::Archive(cursor) => access
+            .prepare_archive_page(verifier, holder.remote(), cursor, rng)
+            .map(PreparedInventory::Archive),
+        InventoryCursor::OwnOutbox(cursor) => access
+            .prepare_holder_history_page(verifier, holder.remote(), cursor, rng)
+            .map(PreparedInventory::OwnOutbox),
+    }
+    .map_err(|_| Refusal::Stale)?;
     // Continuations keep the same original negative, independent of the
     // previous page's buffers and their payment.
     let scope = previous.cloned().unwrap_or_else(|| ArchiveInventoryScope {
@@ -397,20 +483,36 @@ fn open_archive_inventory(
         return Err(Refusal::Stale);
     }
     reply.scope.require_current(session)?;
-    let page = access
-        .open_archive_page_reply(
-            verifier,
-            reply.scope.holder.remote(),
-            &reply.prepared,
-            &reply.wire,
-        )
-        .map_err(|_| Refusal::Failed)?;
+    let holder = reply.scope.holder.remote();
+    let (actions, next, own_outbox) = match &reply.prepared {
+        PreparedInventory::Archive(request) => {
+            let page = access
+                .open_archive_page_reply(verifier, holder, request, &reply.wire)
+                .map_err(|_| Refusal::Failed)?;
+            let next = page
+                .continuation()
+                .map(|cursor| InventoryCursor::Archive(Some(cursor)));
+            (page.actions().to_vec(), next, None)
+        }
+        PreparedInventory::OwnOutbox(request) => {
+            let page = access
+                .open_holder_history_page_reply(verifier, holder, request, &reply.wire)
+                .map_err(|_| Refusal::Failed)?;
+            // One outbox covers every channel, so a page can name nothing in
+            // this one and still continue.
+            let actions: Vec<ActionId> = page.entries().iter().map(|entry| entry.action).collect();
+            let next = page.continuation().map(InventoryCursor::OwnOutbox);
+            (actions, next, Some(page))
+        }
+    };
     reply.scope.require_current(session)?;
     if !reply.is_current_cached() {
         return Err(Refusal::Stale);
     }
     Ok(NativeTextFounderArchivePage {
-        page,
+        actions,
+        next,
+        own_outbox,
         scope: reply.scope.clone(),
         _fee: Arc::new(DependencyPayment { _fee: fee }),
     })
@@ -438,9 +540,14 @@ fn prepare_archive_original(
         requester,
         provider,
     };
-    let request = access
-        .prepare_archive_original(verifier, holder.remote(), action, rng)
-        .map_err(|_| Refusal::Stale)?;
+    // Each list has its own exact request. The holder answers an archive
+    // request from received posts only, so its own post would be a miss.
+    let request = if page.own_outbox.is_some() {
+        access.prepare_holder_original(verifier, holder.remote(), action, rng)
+    } else {
+        access.prepare_archive_original(verifier, holder.remote(), action, rng)
+    }
+    .map_err(|_| Refusal::Stale)?;
     let signal = access
         .into_observation()
         .constrain(page.scope.signal.clone())

@@ -147,6 +147,162 @@ async fn native_text_cold_founder_recovers_unseen_history_from_an_approved_holde
     solo.close().await;
 }
 
+/// The author's post reached one other member while the founder was away, so
+/// the author never sends it again. Afterwards only the author is online.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_text_founder_recovers_a_settled_post_from_its_author_alone() {
+    use catcoms_sync::owner_v2::V2_ARCHIVE_HISTORY_PAGE_SIZE;
+    // Eight originals at one local turn a second, the own outbox's turn and
+    // the rest of the archive take longer than one ordinary selection.
+    const RECOVERY: Duration = Duration::from_secs(240);
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("founder");
+    let group = "Author alone after settling";
+    let mut founder = Desktop::unlock(&path, None).await;
+    let found = found_request(&founder.window, 1, group);
+    run(&founder.queue).await;
+    founder.row = found_value(found.await.unwrap());
+    let original_row = founder.row.clone();
+    let author = governing::join_desktop(&founder, &root.path().join("author"), group).await;
+    let third = governing::join_desktop(&founder, &root.path().join("third"), group).await;
+    author.await_epoch("author", 2).await;
+    third.await_epoch("third member", 2).await;
+    let author_contact = author.share().await;
+    let third_admission = third.share().await.admission;
+    third.connect_once(&author_contact).await;
+    founder.close().await;
+
+    // The author keeps more received messages than one archive page can name.
+    let mut received = Vec::new();
+    for index in 0..=V2_ARCHIVE_HISTORY_PAGE_SIZE as u8 {
+        let message = third
+            .save(
+                "send_message",
+                10 + index,
+                json!({"text":format!("Third member {index}"),"replyTo":null}),
+            )
+            .await;
+        original(&author, message, third_admission).await;
+        received.push(message);
+    }
+    let post = author
+        .save(
+            "send_message",
+            2,
+            json!({"text":"Sent while you were away","replyTo":null}),
+        )
+        .await;
+    let digest = original(&third, post, author_contact.admission).await;
+    await_submitted(&author, post).await;
+    // An archive request to the author can never return this post.
+    let own_copy = timeout(LOCAL_SELECTION, async {
+        loop {
+            match author.selected(post).await {
+                Err(V2MemberSaveRefusal::Busy) => {
+                    SystemClock.sleep(Duration::from_millis(150)).await
+                }
+                checked => return checked,
+            }
+        }
+    })
+    .await
+    .expect("the author's archive is readable");
+    assert_eq!(own_copy, Ok(None));
+    third.close().await;
+
+    wait_for_first_add_vault_release(&path).await;
+    let founder = Desktop::reopen(&path, None, &original_row).await;
+    assert!(audit(&founder, post).await.is_empty());
+    let work = joined_work(
+        &founder.app.state::<AppState>(),
+        founder.row["server"].as_u64().unwrap(),
+    )
+    .await;
+    // The author approves the founder. Nobody else is online.
+    author.connect_once(&founder.share().await).await;
+    let recovered = timeout(RECOVERY, async {
+        while received
+            .iter()
+            .chain([&post])
+            .any(|action| work.archive_selection_time(*action).is_none())
+        {
+            SystemClock.sleep(Duration::from_millis(150)).await;
+        }
+    })
+    .await;
+    let own = work.archive_selection_time(post);
+    let archive: Vec<_> = received
+        .iter()
+        .map(|action| work.archive_selection_time(*action))
+        .collect();
+    assert!(
+        recovered.is_ok(),
+        "the author alone did not supply its own post ({own:?}) and its archive ({archive:?})"
+    );
+    // The post must not wait behind the whole archive. There is no lower limit,
+    // because a loaded computer can run out of time for every entry of the
+    // first page and save them all in a later sweep. The unit test
+    // `founder_archive_reads_the_own_outbox_after_the_first_served_page` checks
+    // that an archive page is served first, without depending on time.
+    let before = archive.iter().filter(|time| **time < own).count();
+    assert!(
+        before <= V2_ARCHIVE_HISTORY_PAGE_SIZE,
+        "the own outbox follows the first archive page, not {before} archived posts"
+    );
+    drop(work);
+    let expected = [(post, digest)];
+    assert_originals(
+        &audit(&founder, post).await,
+        &expected,
+        author_contact.admission,
+    );
+    assert_eq!(
+        founder.visible(post).await["text"],
+        "Sent while you were away"
+    );
+    author.close().await;
+    founder.close().await;
+    wait_for_first_add_vault_release(&path).await;
+    let solo = Desktop::reopen(&path, None, &original_row).await;
+    assert_originals(
+        &audit(&solo, post).await,
+        &expected,
+        author_contact.admission,
+    );
+    solo.close().await;
+}
+
+/// Wait until one accepted publication has settled this device's only post.
+async fn await_submitted(author: &Desktop, post: ActionId) {
+    timeout(LOCAL_SELECTION, async {
+        loop {
+            let read = command_after_busy(
+                &author.window,
+                &author.queue,
+                "get_message_page",
+                history::BUSY,
+                removal_history_args(
+                    &author.row,
+                    json!({"start":"0","endExclusive":null,"limit":8}),
+                ),
+            )
+            .await;
+            // A read refused under load says nothing about the post.
+            if let tauri::ipc::InvokeResponse::Ok(body) = read {
+                let page: Value = body.deserialize().unwrap();
+                let items = page["items"].as_array().unwrap();
+                let own = items.iter().find(|item| item["action"] == id_hex(post));
+                if own.is_some_and(|item| item["status"] == "submitted") {
+                    return;
+                }
+            }
+            SystemClock.sleep(Duration::from_millis(150)).await;
+        }
+    })
+    .await
+    .expect("one other member is enough for the author to settle its post");
+}
+
 async fn assert_live_while_archive_waits(
     founder: &Desktop,
     live: ActionId,
@@ -162,7 +318,15 @@ async fn assert_live_while_archive_waits(
         .expect("the approved holder receives a real archive original request");
     let waiting = probe.waiting.get().unwrap();
     assert!(waiting.authorized());
-    assert!(original.archive_selection_time(live).is_none());
+    if original.archive_selection_time(live).is_some() {
+        // The holder refreshes its archive list every 20 seconds. If the
+        // founder met the older, empty list first, it went on to the holder's
+        // own outbox and found this post there before its live delivery.
+        probe.live_publish.release.notify_one();
+        probe.exact.release.notify_one();
+        assert_eq!(founder.visible(live).await["text"], "Live while recovering");
+        return;
+    }
     let observation = original.observe_archive_overlap(live, waiting.clone());
     probe.live_publish.release.notify_one();
     assert!(

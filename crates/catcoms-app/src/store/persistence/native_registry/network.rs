@@ -156,3 +156,27 @@ impl NetworkIo {
         self.require_parents(store)
     }
 }
+
+/// Pending is committed before its network file, so a process that stops during
+/// creation leaves no file, an exact prefix, or the whole frame. A power cut may
+/// leave something else, such as a tail of zeros, and that gets the ordinary
+/// refusal. This only reads, and it adopts no output for a retry.
+pub(in crate::store) fn require_pending_output(
+    store: &ServerStore,
+    row: u64,
+    frame: &[u8],
+) -> Result<(), AppError> {
+    if row == 0 || !(40..=MAX_FRAME).contains(&frame.len()) {
+        return Err(denied());
+    }
+    let file = path(store, false, &format!("servers/{row}.native-net-v1"))?;
+    // The frame length caps the read, so a longer file refuses before its
+    // contents are loaded.
+    let Some(held) = HeldNativeInput::capture(&file, frame.len())? else {
+        return Ok(());
+    };
+    if !frame.starts_with(held.raw()) {
+        return Err(denied());
+    }
+    held.require(&file)
+}

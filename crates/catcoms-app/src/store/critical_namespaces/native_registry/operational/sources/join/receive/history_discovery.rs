@@ -263,6 +263,12 @@ impl NativeTextJoinedHistoryPage {
         }
     }
 
+    /// The scanned start, next start and proven end of an own-outbox page.
+    /// The worker uses them to order later slices, never to accept an action.
+    pub fn own_span(&self) -> Option<(u64, u64, u64)> {
+        self.data().map(V2MemberHistoryPage::span)
+    }
+
     pub fn is_current_cached(&self) -> bool {
         self.query.is_current(&self.query.row)
     }
@@ -709,6 +715,43 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
             rng,
         )
         .map(Some)
+    }
+
+    /// Ask the same own outbox for a chosen slice, or refresh its end when
+    /// `start` is `None`. The window comes from this verified page and keeps
+    /// its end; the original approval, row and connection stay bound as in a
+    /// continuation. The choice only orders requests, so no reply is trusted
+    /// any further for having been asked for first.
+    pub fn prepare_own_history_step(
+        self,
+        selection: &NativeTextJoinedRowSelection,
+        page: &NativeTextJoinedHistoryPage,
+        start: Option<u64>,
+        caller: RequestCancellation,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<NativeTextJoinedHistoryExchange, V2MemberSaveRefusal> {
+        use V2MemberSaveRefusal as Refusal;
+        if !page.query.is_current(selection) {
+            return Err(Refusal::Stale);
+        }
+        let HistoryPage::Own(own) = &page.page else {
+            return Err(Refusal::Stale);
+        };
+        let cursor = match start {
+            None => V2MemberHistoryCursor::first(),
+            Some(start) => own.window(start).ok_or(Refusal::Stale)?,
+        };
+        self.prepare_history_page(
+            selection,
+            (
+                page.query.channel,
+                page.query.peer,
+                HistoryCursor::Own(cursor),
+            ),
+            Some(&page.query),
+            caller,
+            rng,
+        )
     }
 
     /// Request one locally selected outgoing revision from a currently discovered

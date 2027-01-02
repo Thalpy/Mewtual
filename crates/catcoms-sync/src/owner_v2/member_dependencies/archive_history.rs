@@ -244,7 +244,7 @@ impl V2FounderMemberDependencyAccess<'_> {
         Ok(page)
     }
 
-    fn archive_scope(&self) -> V2JoinedMemberHistoryAccess<'_> {
+    pub(super) fn archive_scope(&self) -> V2JoinedMemberHistoryAccess<'_> {
         V2JoinedMemberHistoryAccess {
             group: self.group,
             device: self.device,

@@ -182,7 +182,7 @@ pub use persistence::v2_member_transport::founder_history::recovery::{
     NativeTextFounderArchivePeer, NativeTextFounderArchivePeers,
 };
 pub use persistence::v2_member_transport::{
-    NativeTextArchiveCopy, NativeTextCopyHolder, NativeTextFounderAudit,
+    NativeTextArchiveCopy, NativeTextArchiveSaved, NativeTextCopyHolder, NativeTextFounderAudit,
     NativeTextFounderDependencyExchange, NativeTextFounderDependencyResponse,
     NativeTextFounderFrameOutcome, NativeTextFounderReceived,
 };

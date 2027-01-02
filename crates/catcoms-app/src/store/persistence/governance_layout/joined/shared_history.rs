@@ -17,6 +17,7 @@ use crate::store::persistence::v2_shared_history::{
     },
     ArchiveRelayEntry, SharedHistoryActionPage, SharedHistoryActionQuery, SharedHistoryScope,
 };
+use crate::store::NativeTextArchiveSaved;
 use catcoms_replication::chat::{ActionId, SignedAction};
 use catcoms_rt::RequestCancellation;
 use catcoms_storage::private_chat_page::PrivateChatPageId;
@@ -273,6 +274,8 @@ impl ServerStore {
 
     /// Access the one archive scope on the mounted joined layout. The caller
     /// supplies scope DATA derived from its original registered joined row.
+    /// The last argument of `perform` is the interrupted write this call has
+    /// just finished, so a save can tell it from a record that was there before.
     fn with_shared_history<T>(
         &self,
         scope: SharedHistoryScope,
@@ -282,6 +285,7 @@ impl ServerStore {
             &mut Option<SharedHistoryRelayIndex>,
             &[u8; 32],
             CatalogReadReservation,
+            Option<SelectedHistoryRecord>,
         ) -> Result<T, AppError>,
     ) -> Result<T, AppError> {
         if scope.vault != self.chat_vault_domain()? {
@@ -300,19 +304,20 @@ impl ServerStore {
         let policy = self.governance_layout_policy.as_ref().ok_or_else(denied)?;
         let pool = &policy.current.archive.pending.pool;
         let key = member_outbox_key(self)?;
+        let mut finished = None;
         if mounted.disk.is_none() {
             let disk = mounted.open_disk(scope, pool.clone(), &key)?;
             let paid = pool
                 .try_reserve(disk.disk_fee())
                 .map_err(|_| AppError::ChatV2ArchiveBusy)?;
-            disk.recover(&key, &self._session, paid)?;
+            finished = disk.recover(&key, &self._session, paid)?;
             mounted.require(self)?;
             mounted.disk = Some(disk);
         }
         let disk = mounted.disk.as_ref().ok_or_else(denied)?;
         disk.require_scope(scope)?;
         if let Some(previous) = mounted.pending.as_mut() {
-            previous.commit(disk, &key)?;
+            finished = Some(previous.commit(disk, &key)?);
             note_relay_selection(&mut mounted.relay_index, disk, previous.relay_entry());
             mounted.pending = None;
         }
@@ -323,6 +328,7 @@ impl ServerStore {
             &key,
             pool.try_reserve(disk.disk_fee())
                 .map_err(|_| AppError::ChatV2ArchiveBusy)?,
+            finished,
         )?;
         mounted.require(self)?;
         Ok(result)
@@ -335,14 +341,14 @@ impl ServerStore {
         manifest: PrivateChatPageId,
         bundle: &[u8],
         rng: &mut impl CryptoRngCore,
-    ) -> Result<PrivateChatPageId, AppError> {
+    ) -> Result<NativeTextArchiveSaved, AppError> {
         #[cfg(all(test, any(windows, target_os = "linux")))]
         if let Some(fault) = SAVE_FAULT.take() {
             return self.with_archive_fault_for_test(fault, || {
                 self.save_shared_history_record(scope, action, manifest, bundle, rng)
             });
         }
-        self.with_shared_history(scope, |disk, pending, relay, key, payment| {
+        self.with_shared_history(scope, |disk, pending, relay, key, payment, finished| {
             let prepared = disk.prepare_save(
                 key,
                 SelectedHistoryRecord { action, manifest },
@@ -356,10 +362,15 @@ impl ServerStore {
             if result.is_ok() {
                 note_relay_selection(relay, disk, original.relay_entry());
             }
+            let added = original.new_record();
             if result.is_ok() || !original.has_wal() {
                 *pending = None;
             }
-            Ok(result?.manifest)
+            let selected = result?;
+            Ok(NativeTextArchiveSaved {
+                manifest: selected.manifest,
+                new_record: added || finished == Some(selected),
+            })
         })
     }
 
@@ -402,7 +413,7 @@ impl ServerStore {
                 self.read_shared_history_record(scope, action)
             });
         }
-        self.with_shared_history(scope, |disk, _, _, key, payment| {
+        self.with_shared_history(scope, |disk, _, _, key, payment, _| {
             disk.read_as(SelectedRead::Display, key, action, &self._session, payment)
         })
     }
@@ -512,7 +523,7 @@ impl ServerStore {
     ) -> Result<bool, AppError> {
         #[cfg(all(test, any(windows, target_os = "linux")))]
         removed_review::observe_compatibility_advance_for_test();
-        self.with_shared_history(scope, |disk, _, relay, key, scratch| {
+        self.with_shared_history(scope, |disk, _, relay, key, scratch, _| {
             if relay.is_none() {
                 let payment = scratch.reserve_more(RELAY_INDEX_FEE)?;
                 *relay = Some(SharedHistoryRelayIndex::start(
@@ -622,7 +633,7 @@ impl ServerStore {
     {
         // Install the same original disk owner and keep the local page
         // recovery policy. A temporary disk cannot observe later writes.
-        self.with_shared_history(scope, |disk, _, _, key, payment| {
+        self.with_shared_history(scope, |disk, _, _, key, payment, _| {
             disk.target_snapshot(key, create, &self._session, payment)
         })
     }
@@ -638,7 +649,7 @@ impl ServerStore {
                 self.shared_history_action_page(scope, query)
             });
         }
-        self.with_shared_history(scope, |disk, _, _, key, payment| {
+        self.with_shared_history(scope, |disk, _, _, key, payment, _| {
             disk.action_page(key, query, &self._session, payment)
         })
     }

@@ -200,6 +200,7 @@ impl SharedHistoryDisk {
                 attempt: None,
                 indexed,
                 indexed_retiring: false,
+                already_saved: false,
                 _lease: session.retain_for_physical_work(),
                 _payment: payment,
             });
@@ -214,6 +215,7 @@ impl SharedHistoryDisk {
             attempt: None,
             indexed: None,
             indexed_retiring: false,
+            already_saved: false,
             _lease: session.retain_for_physical_work(),
             _payment: payment,
         })
@@ -587,7 +589,13 @@ impl SharedHistoryDisk {
         self.directory.require()?;
         let wal_path = self.directory.child(WAL_NAME);
         require_exact_held(&wal_path, original, wal)?;
-        self.require_archive_capacity(key, selected, selector.len(), bundle.len())?;
+        // A WAL already exists here, so a limit found now says nothing about an
+        // unwritten save. Only the check before the WAL may report a full archive.
+        self.require_archive_capacity(key, selected, selector.len(), bundle.len())
+            .map_err(|error| match error {
+                AppError::ChatV2ArchiveFull => refused(),
+                error => error,
+            })?;
         let mut barrier = open_exact_write(&wal_path, WriteMode::Existing)?;
         if barrier.1 != original.1 {
             return Err(refused());
@@ -647,6 +655,8 @@ impl SharedHistoryDisk {
     /// Size the candidate from what is physically present under this owner.
     /// The two outputs of a partially installed WAL each count once at their
     /// full candidate size. One bounded WAL has its own allowance.
+    /// Reaching a limit has its own error so that receivers can stop fetching
+    /// originals they cannot save. Damage and other refusals stay generic.
     fn require_archive_capacity(
         &self,
         key: &[u8; 32],
@@ -697,7 +707,7 @@ impl SharedHistoryDisk {
         }
         if selectors > self.quota.records || bundles > self.quota.records || used > self.quota.bytes
         {
-            return Err(refused());
+            return Err(AppError::ChatV2ArchiveFull);
         }
         self.directory.require()
     }
@@ -918,11 +928,19 @@ pub(in crate::store::persistence) struct PreparedSharedHistorySave {
     attempt: Option<(File, SessionId)>,
     indexed: Option<indexed::PreparedIndexedSave>,
     indexed_retiring: bool,
+    /// The commit found this record already selected and wrote nothing.
+    already_saved: bool,
     _lease: VaultPhysicalWorkLease,
     _payment: CatalogReadReservation,
 }
 
 impl PreparedSharedHistorySave {
+    /// Whether a successful commit added this record. A saved retry did not,
+    /// and it also succeeds in a full archive, so it says nothing about space.
+    pub(in crate::store::persistence) fn new_record(&self) -> bool {
+        !self.already_saved
+    }
+
     pub(in crate::store::persistence) fn action(&self) -> ActionId {
         self.expected.action
     }
@@ -948,8 +966,10 @@ impl PreparedSharedHistorySave {
         advance_revision(&mut gate)?;
         let path = disk.directory.child(WAL_NAME);
         if self.attempt.is_none() {
-            disk.recover_locked(key)?;
+            let recovered = disk.recover_locked(key)?;
             if let Some(selected) = self.prior_selection(disk, key)? {
+                // Finishing an interrupted write of this record adds it.
+                self.already_saved = recovered != Some(selected);
                 return Ok(selected);
             }
             let (selector, bundle) = decode_wal(&self.wal)?;

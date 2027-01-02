@@ -12,7 +12,7 @@ You can save messages offline. A local check mark confirms a save on this
 device. Peer confirmation requires contact with another member. If the
 outbox reaches its limit, keep the queued changes and reconnect so the app
 can retry them. A separate **Received history is full** warning means newer
-messages or edits may be missing on this device. Reconnecting alone cannot
+messages, edits or deletions may be missing on this device. Reconnecting alone cannot
 expand that archive.
 
 If Alice and Bob each join through the founder, both learn how to reach the founder. The preview does not automatically introduce Alice to Bob. If the founder closes the app before they establish another route, they lose contact with each other.
@@ -136,7 +136,13 @@ for this view. The thumbs-up button prepares a reply for you to send. Other memb
 won't see your pins or a shared reaction count. Check **Settings → Pending messages**
 for outstanding V2 requests. Retry only when the conversation is available.
 After an interrupted group creation, choose **Resume creating** on the start screen
-to continue with the saved group name. Unlocking alone won't create a group.
+to continue with the saved group name. Keep Mewtual open until the group appears,
+because resuming works only while the app stays open. A line beside the button
+reminds you. The one exception is an error that says the group is saved and asks you
+to close Mewtual and open it again. Otherwise, if it closes or crashes after
+setup has begun to save the group, this version cannot open the vault again. It tells
+you that your vault secret is correct and that creating a server was interrupted. The
+vault stays locked and its files are kept. Unlocking alone won't create a group.
 
 The full layout described below also covers the older chat mode. Its DMs, additional
 groups, voice calls and shared pins are unavailable in this preview.

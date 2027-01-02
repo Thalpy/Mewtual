@@ -1,5 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { compile } from "svelte/compiler";
 import { pendingManagerApp, deferred, settle } from "./pending-manager-fixture.test.ts";
 const context="03".repeat(32);
 const row={ordinal:"0",action:"01".repeat(32),signer:"02".repeat(32),channel:"9",presented_ms:"123",status:"pending",body:{kind:"create",text:"original",reply_to:null}};
@@ -762,6 +764,27 @@ test("a below-cap index does not settle an append refusal, a checked live read d
   app.done();
 });
 
+test("a change that waits behind a limit that is already known is still announced", async () => {
+  const app = pendingManagerApp({});
+  await app.hydrate();
+  app.nativeConversation(7, "9", context);
+  app.nativeArchivePages({ backend: "text-v2", scope: "received-archive-index", available: true, ids: [], more: false, atCapacity: true });
+  await app.nativeArchiveRefresh();
+  assert.equal(app.archive().atCapacity, true);
+  const notice = { server: 7, channel: "9", context, action: row.action };
+  app.nativeHistory(new Error("A received change is waiting to be saved."),
+    { backend: "text-v2", scope: "received-live", item: null });
+  await app.receiveNotice(notice);
+  await settle();
+  // The pane shows the line and the refresh button from these two.
+  assert.equal(app.archive().unsettled, true);
+  assert.equal(app.archive().atCapacity, true);
+  assert.equal(app.nativeArchiveCalls().length, 1, "the index cannot say more than it did");
+  await app.receiveNotice(notice);
+  assert.equal(app.archive().unsettled, false);
+  app.done();
+});
+
 test("rescan keeps a missing Create warning and the original diagnostic floor", async t => {
   let now = 0;
   t.mock.method(performance, "now", () => now);
@@ -1214,6 +1237,60 @@ test("empty Native restore requires an explicit choice before resuming a saved F
  assert.equal(app.state().startTab,"found");assert.equal(app.state().activeServerId,7);assert.equal(app.state().submissions.length,2);
  assert.equal(app.state().submissions[0].command,"found_server");assert.equal(app.state().contextCalls,0);
  assert.equal(app.state().nativeHistoryLoaded,true);assert.equal(app.state().nativeHistoryCalls.length,1);app.done();
+});
+
+/** The Resume creating block of App.svelte itself, compiled and mounted alone.
+ * Returns what it shows for these unfinished requests. */
+async function resumeCreatingBlock(props: { servers: unknown[]; nativeTextIntents: Record<string, unknown> }) {
+  const app = readFileSync(new URL("./App.svelte", import.meta.url), "utf8");
+  const from = app.indexOf("{#if v2 && !servers.length}"), to = app.indexOf("{#if !v2}", from);
+  assert.ok(from >= 0 && to > from, "find the Resume creating block");
+  const { js } = compile(`<script>
+    let { v2, servers, nativeTextIntents, busy, nativeRetryGeneration, sending, retryNativeTextRequests } = $props();
+  </script>${app.slice(from, to)}`, { name: "ResumeCreating", filename: "ResumeCreating.svelte", generate: "client", runes: true });
+  // The output is a module. Hand it the same client runtime that mount uses.
+  const code = js.code.replace(/^import .*$/gm, "").replace("export default function", "function");
+  const block = new Function("$", `${code}\nreturn ResumeCreating;`)(await import("svelte/internal/client"));
+  const { mount, unmount, flushSync } = await import("svelte");
+  const target = document.createElement("div");
+  const mounted = mount(block, { target, props: { v2: true, busy: false, nativeRetryGeneration: null, sending: false,
+    retryNativeTextRequests() {}, ...props } });
+  flushSync();
+  const shown = { buttons: [...target.querySelectorAll("button")].map(button => button.textContent?.trim()),
+    advice: target.querySelector("small")?.textContent ?? null };
+  await unmount(mounted);
+  return shown;
+}
+
+test("a creation refused behind the lock still asks to keep the app open after unlocking", async () => {
+  const app = pendingManagerApp({});
+  await app.hydrate();
+  app.nativeEmptyVault();
+  const nothing = { buttons: [], advice: null };
+  assert.deepEqual(await resumeCreatingBlock({ servers: [], nativeTextIntents: app.state().nativeTextIntents }), nothing,
+    "an empty vault has nothing to warn about");
+
+  const reply = deferred<unknown>();
+  app.answer(() => reply.promise);
+  const create = app.nativeFound();
+  await settle();
+  assert.equal(app.state().submissions[0].command, "found_server");
+  app.lock();
+  reply.reject("Chat setup was interrupted. Retry with the same request. Keep Mewtual open until setup finishes. Closing it first can leave this vault unable to open.");
+  await create;
+  await app.unlock();
+  app.nativeEmptyVault();
+
+  // The refusal arrived behind the lock, so its advice was never on screen.
+  assert.equal(app.state().error, "");
+  const { nativeTextIntents } = app.state();
+  const shown = { buttons: ["Resume creating Group"],
+    advice: "Keep Mewtual open until this group appears, unless an error asks you to close it. Closing it first can leave this vault unable to open." };
+  assert.deepEqual(await resumeCreatingBlock({ servers: [], nativeTextIntents }), shown);
+  // Neither another waiting request nor a group that already opened gets it.
+  assert.deepEqual(await resumeCreatingBlock({ servers: [], nativeTextIntents: retained.nativeTextIntents }), nothing);
+  assert.deepEqual(await resumeCreatingBlock({ servers: [{ id: 7 }], nativeTextIntents }), nothing);
+  app.done();
 });
 
 test("external history and a new selection wait for a send or retry's actual native invocation to retire",async()=>{

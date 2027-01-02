@@ -21,7 +21,7 @@ impl ServerStore {
             mounted.indexed.is_some()
         };
         if indexed {
-            self.with_shared_history(scope, |_, _, _, _, _| Ok(()))?;
+            self.with_shared_history(scope, |_, _, _, _, _, _| Ok(()))?;
         }
         Ok(indexed)
     }

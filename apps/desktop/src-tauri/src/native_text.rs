@@ -195,6 +195,9 @@ pub(super) struct Registry {
     source_work_waiting: tokio::sync::Notify,
     #[cfg(test)]
     found_publication_edge: StdMutex<Option<Arc<tests::AdmissionBarrier>>>,
+    /// Hold a real creation just before the named setup step.
+    #[cfg(test)]
+    found_step_edge: StdMutex<Option<(&'static str, Arc<tests::AdmissionBarrier>)>>,
     #[cfg(test)]
     found_setup_busy: StdMutex<Option<Arc<tokio::sync::Notify>>>,
     #[cfg(test)]
@@ -409,6 +412,8 @@ impl Default for Registry {
             source_work_waiting: tokio::sync::Notify::new(),
             #[cfg(test)]
             found_publication_edge: StdMutex::new(None),
+            #[cfg(test)]
+            found_step_edge: StdMutex::new(None),
             #[cfg(test)]
             found_setup_busy: StdMutex::new(None),
             #[cfg(test)]

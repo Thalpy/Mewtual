@@ -58,6 +58,35 @@ test("an edit-only tail searches more than sixteen earlier pages without hiding 
   }
 });
 
+test("a full history warning leaves the unsettled line and its refresh button in place", async () => {
+  const target = document.createElement("div");
+  document.body.append(target);
+  const reads: boolean[] = [];
+  const app = mount(NativeSavedChat, { target, props: {
+    rows: [], archive: { items: [], note: null, loading: false, more: false, atCapacity: true, unsettled: true },
+    readArchive: (append: boolean) => { reads.push(append); },
+    loading: false, loaded: true, failure: null, more: false, text: "", busy: false,
+    send: () => {}, refresh: () => {}, loadMore: () => {}, change: () => {},
+  } });
+  try {
+    flushSync();
+    const full = target.querySelector<HTMLElement>(".history-full");
+    assert.equal(full?.getAttribute("role"), "status");
+    assert.match(full.textContent ?? "", /Received history is full on this device/);
+    // The sign marks it as a warning without colour. Screen readers skip it.
+    assert.equal(full.querySelector("[aria-hidden='true']")?.textContent, "⚠");
+    const notices = [...target.querySelectorAll<HTMLElement>("small[role='status']")].map(item => item.textContent);
+    assert.ok(notices.includes("Received changes are waiting to be saved. Some messages may be missing."));
+    const refresh = [...target.querySelectorAll<HTMLButtonElement>("button")]
+      .filter(button => button.textContent === "Refresh received messages");
+    assert.equal(refresh.length, 1);
+    reads.length = 0;
+    refresh[0].click();
+    flushSync();
+    assert.ok(reads.includes(false), "the button rereads received messages from the start");
+  } finally { await unmount(app); target.remove(); }
+});
+
 test("native chat displays an authenticated live projection with provisional status", async () => {
   const target = document.createElement("div");
   document.body.append(target);

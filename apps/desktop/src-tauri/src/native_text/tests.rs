@@ -6,6 +6,7 @@ use tauri::test::MockRuntime;
 use tokio::sync::{oneshot, Notify};
 
 mod chat_bubbles;
+mod founding_advice;
 mod linked_rejoin_predecessor;
 mod publication_contention;
 mod send_contention;
@@ -13897,4 +13898,84 @@ async fn native_snapshot_foreign_origin_loss_can_be_acknowledged_without_writing
         std::fs::read(path_b.join("ui-state.bin")).unwrap(),
         before_b
     );
+}
+
+/// Closing between the Pending save and activation loses the only signing
+/// device. A later start must give that reason and leave the files alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupted_native_creation_reopens_with_an_honest_repeatable_message() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("vault");
+    {
+        let (app, main, queue) = app(path.clone(), None, true);
+        unlock_current(&app, &main, &queue).await;
+        let state = app.state::<AppState>();
+        let edge = AdmissionBarrier::new();
+        // Every step before this one, including the Pending save, has run.
+        *state.native_text.found_step_edge.lock().unwrap() =
+            Some(("transport preparation", edge.clone()));
+        let reply = found_request(&main, 1, "Original");
+        let task = tokio::spawn(run(&queue));
+        timeout(Duration::from_secs(60), edge.arrived.notified())
+            .await
+            .expect("the real creation saved its Pending row");
+        let close = register_vault_close(&state).await.unwrap();
+        edge.release.notify_one();
+        task.await.unwrap();
+        refused(reply.await.unwrap());
+        timeout(
+            Duration::from_secs(60),
+            sources::close_server_rows(&state, &SystemClock),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(state.store.lock().await.is_none());
+        drop(close);
+    }
+    drop(catcoms_storage::acquire_vault_session(&path).unwrap());
+    let index = path.join("chat-owner-v2/native-registry.bin");
+    let index_bytes = std::fs::read(&index).unwrap();
+    let networks = || {
+        let mut files: Vec<_> = std::fs::read_dir(path.join("servers"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|file| file.to_string_lossy().ends_with(".native-net-v1"))
+            .map(|file| {
+                let bytes = std::fs::read(&file).unwrap();
+                (file, bytes)
+            })
+            .collect();
+        files.sort();
+        files
+    };
+    let network_bytes = networks();
+    assert_eq!(network_bytes.len(), 1, "the Pending save wrote one network");
+
+    let (app, main, queue) = self::app(path.clone(), None, true);
+    let state = app.state::<AppState>();
+    // The reason must repeat, and only the correct secret may reveal it.
+    for (secret, expected) in [
+        (SECRET, boot::CREATION_INTERRUPTED),
+        (SECRET, boot::CREATION_INTERRUPTED),
+        (
+            "a different vault secret",
+            "Could not unlock the existing Chat V2 vault.",
+        ),
+    ] {
+        let generation = state
+            .ui_session_generation
+            .load(Ordering::SeqCst)
+            .to_string();
+        let reply = invoke(&main, &generation, secret);
+        run(&queue).await;
+        let tauri::ipc::InvokeResponse::Err(error) = reply.await.unwrap() else {
+            panic!("an interrupted creation opened as an ordinary vault");
+        };
+        assert_eq!(error.0.as_str(), Some(expected));
+        assert!(state.store.lock().await.is_none());
+        assert!(state.servers.lock().await.is_empty());
+    }
+    assert_eq!(std::fs::read(&index).unwrap(), index_bytes);
+    assert_eq!(networks(), network_bytes);
 }

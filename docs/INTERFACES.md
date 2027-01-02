@@ -13,7 +13,12 @@ without a pinned peer, still goes through the existing bootstrap dialer.
 Only use trusted operator settings.
 
 For the `received-archive-index` reply to `get_message_page`, optional
-`atCapacity: true` means the checked archive reached its record or byte cap.
+`atCapacity: true` means the checked archive reached its record or byte cap, or
+that the last attempt to save a new record was refused because it would pass a
+cap. The second case clears only after a new record has been written. A record
+that was already saved still saves successfully, and proves nothing about room.
+The refusal is remembered only while this row stays mounted. After a restart the
+notice returns with the next refused save, or at once if the archive is at a cap.
 Only an available archive can report it. Omitting the field preserves the
 ordinary reply shape and makes no promise that the next append will fit.
 An unsettled live projection can trigger an index-only check, at most once
@@ -30,6 +35,32 @@ Edit and Delete requests. They leave the original retry token in place.
 
 Neither a refusal nor an ambiguous IPC outcome establishes peer availability.
 These notices are ephemeral. The exact save receipt still controls success.
+
+`found_server` refuses `isDm: true` in Chat V2 with "Direct messages are not
+available in Chat V2 yet." It does so before it checks the request ID and before
+anything is saved. Two more refusals are final for that request: "Invalid server
+details." and "You can create one Chat V2 server in this vault." with its reason. "This
+group is saved. Close Mewtual and open it again to finish its setup." means that the
+server is active and only a new mount can open its review storage. The remaining
+setup errors ask for a retry with the same request. An
+error after the Pending row was saved, and before the server is active, adds "Keep
+Mewtual open until setup finishes. Closing it first can leave this vault unable to
+open." So does a failed save of that row, because the row may be saved already.
+This includes the busy and interrupted errors. Errors from the steps before that
+save and after activation do not add it, because closing is harmless then. The
+activation step itself can fail after it made the server active, and its error
+still gives the advice. A retry repeats all steps and does not remember the
+earlier attempt. Its error follows the step that failed, so it can lack the
+advice while the row is still Pending, or give it when the server is already
+active. The window shows no error that arrives after a lock, so the start screen
+shows its own fixed advice beside **Resume creating**.
+
+`unlock` can return "Your vault secret is correct, but creating a server in this
+vault was interrupted before it finished. This version cannot open the vault
+again yet. Its files were left in place." This appears only for one unfinished
+native founder row that the vault secret has authenticated. The check changes no
+file, and the same call can be repeated. Other failures keep the ordinary unlock
+error. No wire or saved format changes.
 
 ## Native server profiles
 
@@ -375,6 +406,24 @@ retains its wire-receipt deadline across local turns. The founder
 keeps at most two open sweeps and gives each page bounded local work.
 An aging cursor gets its turn ahead of work that could let it expire.
 Expired cursors release their slots and recovery checks that holder again.
+
+After the first served archive page on a connection, the founder also requests the
+holder's own-outbox pages in the existing member-history grammar. Later rounds
+finish the archive sweep first, unless a loss that names this holder while it
+rests moves the own outbox forward, at most once for each completed archive
+sweep. The holder applies the
+same contact approval to these pages. IDs from them use the exact own-original
+request, and the reply must carry the holder's own Admission. There is no new
+wire or saved format.
+
+The exact own-original request does not check contact approval at the holder. The
+holder checks that the request opens with a key that only current members of the
+group and channel can derive, that it names the two peers of the live connection
+it arrived on, and that the ID is in the holder's own outbox for that channel
+under its current Admission. A holder that withdraws contact approval after
+serving a page therefore still answers for IDs the requester already knows. An
+exact archive request does check the approval.
+
 The opt-in indexed backing drafts the same wire pages directly from its exact
 selected root, retaining only current and previous offers per peer. A sweep
 can advance on a newer Head of the same owner after verifying both of its
@@ -4703,6 +4752,11 @@ protects membership/finalization from two ordinary peer owners, not general requ
 The per-peer count increases from two to three: six distinct Noise identities can occupy a
 driver's sixteen aggregate slots, compared with eight before. Aggregate request, byte and
 record limits remain unchanged; no delivery guarantee follows from local notification submission.
+A mesh built by `NativeTcpPreparation` serves only request kinds that have their own native lane
+and gossip on a registered native lane. Nothing reads its ordinary events, so it refuses any other
+request kind and drops any other gossip before charging these pools. The sender sees
+`NoResponse`. A new native request kind therefore needs its own lane before it can be served.
+Other meshes accept ordinary kinds as before.
 Actual Bytes clones, responders, completed response futures and lower response sends retain their
 credits until last ownership ends. A legal 16 MiB request and its response copies fit. Overload
 drops/refuses a request honestly; it never invents an empty or signed successful response. These

@@ -32,6 +32,7 @@ use catcoms_replication::chat::{
     MAX_PARENTS,
 };
 use catcoms_rt::{Clock, CryptoRngCore, PeerId, RequestCancellation, SystemClock, TransportError};
+use catcoms_storage::private_chat_page::PrivateChatPageId;
 use catcoms_sync::owner_v2::{
     PreparedV2MemberDependencyRequest, PreparedV2MemberSubmission, SelectedV2MemberEnvelope,
     V2FounderMemberDependencyAccess, V2MemberDependencyRoute, V2MemberPublicationObservation,
@@ -264,7 +265,18 @@ pub(in crate::store) fn prepare_founder_dependency_exchange(
         if spec.parents.binary_search(&action).is_err() && spec.body.create() != Some(action) {
             return Err(Refusal::Stale);
         }
-        access.prepare_archive_original(verifier, holder.remote(), action, rng)
+        // A holder answers an archive request from received posts only, so its
+        // own Create would always be a miss there. Nobody can edit or delete
+        // another author's Create, so the holder's own Edit or Delete names
+        // the one dependency that is certain to be its own. The reply must
+        // still carry the holder's Admission.
+        let own_create = spec.body.create() == Some(action)
+            && original.admission_data() == holder.remote().admission_data();
+        if own_create {
+            access.prepare_holder_original(verifier, holder.remote(), action, rng)
+        } else {
+            access.prepare_archive_original(verifier, holder.remote(), action, rng)
+        }
     } else {
         access.prepare_request(original, route, action, rng)
     }
@@ -1030,7 +1042,7 @@ pub(in crate::store) fn archive_founder_member<R: CryptoRngCore>(
     rng: &mut R,
     mut read_own: impl FnMut(ActionId, &mut R) -> Result<Option<MemberSavedOriginal>, Refusal>,
     mut require_current: impl FnMut() -> Result<(), AppError>,
-) -> Result<Option<bool>, AppError> {
+) -> Result<Option<NativeTextArchiveSaved>, AppError> {
     if !store.has_mounted_shared_history()? {
         return Ok(None);
     }
@@ -1067,8 +1079,9 @@ pub(in crate::store) fn archive_founder_member<R: CryptoRngCore>(
     )?;
     let bundle = record.encode_bundle()?;
     require_current()?;
-    store.save_shared_history_record(scope, record.action, record.manifest.id(), &bundle, rng)?;
-    Ok(Some(true))
+    store
+        .save_shared_history_record(scope, record.action, record.manifest.id(), &bundle, rng)
+        .map(Some)
 }
 
 pub(in crate::store) enum FounderDebtOperation {
@@ -1261,6 +1274,16 @@ impl NativeTextFounderAudit {
     }
 }
 
+/// One received original that the selected archive now holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeTextArchiveSaved {
+    pub manifest: PrivateChatPageId,
+    /// True when this call added the record, which includes finishing its own
+    /// interrupted write. False when an earlier call had already saved it. A
+    /// full archive still accepts that retry, so only a new record shows room.
+    pub new_record: bool,
+}
+
 /// The original founder receiver's update for a verified action.
 pub struct NativeTextFounderReceived {
     pub action: ActionId,
@@ -1268,6 +1291,12 @@ pub struct NativeTextFounderReceived {
     /// Whether the selected archive covered the action. No value means this
     /// vault has no mounted shared history namespace.
     pub archived: Option<bool>,
+    /// This call itself added the archive record. False for a saved retry, a
+    /// refusal and a vault with no archive.
+    pub archive_new_record: bool,
+    /// The archive refused this action because it has reached its limit.
+    /// Nothing was written, so `archived` is then known to be `Some(false)`.
+    pub archive_full: bool,
     /// Only a momentary lock or a short account stood in the way, and repeating
     /// the same frame is safe. `archived` is `Some(false)`. Almost always nothing
     /// was written. A recovered founder can also meet a busy registry just after
@@ -1281,11 +1310,13 @@ impl NativeTextFounderReceived {
     /// part of the answer and not an error of the whole receive.
     pub(in crate::store) fn from_original(
         original: &SelectedV2MemberEnvelope,
-        archive: Result<Option<bool>, AppError>,
+        archive: Result<Option<NativeTextArchiveSaved>, AppError>,
     ) -> Self {
         let action = original.action_data();
+        let archive_full = matches!(&archive, Err(AppError::ChatV2ArchiveFull));
+        let archive_new_record = matches!(&archive, Ok(Some(saved)) if saved.new_record);
         let (archived, archive_busy) = match archive {
-            Ok(archived) => (archived, false),
+            Ok(saved) => (saved.map(|_| true), false),
             Err(error) => (
                 Some(false),
                 Refusal::from_store(&error, Refusal::Failed) == Refusal::Busy,
@@ -1295,6 +1326,8 @@ impl NativeTextFounderReceived {
             action: action.id(),
             projection_target: action.spec().body.create().unwrap_or_else(|| action.id()),
             archived,
+            archive_new_record,
+            archive_full,
             archive_busy,
         }
     }

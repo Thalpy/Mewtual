@@ -3,7 +3,7 @@ use super::*;
 use crate::store::critical_namespaces::read_pool::CriticalCatalogReadPool;
 use crate::store::persistence::v2_member_outbox::{MemberOutboxMount, MemberSavedOriginal};
 use crate::store::persistence::v2_member_transport::{
-    archive_founder_member, FounderArchivedMessage,
+    archive_founder_member, FounderArchivedMessage, NativeTextArchiveSaved,
 };
 use crate::store::persistence::v2_shared_history::{
     SharedHistoryActionPage, SharedHistoryProjectionLease, SharedHistoryReplay,
@@ -79,7 +79,7 @@ impl<'a> FounderHistory<'a> {
         ledger: &ChatLedger,
         rng: &mut impl CryptoRngCore,
         require_current: impl FnMut() -> Result<(), AppError>,
-    ) -> Result<Option<bool>, AppError> {
+    ) -> Result<Option<NativeTextArchiveSaved>, AppError> {
         archive_founder_member(
             (self.store, self.scope),
             original,

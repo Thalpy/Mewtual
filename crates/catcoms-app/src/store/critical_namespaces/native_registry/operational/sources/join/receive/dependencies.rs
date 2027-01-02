@@ -828,8 +828,7 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         replay: &NativeTextJoinedArchiveReplay,
         caller: &RequestCancellation,
         rng: &mut impl CryptoRngCore,
-    ) -> Result<Option<catcoms_storage::private_chat_page::PrivateChatPageId>, V2MemberSaveRefusal>
-    {
+    ) -> Result<Option<NativeTextArchiveSaved>, V2MemberSaveRefusal> {
         self.select_discovered_archive_with_admission(replay, caller, rng, || true)
     }
 
@@ -843,8 +842,7 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         caller: &RequestCancellation,
         rng: &mut impl CryptoRngCore,
         admit_write: impl FnOnce() -> bool,
-    ) -> Result<Option<catcoms_storage::private_chat_page::PrivateChatPageId>, V2MemberSaveRefusal>
-    {
+    ) -> Result<Option<NativeTextArchiveSaved>, V2MemberSaveRefusal> {
         if replay.dependencies.is_some() {
             return Err(V2MemberSaveRefusal::Unavailable);
         }

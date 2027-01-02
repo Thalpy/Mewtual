@@ -355,14 +355,12 @@ fill either queue. A full hint queue drops publishers that are not current
 contacts. A named loss brings that contact's resting own-outbox sweep forward
 to the usual retry delay of five seconds, at most once every 30 seconds for
 each contact. Any loss that arrives without a usable name does the same for
-every contact, at most once every 30 seconds for the row. A contact whose
-sweep is running then keeps a hint, so it is asked again after that sweep.
+every contact, at most once every 30 seconds for the row. A sweep that is
+running, or whose request is in flight, also gets the hint. It then looks at the
+newest posts within the limits below, instead of reaching them last.
 A message verified in memory but not saved to the archive also leaves a
 hint. On a joined row the pinned founder can be hinted for its own outbox.
-This opens no archive access to it. A founder asks holders for what their
-received archives list, and a member's own messages are not in its own received
-archive. A message that the founder verified but could not save therefore waits
-for another holder that has it. A founder keeps a hint that arrives
+This opens no archive access to it. A founder keeps a hint that arrives
 during that holder's sweep and rechecks the holder after five seconds,
 without the longer quiet delay. A loss without a name buys each holder one
 early sweep in the same way, but does not restart its quiet delay. An early
@@ -373,6 +371,56 @@ after an ordinary discovery turn and the usual request backoff. An
 ordinary turn for the same outbox also uses the retry. The next
 attempt prepares a fresh request under the current approval.
 
+A joined member's own-outbox sweep starts with the first page, which proves the
+outbox's current end. If that end changed since the last complete sweep, or a
+loss hint is pending, the worker next reads up to three of the newest
+eight-entry windows. Without a hint it stops early when a window offers nothing it
+lacks. A hint means that something is missing, perhaps just below newer posts that
+did arrive, so it uses all three. The
+full ascending walk then covers every position up to the end proven when the
+sweep opened. A newest entry that cannot be saved yet does not defer the sweep
+if its whole window lies below that end, because the walk offers it again. A hint
+that arrives during the walk can
+add one refresh of the end and up to three newest windows. Posts added after the
+walk reached its end are asked for in the same way. A full slice of four
+ascending pages, or the end of the walk, must come before each such detour. The
+hint is spent only when a newest window has arrived, or when the fresh end shows
+nothing newer or the walk itself reaches that end.
+
+An open page takes one of eight page places on the row. An own-outbox sweep gives
+its place back after about eight pages, or after three failed requests for the
+next page of its walk. It keeps its position and continues there after five
+seconds. A long outbox, or an invented end, therefore cannot keep a place. An
+archive sweep does keep its place until its list ends, so archive sweeps together
+can hold at most six. The other two are left for own-outbox sweeps, including one
+that a loss hint brings forward. Own-outbox sweeps can use all eight.
+An own-outbox page also expires when its connection or approval changes. The sweep
+then keeps its position, and opens that page's window again if it may have unread
+entries. If the walk had ended and a hint was being answered, a new sweep starts
+instead. The next first page is a new request with every check repeated. An
+approved contact that stays away keeps its position through those retries. A
+contact known only through Discovery, and the pinned founder's own outbox, leave
+the candidate list when they disconnect, so their walk starts over. So does one
+with a wrong page, an end that moved backwards or a full archive.
+A completed sweep rests for thirty seconds, or five if it left an entry behind,
+unless a hint brings it forward. Messages added after the sweep opened and older
+than the newest windows are left for the next sweep. Archive lists are ordered by
+action ID and have no newest end.
+
+When the received archive reaches its record or byte limit, a save is refused
+before anything is written. The row then stops fetching originals for five
+minutes and tries again with the next one it needs. Only a save that wrote a new
+record ends the pause early and clears the notice. A chat that is already open
+keeps showing the warning until it next reads its archive index. A message that was
+already saved still succeeds when it is offered again, even in a full archive, so it
+proves no free space and changes neither. The refusal is remembered only while the
+row stays mounted. After a restart the notice returns with the next refused save,
+or at once if the archive is at a limit. Archive pages are still read, because
+they confirm which contacts hold this device's own messages. Own-outbox pages are
+not requested during the pause. A founder keeps its position in each, and a joined
+member starts each walk over. A lost live frame does not bring a founder's next
+sweep forward then. Nothing is evicted.
+
 A joined member with a message ready to send reserves one wire publication
 before sealing it. The original transport retains that reservation and its
 memory charge. The two local preparation slots remain available during the
@@ -382,11 +430,40 @@ wire operation to release custody.
 The founder can also learn unknown ordinary action IDs from an approved
 holder. A newly created or reopened founder automatically looks for reachable holders. The holder independently approves access to its archive on that connection. Current signed Discovery binds the holder to
 the exact Noise connection. The holder independently checks its own
-approval whenever the founder asks for a page or original. Optional
+approval whenever the founder asks for a page or an archived original. Optional
 archive pages and exact replies alternate on one existing outbound
 slot. Live ancestry keeps its own slot. The original receiver checks
 one paid archive response per local turn, validates the signed author
 and dependencies and selects the same durable archive used for audit.
+
+A holder's own posts are not in its received archive. After a holder serves its
+first archive page on a connection, the founder also pages that holder's own
+outbox and fetches each offered post as the holder's exact own original. Later
+rounds read the holder's whole archive first. A loss that names a resting holder
+lets its own outbox follow one archive page again, at most once for each completed
+archive sweep, so repeated losses cannot stop the archive. The reply must carry the
+holder's own Admission. This lets a founder recover an author's post when only
+that author is online. The author must have approved the founder's contact. A
+member who only joined by invite has not done so and still refuses both lists.
+`Submitted` and a local publication checkpoint mean that the author's transport
+accepted the post. They do not show that the founder received it, and the author
+does not send it again. If the offered post is the holder's own edit or deletion
+and its original post is missing too, the founder asks the same outbox for that
+post. Any other missing parent is requested from the holder's archive. A fetched
+edit can expire while its parent is fetched and saved. The founder then asks for
+that edit once more in the same page, and again only after another new record was
+saved for it.
+
+Each founder own-outbox sweep looks at up to three of the newest pages first and
+then walks the outbox from its oldest entry. Entries that the founder already has
+cost only a local check, and one turn can pass several of them. A slice ends after
+eight pages. The founder then gives the open sweep to other holders and continues
+from the same position after five seconds. Each slice first asks for the current
+end, so posts added since are looked at before the walk goes on. The position
+lasts until the connection or the group's selected governing head changes, for
+example when a member joins. After 256 pages in all, the holder's archive has
+its next turn. A brief refusal gets three short retries before the walk starts
+over. An own-outbox page never confirms a second copy.
 
 On an ordinary offered ID, local coverage and request preparation use the
 same checked physical receiver. A paid reply keeps its row queue position
@@ -450,6 +527,12 @@ single-record path, and a retired page supplies no cursor progress.
 An active exact fetch or its retained local replay defers new review
 polls and local archive catalogue maintenance. The next idle turn
 considers due maintenance before starting another exact fetch.
+A member that is itself catching up can put off its archive catalogue for
+up to thirty seconds. It refuses archive pages until the catalogue exists.
+A requester that gets such a quick refusal therefore asks again every five
+seconds for at least that long before it returns to the thirty second
+rescan. Two members that reconnect together both depend on this. A peer
+that stays silent, or has no saved posts to list, still gets three tries.
 Ordinary inventory and work already in progress keep their own turns.
 [Chat V2 discovery flow](communication-recovery/CHAT-V2-ORDINARY-MEMBER-PATH.md#discovering-missed-originals-from-a-joined-member).
 

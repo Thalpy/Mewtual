@@ -23,6 +23,7 @@ use std::cell::Cell;
 use std::time::Duration;
 
 mod dense_governance;
+mod founder_own_outbox;
 mod indexed_relay;
 mod review_projection;
 mod warm_review_authority;
@@ -169,6 +170,11 @@ fn mounted_join_request_applies_the_next_governing_add_under_its_original_row() 
 }
 
 #[test]
+fn mounted_founder_recovers_an_edit_and_its_create_from_the_authors_outbox() {
+    run_mounted_successor(MountedSuccessor::FounderOwnOutbox);
+}
+
+#[test]
 fn mounted_passive_discovery_grants_only_ordinary_history_on_the_original_tcp() {
     run_mounted_successor(MountedSuccessor::PassiveRelay);
 }
@@ -296,6 +302,7 @@ enum MountedSuccessor {
     RangesReview,
     RangesReviewWarm,
     OfflineDelivery,
+    FounderOwnOutbox,
     IndexedRelay(IndexedRelayFixture),
     MissedHistory,
     Remove,
@@ -677,6 +684,7 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
         (false, None) => 0xe760,
         (true, _) => 0xe770,
         (false, Some(MountedSuccessor::OfflineDelivery)) => 0xe780,
+        (false, Some(MountedSuccessor::FounderOwnOutbox)) => 0xe910,
         (false, Some(MountedSuccessor::IndexedRelay(IndexedRelayFixture::Action))) => 0xe880,
         (false, Some(MountedSuccessor::IndexedRelay(IndexedRelayFixture::Ranges))) => 0xe890,
         (false, Some(MountedSuccessor::PassiveRelay)) => 0xe8a0,
@@ -1883,10 +1891,14 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                 assert_eq!(refused, Err(V2MemberSaveRefusal::Busy), "{fault:?}");
             }
             // The receiver repeats the same original, which adds no second record.
-            assert_eq!(
-                inspect().archive_received_member(&ledger, &original, &fresh, &mut rng),
-                Ok(archived)
-            );
+            let saved = archived.as_ref().unwrap();
+            assert!(saved.new_record);
+            let repeated = inspect()
+                .archive_received_member(&ledger, &original, &fresh, &mut rng)
+                .unwrap()
+                .unwrap();
+            assert!(!repeated.new_record);
+            assert_eq!(repeated.manifest, saved.manifest);
         }
         founder_archived = Some(original.action_id_data());
         founder_archive_digest = Some(original.original_digest_for_test());
@@ -2959,7 +2971,7 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                             panic!("a short archive account must not undo the live message");
                         };
                         assert_eq!((Some(busy.action), busy.archived), (skipped, Some(false)));
-                        assert!(busy.archive_busy);
+                        assert!(busy.archive_busy && !busy.archive_new_record);
                     }
                     match founder_capture()
                         .recover_founder_dependency_with_followup(
@@ -2980,7 +2992,7 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                         {
                             assert_eq!(Some(receipt.action), skipped);
                             assert_eq!(receipt.archived, Some(true));
-                            assert!(!receipt.archive_busy);
+                            assert!(!receipt.archive_busy && receipt.archive_new_record);
                         }
                         _ => panic!("unexpected outcome while restoring the two signed ancestors"),
                     }
@@ -3789,7 +3801,10 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                 .unwrap()
                 .topic_for_test()
         );
-        if successor == MountedSuccessor::OfflineDelivery {
+        if matches!(
+            successor,
+            MountedSuccessor::OfflineDelivery | MountedSuccessor::FounderOwnOutbox
+        ) {
             let (discovery, _requests) = recovered_row()
                 .open_member_discovery(&selection, &fresh)
                 .unwrap();
@@ -3831,6 +3846,27 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                     SystemClock.monotonic_ms(),
                 )
                 .unwrap();
+            if successor == MountedSuccessor::FounderOwnOutbox {
+                use catcoms_replication::chat::owner_facts::OwnerFactId;
+                let anchor = &invite.binding().spec_data().anchor;
+                Box::pin(founder_own_outbox::recover_edit_before_its_create(
+                    founder_own_outbox::Context {
+                        founder: &capture,
+                        member: &recovered_row,
+                        row: &selection,
+                        channel,
+                        founder_contact: (
+                            invite.connected_peer_data(),
+                            OwnerFactId::from_bytes(anchor.admission),
+                        ),
+                        provider: &provider,
+                        caller: &fresh,
+                        rng: &mut history_rng,
+                    },
+                ))
+                .await;
+                return;
+            }
         }
         assert!(selection.same_original(&recovered_row().select_registered(&fresh).unwrap()));
         assert_eq!(
@@ -6347,9 +6383,77 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                 assert!(third_row()
                     .prepare_history_continuation(&third_selection, &page, fresh.clone(), &mut third_rng)
                     .unwrap().is_none());
+
+                // Two more posts take the outbox past one page. The old page
+                // keeps the end it proved, so only a refresh can reach them.
+                let [_, newest] = [0xe8, 0xe9].map(|nonce: u8| {
+                    let body = Body::Create { text: format!("Written after the first page {nonce}"), reply_to: None };
+                    let draft = V2MemberSignRequest { token: [nonce; 32], body: &body, ..offline };
+                    assert_eq!(
+                        recovered_row().prepare_member_save(
+                            &selection, V2MemberSignRequest { ..draft }, &fresh, &mut history_rng,
+                        ),
+                        Ok(V2MemberSaveOutcome::Ready),
+                    );
+                    let mut prepared = Some(recovered_row()
+                        .finish_member_admission(selection.clone(), draft.token, &fresh)
+                        .unwrap());
+                    let job = NativeTextJoinedMemberFinalPreparation::try_admit_member_save(
+                        &mut prepared, &fresh, MemberSaveNativeAdmission::new((), fresh.clone()),
+                    ).unwrap();
+                    assert_eq!(job.run(), MemberSaveJobReport::SavedLocal);
+                    recovered_row()
+                        .lookup_saved_member(&selection, &draft, &fresh, &mut history_rng)
+                        .unwrap().unwrap().0
+                });
+                let step = |page: &crate::store::NativeTextJoinedHistoryPage,
+                            start: Option<u64>,
+                            rng: &mut rand_chacha::ChaCha20Rng| {
+                    third_row().prepare_own_history_step(&third_selection, page, start, fresh.clone(), rng)
+                };
+                assert_eq!(page.own_span(), Some((0, 8, 8)));
+                for start in [8, 9] {
+                    assert!(matches!(
+                        step(&page, Some(start), &mut third_rng),
+                        Err(V2MemberSaveRefusal::Stale)
+                    ), "a window must start before the end this page proved");
+                }
+                let refresh = step(&page, None, &mut third_rng).unwrap();
+                let (reply, served) = tokio::time::timeout(Duration::from_secs(10), async {
+                    tokio::join!(refresh.receive(), serve(&mut service, &mut history_rng))
+                }).await.unwrap();
+                served.unwrap();
+                let refreshed = third_row()
+                    .open_history_response(&third_selection, reply.unwrap(), &fresh)
+                    .unwrap();
+                assert_eq!(refreshed.own_span(), Some((0, 8, 10)));
+                let window = step(&refreshed, Some(2), &mut third_rng).unwrap();
+                let (reply, served) = tokio::time::timeout(Duration::from_secs(10), async {
+                    tokio::join!(window.receive(), serve(&mut service, &mut history_rng))
+                }).await.unwrap();
+                served.unwrap();
+                let latest = third_row()
+                    .open_history_response(&third_selection, reply.unwrap(), &fresh)
+                    .unwrap();
+                assert_eq!(latest.own_span(), Some((2, 10, 10)));
+                let entries = latest.data().unwrap().entries();
+                assert_eq!(entries.len(), 8);
+                assert_eq!((entries[0].ordinal, entries[0].action), (2, deleted.0));
+                assert_eq!((entries[7].ordinal, entries[7].action), (9, newest));
+                assert!(matches!(
+                    step(&refreshed, Some(10), &mut third_rng),
+                    Err(V2MemberSaveRefusal::Stale)
+                ), "a refresh moves the end and still cannot be passed");
+
                 third_selection.replace_history_contact_for_test(provider, third_own);
                 third_selection.replace_history_contact_for_test(provider, own_add);
                 assert!(page.data().is_none(), "reapproval revived an old page");
+                for start in [None, Some(2)] {
+                    assert!(matches!(
+                        step(&refreshed, start, &mut third_rng),
+                        Err(V2MemberSaveRefusal::Stale)
+                    ), "a withdrawn approval ends every step from its pages");
+                }
                 assert!(matches!(third_row().prepare_uncovered_discovered_prefix(
                     &third_selection, &page, 0, fresh.clone(), &mut third_rng,
                 ), Err(V2MemberSaveRefusal::Stale)), "covered rows cannot advance a retired page");
@@ -6361,7 +6465,7 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                     Err(V2MemberSaveRefusal::Stale),
                     "a fresh native capture cannot reuse the retired original approval",
                 );
-                drop((page, service));
+                drop((page, refreshed, latest, service));
 
                 // Reverse the author and recipient without bringing the
                 // founder back. C resolves the parent from its received
@@ -6431,6 +6535,12 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                     assert!(recovered_row().prepare_uncovered_discovered_original(
                         &selection, &echo, mutation, fresh.clone(), &mut history_rng,
                     ).unwrap().is_some(), "local edits and deletes do not cover archive custody");
+                }
+                assert!(echo.is_current_cached());
+                for start in [None, Some(0)] {
+                    assert!(matches!(recovered_row().prepare_own_history_step(
+                        &selection, &echo, start, fresh.clone(), &mut history_rng,
+                    ), Err(V2MemberSaveRefusal::Stale)), "an archive page has no own-outbox step");
                 }
                 drop(echo);
                 let exchange = recovered_row().prepare_history_exchange(

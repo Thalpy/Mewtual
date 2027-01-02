@@ -125,6 +125,11 @@ impl Budget {
             .unwrap_or_default();
         [ordinary + governing, maintenance]
     }
+    /// Every record this driver still retains, including gossip that names no peer.
+    #[cfg(test)]
+    pub(super) fn held_records(&self) -> usize {
+        self.counts.lock().unwrap().records
+    }
     /// The first byte is only a capacity hint. Root still authenticates every request; a
     /// maintenance tag can never grant membership, a response or a protocol effect.
     pub(super) fn charge_request(

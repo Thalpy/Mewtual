@@ -23,6 +23,22 @@ impl<R: CryptoRngCore> NativeTextMemberPreparation<catcoms_net::MeshService, R> 
         }
     }
 
+    /// Capture a bounded page of the same holder's own outbox. Its own posts
+    /// are not in its received archive. The holder applies the same contact
+    /// approval to both lists.
+    pub fn prepare_founder_own_outbox_inventory(
+        self,
+        receiver: &NativeTextFounderMemberReceiver<R>,
+        holder: &NativeTextFounderArchivePeer,
+    ) -> Result<NativeTextFounderArchiveInventory, V2MemberSaveRefusal> {
+        match self
+            .run_archive_recovery(receiver, FounderArchiveOperation::StartOwnOutbox(holder))?
+        {
+            FounderReceiveOutcome::ArchiveInventoryRequest(request) => Ok(request),
+            _ => Err(V2MemberSaveRefusal::Failed),
+        }
+    }
+
     /// Keep a continuation on its original page, holder and connection.
     pub fn continue_founder_archive_inventory(
         self,

@@ -85,6 +85,12 @@ absence of a possibly accepted source before releasing that request; uncertainty
 stays retained. This is distinct from cold operational reopen and remains an
 implementation/acceptance requirement. Never silently relabel it Active/Absent.
 
+Cold startup currently only names this state. It reports
+`ChatV2FounderCreationInterrupted` for one Pending native founder row whose
+network file is absent, partly written or complete, and changes nothing.
+Recovery and abandonment remain unimplemented. The original signer existed only
+in the closed process, so the Pending row alone cannot resume that creation.
+
 Initial migration may create legacy records only. New pending/active V2 rows
 must come from the checked producer/installation transaction; decoding or copying
 the public binding DATA is insufficient. Publication of an active native row

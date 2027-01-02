@@ -149,6 +149,40 @@ impl V2FounderMemberDependencyAccess<'_> {
         let route = self.require_history_requester(verifier, requester)?;
         request.seal_reply(self.group, self.device, &self.scope, route, page, rng)
     }
+
+    /// Ask a discovered member for one page of its own outbox, in the same
+    /// grammar a joined member uses. Discovery only identifies the holder,
+    /// which still enforces its ordinary contact approval.
+    pub fn prepare_holder_history_page(
+        &self,
+        verifier: &V2GeneralPrefixVerifier,
+        holder: &super::discovery::DiscoveredV2Member,
+        cursor: V2MemberHistoryCursor,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<PreparedV2MemberHistoryRequest, SyncError> {
+        let route = self.archive_route(verifier, holder)?;
+        self.archive_scope()
+            .prepare_request(route.provider, cursor, rng)
+    }
+
+    /// Bind the returned page to the same selected prefix and exact holder.
+    /// Its ActionIds are candidates only until separately authenticated.
+    pub fn open_holder_history_page_reply(
+        &self,
+        verifier: &V2GeneralPrefixVerifier,
+        holder: &super::discovery::DiscoveredV2Member,
+        request: &PreparedV2MemberHistoryRequest,
+        wire: &[u8],
+    ) -> Result<V2MemberHistoryPage, SyncError> {
+        let route = self.archive_route(verifier, holder)?;
+        let page = self
+            .archive_scope()
+            .open_reply(route.provider, request, wire)?;
+        if !self.observation.is_current_cached() {
+            return Err(SyncError::JoinRejected);
+        }
+        Ok(page)
+    }
 }
 
 /// Provider-local positions in an append-only outbox. A continuation keeps the
@@ -243,6 +277,21 @@ impl V2MemberHistoryPage {
     pub fn continuation(&self) -> Option<V2MemberHistoryCursor> {
         (self.next < self.end).then_some(V2MemberHistoryCursor {
             start: self.next,
+            end: Some(self.end),
+        })
+    }
+
+    /// First ordinal scanned, first ordinal after this slice, and the
+    /// provider's end that was authenticated with it.
+    pub fn span(&self) -> (u64, u64, u64) {
+        (self.cursor.start, self.next, self.end)
+    }
+
+    /// Choose another slice of the same frozen outbox. The start only orders
+    /// requests: this page already proved the end, and a cursor never passes it.
+    pub fn window(&self, start: u64) -> Option<V2MemberHistoryCursor> {
+        (start < self.end).then_some(V2MemberHistoryCursor {
+            start,
             end: Some(self.end),
         })
     }
@@ -453,6 +502,26 @@ mod tests {
             .is_none());
         assert!(V2MemberHistoryCursor::new(3, Some(2)).is_err());
         assert!(V2MemberHistoryCursor::new(1, None).is_err());
+    }
+
+    #[test]
+    fn member_history_window_never_passes_the_proven_end() {
+        let page = V2MemberHistoryPage::new(V2MemberHistoryCursor::first(), 19, vec![]).unwrap();
+        assert_eq!(page.span(), (0, 8, 19));
+        let newest = page.window(11).unwrap();
+        assert_eq!(newest.bounds(), (11, Some(19)));
+        assert!(page.window(19).is_none());
+        assert!(page.window(u64::MAX).is_none());
+        // The provider must still answer with the end that this page proved.
+        assert!(V2MemberHistoryPage::new(newest, 20, vec![]).is_err());
+        assert!(V2MemberHistoryPage::new(newest, 18, vec![]).is_err());
+        let tail = V2MemberHistoryPage::new(newest, 19, vec![entry(18, 18)]).unwrap();
+        assert_eq!(tail.span(), (11, 19, 19));
+        assert!(tail.continuation().is_none());
+        // Returning to the ascending walk keeps the same end.
+        assert_eq!(tail.window(8).unwrap().bounds(), (8, Some(19)));
+        let empty = V2MemberHistoryPage::new(V2MemberHistoryCursor::first(), 0, vec![]).unwrap();
+        assert!(empty.window(0).is_none());
     }
 
     #[test]
