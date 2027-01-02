@@ -239,9 +239,14 @@ async fn native_text_founder_recovers_a_settled_post_from_its_author_alone() {
         recovered.is_ok(),
         "the author alone did not supply its own post ({own:?}) and its archive ({archive:?})"
     );
+    // The post must not wait behind the whole archive. There is no lower limit,
+    // because a loaded computer can run out of time for every entry of the
+    // first page and save them all in a later sweep. The unit test
+    // `founder_archive_reads_the_own_outbox_after_the_first_served_page` checks
+    // that an archive page is served first, without depending on time.
     let before = archive.iter().filter(|time| **time < own).count();
     assert!(
-        (1..=V2_ARCHIVE_HISTORY_PAGE_SIZE).contains(&before),
+        before <= V2_ARCHIVE_HISTORY_PAGE_SIZE,
         "the own outbox follows the first archive page, not {before} archived posts"
     );
     drop(work);
